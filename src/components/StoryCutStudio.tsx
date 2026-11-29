@@ -1,7 +1,7 @@
 "use client";
 // Story Cuts: tell a new, original story over existing footage (free stock clips,
 // public-domain films). Footage → scenes → AI descriptions → AI story → voice + MP4.
-import { useEffect, useState } from "react";
+import { useEffect, useRef, useState } from "react";
 import { assetById, fileUrl, makeStoryCut, nowIso } from "@/lib/projectModel";
 import { aiApi } from "@/lib/client/ai";
 import { dropUnusedStock, useStoryCuts } from "@/lib/client/useStoryCuts";
@@ -10,13 +10,16 @@ import { newId } from "@/lib/projectModel";
 import type { ID, StoryCut, StoryCutLine, StoryCutSegment } from "@/lib/types";
 import { Dropdown } from "./Dropdown";
 import { EmptyState, Modal, UploadButton, useStudio } from "./studio";
+import { LibraryPickButton } from "./VideoLibrary";
+import { FootageFinder, useDownloadImports } from "./FootageFinder";
+import { useDownloads } from "@/lib/client/library";
 
 const SENSITIVITY = [
   { value: 0.2, label: "Fewer scenes (only hard cuts)" },
   { value: 0.3, label: "Normal" },
   { value: 0.45, label: "More scenes" },
 ];
-const KIND_LABEL: Record<StoryJobView["kind"], string> = { detect: "Scene detection", describe: "Scene descriptions", render: "Render", auto: "Find clips for my script", stock: "Find stock clips", check: "Check clips" };
+const KIND_LABEL: Record<StoryJobView["kind"], string> = { detect: "Scene detection", describe: "Scene descriptions", render: "Render", auto: "Find clips for my script", stock: "Find stock clips", check: "Check clips", kdenlive: "Kdenlive project" };
 
 /** "83", "1:23" or "1:02:03" → seconds; "" → null. */
 function parseTime(text: string): number | null {
@@ -36,6 +39,8 @@ const NUDGE = 0.5; // seconds per "earlier / later" click
 export function StoryCutStudio() {
   const { ws, project, notify, ai } = useStudio();
   const { jobs, tools, refresh } = useStoryCuts(ws);
+  const downloads = useDownloads();
+  useDownloadImports(ws, project, downloads.downloads, notify);
   const [selectedId, setSelectedId] = useState<ID | null>(project.storyCuts[0]?.id ?? null);
   const [busy, setBusy] = useState("");
   const [sensitivity, setSensitivity] = useState(0.3);
@@ -45,6 +50,7 @@ export function StoryCutStudio() {
   const [pickLineId, setPickLineId] = useState<ID | null>(null);
   const [rescan, setRescan] = useState(false);
   const [lineQuery, setLineQuery] = useState<Record<ID, string>>({});
+  const autoOpen = useRef(new Set<ID>()); // Kdenlive exports started here: open them when they finish
   // Ticks once a second while a job runs, so elapsed times stay live.
   const [now, setNow] = useState(() => Date.now());
   const anyRunning = jobs.some(j => j.status === "running");
@@ -53,6 +59,14 @@ export function StoryCutStudio() {
     const t = setInterval(() => setNow(Date.now()), 1000);
     return () => clearInterval(t);
   }, [anyRunning]);
+
+  useEffect(() => {
+    for (const j of jobs) {
+      if (j.kind !== "kdenlive" || !autoOpen.current.has(j.id) || j.status === "running") continue;
+      autoOpen.current.delete(j.id);
+      if (j.status === "succeeded") void aiApi.openKdenlive(project.id, j.id).then(() => notify("Opening Kdenlive… (the first start can take a few seconds)")).catch(e => notify(e instanceof Error ? e.message : String(e)));
+    }
+  }, [jobs, project.id, notify]);
 
   const cut = project.storyCuts.find(c => c.id === selectedId) ?? project.storyCuts[0] ?? null;
   const audioProviders = ai.providers?.audio ?? [];
@@ -80,12 +94,23 @@ export function StoryCutStudio() {
     setSelectedId(null);
   }
 
+  async function openKdenlive(jobId: ID) {
+    try {
+      await aiApi.openKdenlive(project.id, jobId);
+      notify("Opening Kdenlive… (the first start can take a few seconds)");
+    } catch (e) {
+      notify(e instanceof Error ? e.message : String(e));
+      alert(e instanceof Error ? e.message : String(e));
+    }
+  }
+
   async function start(kind: StoryJobView["kind"], extra: { overwrite?: boolean; sensitivity?: number; rescan?: boolean; resume?: boolean } = {}) {
     if (!cut) return;
     setBusy(kind);
     try {
       await ws.saveNow(); // the server reads the saved project
-      await aiApi.startStoryJob(project.id, { kind, cutId: cut.id, ...extra });
+      const job = await aiApi.startStoryJob(project.id, { kind, cutId: cut.id, ...extra });
+      if (kind === "kdenlive") autoOpen.current.add(job.id);
       await refresh();
     } catch (e) {
       notify(e instanceof Error ? e.message : String(e));
@@ -545,6 +570,7 @@ export function StoryCutStudio() {
   const style = styleById(cut.style);
   const autoJob = cutJobs.find(j => j.kind === "auto");
   const stockJob = cutJobs.find(j => j.kind === "stock");
+  const kdenliveJob = cutJobs.find(j => j.kind === "kdenlive");
 
   return (
     <div className="content story-cuts">
@@ -645,7 +671,9 @@ export function StoryCutStudio() {
           Use footage you&apos;re allowed to monetize: free stock clips (Pexels, Pixabay) or public-domain films (check each film&apos;s status).
           Clips from copyrighted movies are usually claimed by YouTube&apos;s Content ID.
         </p>
-        {cut.sources.length === 0 && <p className="small">Add one long film or several stock clips.</p>}
+        <FootageFinder cut={cut} dl={downloads} />
+        <span className="field-label">VIDEOS IN THIS STORY</span>
+        {cut.sources.length === 0 && <p className="small">Find footage above, upload your own videos, or add some from the Video Library. One long film or several clips both work.</p>}
         <div className="stack">
           {cut.sources.map((src, i) => (
             <div key={src.assetId} className="source-row">
@@ -660,12 +688,16 @@ export function StoryCutStudio() {
         </div>
         <div className="button-row">
           <Dropdown ariaLabel="Add a video" value={addId} onChange={v => setAddId(v)}
-            options={[{ value: "", label: addable.length ? "Choose a video from the library…" : "No other videos in the library" }, ...addable.map(a => ({ value: a.id, label: a.name }))]} />
+            options={[{ value: "", label: addable.length ? "Choose a video from this project…" : "No other videos in this project" }, ...addable.map(a => ({ value: a.id, label: a.name }))]} />
           <button className="button secondary" disabled={!addId} onClick={() => { editCut(c => { c.sources.push({ assetId: addId, start: null, end: null }); }, "Added footage to a story cut"); setAddId(""); }}>Add</button>
           <UploadButton label="Upload videos" accept="video/*" onFiles={files => ws.uploadFiles(files, (d, assets) => {
             const c = d.storyCuts.find(x => x.id === cut.id);
             if (c) for (const a of assets) if (a.kind === "video") c.sources.push({ assetId: a.id, start: null, end: null });
           }, "Uploaded footage for a story cut")} />
+          <LibraryPickButton onPick={ids => ws.importFromLibrary(ids, (d, assets) => {
+            const c = d.storyCuts.find(x => x.id === cut.id);
+            if (c) for (const a of assets) if (a.kind === "video" && !c.sources.some(x => x.assetId === a.id)) c.sources.push({ assetId: a.id, start: null, end: null });
+          }, "Added footage from the Video Library to a story cut")} />
         </div>
           {!ai.providers?.activeLlm && ai.providers && <p className="warn-text">Finding clips needs the AI: add GEMINI_API_KEY to .env.local (free at aistudio.google.com), then close the Wonderboy window and start it again.</p>}
           {cut.sources.length > 1 && <label className="check">
@@ -747,12 +779,16 @@ export function StoryCutStudio() {
         </div>
         <div className="button-row">
           <Dropdown ariaLabel="Add a video" value={addId} onChange={v => setAddId(v)}
-            options={[{ value: "", label: addable.length ? "Choose a video from the library…" : "No other videos in the library" }, ...addable.map(a => ({ value: a.id, label: a.name }))]} />
+            options={[{ value: "", label: addable.length ? "Choose a video from this project…" : "No other videos in this project" }, ...addable.map(a => ({ value: a.id, label: a.name }))]} />
           <button className="button secondary" disabled={!addId} onClick={() => { editCut(c => { c.sources.push({ assetId: addId, start: null, end: null }); }, "Added footage to a story cut"); setAddId(""); }}>Add</button>
           <UploadButton label="Upload videos" accept="video/*" onFiles={files => ws.uploadFiles(files, (d, assets) => {
             const c = d.storyCuts.find(x => x.id === cut.id);
             if (c) for (const a of assets) if (a.kind === "video") c.sources.push({ assetId: a.id, start: null, end: null });
           }, "Uploaded footage for a story cut")} />
+          <LibraryPickButton onPick={ids => ws.importFromLibrary(ids, (d, assets) => {
+            const c = d.storyCuts.find(x => x.id === cut.id);
+            if (c) for (const a of assets) if (a.kind === "video" && !c.sources.some(x => x.assetId === a.id)) c.sources.push({ assetId: a.id, start: null, end: null });
+          }, "Added footage from the Video Library to a story cut")} />
         </div>
         <div className="button-row">
           <Dropdown ariaLabel="Scene sensitivity" value={String(sensitivity)} onChange={v => setSensitivity(Number(v))}
@@ -832,8 +868,16 @@ export function StoryCutStudio() {
             <button className="button primary" disabled={!!busy || running.has("render") || !renderable || tools?.ok === false} onClick={() => void start("render")}>
               {running.has("render") ? "Rendering…" : "Render video"}
             </button>
+            <button className="button secondary" disabled={!!busy || running.has("kdenlive") || !renderable || tools?.ok === false} onClick={() => void start("kdenlive")}
+              title="Builds the same edit as a Kdenlive project (video, voice and film-sound tracks, a guide at every line) and opens it in Kdenlive">
+              {running.has("kdenlive") ? "Building the Kdenlive project…" : "Edit in Kdenlive"}
+            </button>
+            {kdenliveJob?.status === "succeeded" && <button className="tiny-button" onClick={() => void openKdenlive(kdenliveJob.id)}>Open the last Kdenlive project again</button>}
           </div>
+          <p className="muted small">“Edit in Kdenlive” records the voice (reusing earlier recordings), builds the timeline and opens it in Kdenlive, where you can fine-tune cuts, add music, titles and effects, then render from Kdenlive. Captions are saved as an .srt next to the project.</p>
           {renderLive(cutJobs.find(j => j.kind === "render"))}
+          {renderLive(kdenliveJob)}
+          {kdenliveJob?.status === "succeeded" && kdenliveJob.notes && <p className="muted small">Kdenlive project: {kdenliveJob.notes}</p>}
 
           {outputs.length > 0 && (
             <div className="stack story-outputs">

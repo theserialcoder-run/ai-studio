@@ -15,13 +15,14 @@ import { ScriptStudio } from "@/components/ScriptStudio";
 import { SettingsView, exportProjectJson } from "@/components/SettingsView";
 import { ShotPlanner } from "@/components/ShotPlanner";
 import { StoryCutStudio } from "@/components/StoryCutStudio";
+import { VideoLibrary } from "@/components/VideoLibrary";
 import { VoiceStudio } from "@/components/VoiceStudio";
 import { Dropdown } from "@/components/Dropdown";
 import { StudioContext, TABS, type StudioCtx, type Tab } from "@/components/studio";
 
 const ICONS: Record<Tab, string> = {
   Overview: "◫", Projects: "▦", "AI Companion": "✳", Script: "≡", Shots: "▤", Characters: "◉", Locations: "⌂",
-  Assets: "◈", "Image Studio": "▧", "Video Studio": "▷", "Voice Studio": "♪", "Story Cuts": "✂", Settings: "⚙",
+  Assets: "◈", "Video Library": "▣", "Image Studio": "▧", "Video Studio": "▷", "Voice Studio": "♪", "Story Cuts": "✂", Settings: "⚙",
 };
 
 export default function Home() {
@@ -108,6 +109,7 @@ export default function Home() {
             {view === "Characters" && <CharacterLibrary key={ctx.project.id} />}
             {view === "Locations" && <LocationLibrary key={ctx.project.id} />}
             {view === "Assets" && <AssetLibrary key={ctx.project.id} />}
+            {view === "Video Library" && <VideoLibrary key={`lib-${ctx.project.id}`} />}
             {view === "Image Studio" && <GenerationStudio key={`img-${ctx.project.id}`} mode="image" />}
             {view === "Video Studio" && <GenerationStudio key={`vid-${ctx.project.id}`} mode="video" />}
             {view === "Voice Studio" && <VoiceStudio key={`voice-${ctx.project.id}`} />}

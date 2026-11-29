@@ -7,9 +7,10 @@
 // the workspace in "conflict" state until the user reloads.
 import { useCallback, useEffect, useRef, useState } from "react";
 import { api, ApiError } from "./api";
+import { libraryApi } from "./library";
 import { migrateLegacyProject } from "./legacy";
 import { logActivity, nowIso, summarize } from "../projectModel";
-import type { Asset, Project, ProjectSummary } from "../types";
+import type { Asset, ID, Project, ProjectSummary } from "../types";
 
 export type SaveState = "idle" | "saving" | "saved" | "error" | "conflict";
 export type Recipe = (draft: Project) => void;
@@ -234,9 +235,28 @@ export function useWorkspace() {
     return assets;
   }, [mutate]);
 
+  /**
+   * Adds Video Library videos to the open project (hard links, no extra disk space) and optionally
+   * links them in the same edit. Videos already in the project are reused, not added twice.
+   */
+  const importFromLibrary = useCallback(async (videoIds: ID[], link?: (draft: Project, assets: Asset[]) => void, activity?: string): Promise<Asset[]> => {
+    const p = projectRef.current;
+    if (!p || videoIds.length === 0) return [];
+    const have = new Map(p.assets.filter(a => a.libraryId).map(a => [a.libraryId!, a]));
+    const missing = videoIds.filter(v => !have.has(v));
+    const added = missing.length ? await libraryApi.importToProject(p.id, missing) : [];
+    if (projectRef.current?.id !== p.id) return added;
+    mutate(d => {
+      for (const a of added) if (!d.assets.some(x => x.libraryId === a.libraryId)) d.assets.push(a);
+      const all = videoIds.map(v => d.assets.find(a => a.libraryId === v)).filter((a): a is Asset => !!a);
+      link?.(d, all);
+    }, activity ?? `Added ${videoIds.length === 1 ? "a video" : `${videoIds.length} videos`} from the Video Library`);
+    return added;
+  }, [mutate]);
+
   return {
     projects, project, status, loadError, saveState, saveError,
-    mutate, saveNow, openProject, createProject, deleteProject, renameProject, reloadProject, uploadFiles,
+    mutate, saveNow, openProject, createProject, deleteProject, renameProject, reloadProject, uploadFiles, importFromLibrary,
   };
 }
 

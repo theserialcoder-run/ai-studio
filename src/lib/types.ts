@@ -18,6 +18,8 @@ export interface Asset {
   tags: string[];
   notes: string;
   createdAt: string;
+  /** Set when the file is a hard link to a Video Library video (shares its cached scene scans). */
+  libraryId?: ID;
 }
 
 export interface Script {
@@ -185,6 +187,8 @@ export interface StoryCut {
    *  "stock": AI finds free stock clips (Pexels) per line. */
   mode: "story" | "script" | "stock";
   script: string;
+  /** Script mode: what footage to look for online (films, styles, links); used to plan YouTube/Archive searches. */
+  footageNotes: string;
   cast: StoryCastMember[];
   lines: StoryCutLine[]; // script mode timeline (array order = edit order)
   sources: StoryCutSource[];

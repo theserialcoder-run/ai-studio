@@ -13,6 +13,8 @@ import { activeLlm, chat } from "./ai/llm";
 import { fetchStock, runStockSearch, searchStock, secondsFor, stockConfigured } from "./stock";
 import { detectScenes, extractFrame, extractFramesEvery, mediaTools, probe, renderParts, type Probe, type RenderPart } from "./media";
 import { processState } from "./processState";
+import { buildKdenlive, buildSrt, openInKdenlive, type KdenliveClip } from "./kdenlive";
+import { cachedScan, copyLibraryFrame, storeDescriptions, storeScan } from "./library";
 import { findFile, isValidId, projectCacheDir, readProject, readSideFile, saveGeneratedFileFromPath, StorageError, updateSideFile } from "./storage";
 
 const MAX_RECORDS = 40;
@@ -79,7 +81,7 @@ async function loadCut(projectId: string, cutId: string): Promise<StoryCut> {
 /** Validates and queues a background job. */
 export async function startStoryJob(projectId: string, body: { kind?: unknown; cutId?: unknown; overwrite?: unknown; sensitivity?: unknown; rescan?: unknown; resume?: unknown }): Promise<StoryJob> {
   const kind = body.kind as StoryJobKind;
-  if (!["detect", "describe", "render", "auto", "stock", "check"].includes(kind)) bad("kind must be detect, describe, render, auto, stock or check.");
+  if (!["detect", "describe", "render", "auto", "stock", "check", "kdenlive"].includes(kind)) bad("kind must be detect, describe, render, auto, stock, check or kdenlive.");
   const cut = await loadCut(projectId, String(body.cutId ?? ""));
   if (kind !== "describe" && kind !== "stock") { const t = await mediaTools(); if (!t.ok) bad(t.error!); }
   if (kind === "stock") {
@@ -100,7 +102,7 @@ export async function startStoryJob(projectId: string, body: { kind?: unknown; c
     if (!cut.segments.some(s => s.frames.length)) bad("Detect scenes first.");
     if (!activeLlm()) bad("Describing scenes needs an AI text model that can see images. Set GEMINI_API_KEY in .env.local (free tier) and restart.");
   }
-  if (kind === "render") {
+  if (kind === "render" || kind === "kdenlive") {
     const clips = clipsFor(cut);
     if (!clips.length) bad(cut.mode === "story" ? "There are no scenes to render." : "No line has a clip yet. Find clips for your script first.");
     const p = audioProvider(cut.voice.providerId);
@@ -135,6 +137,7 @@ export async function startStoryJob(projectId: string, body: { kind?: unknown; c
       if (kind === "detect") await runDetect(projectId, fresh, job, sensitivity, progress);
       if (kind === "describe") await runDescribe(projectId, fresh, job, overwrite, progress);
       if (kind === "render") await runRender(projectId, fresh, job, progress);
+      if (kind === "kdenlive") await runKdenlive(projectId, fresh, job, progress);
       if (kind === "check") await runCheck(projectId, fresh, job, resume, progress);
       if (kind === "auto") await runAuto(projectId, fresh, job, sensitivity, rescan, progress);
       if (kind === "stock") {
@@ -160,7 +163,22 @@ async function runDetect(projectId: string, cut: StoryCut, job: StoryJob, sensit
   await patch(projectId, job.id, { status: "succeeded", segments, notes: `${segments.length} scenes, ${Math.round(total)} s of footage.`, finishedAt: nowIso() });
 }
 
-/** Finds scenes in the cut's sources and saves keyframes. Deletes the cut's old keyframes. */
+/** Asset id → Video Library id for the project's library videos. */
+async function libraryIdsOf(projectId: string): Promise<Map<ID, ID>> {
+  const project = await readProject(projectId).catch(() => null);
+  return new Map((project?.assets ?? []).filter(a => a.libraryId).map(a => [a.id, a.libraryId!]));
+}
+
+/** Keeps the longest scenes (more usable under a voice line), in film order. */
+function keepLongest<T extends { start: number; end: number }>(scenes: T[], max: number): T[] {
+  return scenes.length > max ? [...scenes].sort((a, b) => (b.end - b.start) - (a.end - a.start)).slice(0, max).sort((a, b) => a.start - b.start) : scenes;
+}
+
+/**
+ * Finds scenes in the cut's sources and saves keyframes. Deletes the cut's old keyframes.
+ * A whole Video Library video reuses its saved scan (scenes, keyframes, descriptions) when one exists
+ * at this sensitivity, and a fresh scan of one is saved to the library for every other project.
+ */
 async function detectSegments(projectId: string, cut: StoryCut, sensitivity: number, progress: (m: string) => void, totalSources = cut.sources.length): Promise<StoryCutSegment[]> {
   // Higher "sensitivity" in the UI = more cuts = lower ffmpeg scene threshold.
   const threshold = Math.round((0.7 - sensitivity) * 100) / 100;
@@ -168,6 +186,9 @@ async function detectSegments(projectId: string, cut: StoryCut, sensitivity: num
   // Each video gets a fair share of the scene limit, so one busy video (a meme compilation) can't crowd out the rest.
   const perVideo = Math.max(15, Math.floor(MAX_SCENES / Math.max(1, totalSources)));
   const seen = new Set<string>();
+  const libraryOf = await libraryIdsOf(projectId);
+  const toStore: { libraryId: ID; truncated: boolean; segs: (StoryCutSegment & { file: string })[] }[] = [];
+  await fs.mkdir(framesDir(projectId), { recursive: true });
   for (const [i, src] of cut.sources.entries()) {
     const f = await findFile(projectId, src.assetId);
     if (!f) bad("A footage file is missing from the project.");
@@ -179,16 +200,32 @@ async function detectSegments(projectId: string, cut: StoryCut, sensitivity: num
     const start = Math.min(Math.max(0, src.start ?? 0), Math.max(0, pr.duration - 1));
     const end = src.end && src.end > start + 1 ? Math.min(src.end, pr.duration) : pr.duration;
     const label = cut.sources.length > 1 ? ` (video ${i + 1} of ${cut.sources.length})` : "";
-    let scenes = await detectScenes(f!.filePath, start, end, threshold, frac => progress(`Finding scenes${label}… ${Math.round(frac * 100)}%`));
-    // Too many: keep the longest ones (more usable under a voice line), in film order.
-    if (scenes.length > perVideo) scenes = [...scenes].sort((a, b) => (b.end - b.start) - (a.end - a.start)).slice(0, perVideo).sort((a, b) => a.start - b.start);
-    for (const s of scenes) found.push({ id: randomUUID(), assetId: src.assetId, start: s.start, end: s.end, frames: [], description: "", narration: "", skip: false, file: f!.filePath });
+    const whole = start < 0.05 && end > pr.duration - 0.05;
+    const libraryId = whole ? libraryOf.get(src.assetId) : undefined;
+
+    const cached = libraryId ? await cachedScan(libraryId, threshold, perVideo).catch(() => null) : null;
+    if (cached) {
+      progress(`Reusing the saved scenes from the Video Library${label}…`);
+      for (const s of keepLongest(cached.scenes, perVideo)) {
+        const frames: string[] = [];
+        for (const fr of s.frames) {
+          const name = `${randomUUID()}.jpg`;
+          if (await copyLibraryFrame(fr, path.join(framesDir(projectId), name))) frames.push(name);
+        }
+        found.push({ id: randomUUID(), assetId: src.assetId, start: s.start, end: s.end, frames, description: s.description, narration: "", skip: false, file: f!.filePath });
+      }
+    } else {
+      const all = await detectScenes(f!.filePath, start, end, threshold, frac => progress(`Finding scenes${label}… ${Math.round(frac * 100)}%`));
+      const segs = keepLongest(all, perVideo).map(s => ({ id: randomUUID(), assetId: src.assetId, start: s.start, end: s.end, frames: [] as string[], description: "", narration: "", skip: false, file: f!.filePath }));
+      found.push(...segs);
+      if (libraryId) toStore.push({ libraryId, truncated: all.length > perVideo, segs });
+    }
     if (found.length > MAX_SCENES) bad(`Found more than ${MAX_SCENES} scenes. Set a shorter start/end range, or lower the sensitivity.`);
   }
 
-  await fs.mkdir(framesDir(projectId), { recursive: true });
-  for (const [i, s] of found.entries()) {
-    progress(`Saving keyframes… ${i + 1} of ${found.length}`);
+  const todo = found.filter(s => !s.frames.length);
+  for (const [i, s] of todo.entries()) {
+    progress(`Saving keyframes… ${i + 1} of ${todo.length}`);
     const len = segmentLength(s);
     const times = len < 3 ? [s.start + len / 2] : [s.start + len * 0.3, s.start + len * 0.7];
     for (const t of times) {
@@ -197,10 +234,30 @@ async function detectSegments(projectId: string, cut: StoryCut, sensitivity: num
       s.frames.push(name);
     }
   }
-  const segments: StoryCutSegment[] = found.map(s => ({ id: s.id, assetId: s.assetId, start: s.start, end: s.end, frames: s.frames, description: "", narration: "", skip: false }));
+  for (const t of toStore) {
+    progress("Saving the scenes to the Video Library…");
+    await storeScan(t.libraryId, {
+      threshold, limit: perVideo, truncated: t.truncated,
+      scenes: t.segs.map(s => ({ start: s.start, end: s.end, framePaths: s.frames.map(fr => path.join(framesDir(projectId), fr)), description: "" })),
+    }).catch(e => console.error("Could not save the scan to the Video Library:", e));
+  }
+  const segments: StoryCutSegment[] = found.map(s => ({ id: s.id, assetId: s.assetId, start: s.start, end: s.end, frames: s.frames, description: s.description, narration: "", skip: false }));
   // Old keyframes of this cut are no longer referenced once the client imports the new scenes.
   for (const s of cut.segments) for (const fr of s.frames) { const p = framePath(projectId, fr); if (p) await fs.rm(p, { force: true }); }
   return segments;
+}
+
+/** Saves new scene descriptions of library videos back to the library, so other projects get them too. */
+async function rememberDescriptions(projectId: string, segments: StoryCutSegment[], descriptions: Record<ID, string>) {
+  const libraryOf = await libraryIdsOf(projectId);
+  const byVideo = new Map<ID, { start: number; end: number; description: string }[]>();
+  for (const s of segments) {
+    const lib = libraryOf.get(s.assetId);
+    const d = descriptions[s.id];
+    if (!lib || !d) continue;
+    byVideo.set(lib, [...(byVideo.get(lib) ?? []), { start: s.start, end: s.end, description: d }]);
+  }
+  for (const [lib, items] of byVideo) await storeDescriptions(lib, items).catch(e => console.error("Could not save descriptions to the Video Library:", e));
 }
 
 /* -------------------------------------------------------------- describe */
@@ -269,6 +326,7 @@ async function describeSegments(projectId: string, segments: StoryCutSegment[], 
         if (batch[idx] && typeof sc.description === "string" && sc.description.trim()) descriptions[batch[idx].id] = sc.description.trim().slice(0, 800);
       }
       await onBatch({ ...descriptions });
+      await rememberDescriptions(projectId, batch, descriptions);
     }
   } catch (e) {
     if (Object.keys(descriptions).length) {
@@ -722,7 +780,10 @@ function clipsFor(cut: StoryCut): Clip[] {
 
 const MIN_CLIP = 2; // seconds; very short lines still show their picture for a moment
 
-async function runRender(projectId: string, cut: StoryCut, job: StoryJob, progress: (m: string) => void) {
+interface PreparedPart extends RenderPart { sourceDuration: number; voiceSeconds: number; narration: string }
+
+/** Records (or reuses) each line's voice and works out every clip's place and length: shared by the render and the Kdenlive export. */
+async function prepareEdit(projectId: string, cut: StoryCut, progress: (m: string) => void): Promise<{ parts: PreparedPart[]; extended: number }> {
   const segs = clipsFor(cut);
   const voiced = segs.filter(s => s.narration);
   const voiceDir = path.join(projectCacheDir(projectId), "voice");
@@ -749,7 +810,7 @@ async function runRender(projectId: string, cut: StoryCut, job: StoryJob, progre
 
   progress("Preparing the edit…");
   const probes = new Map<ID, { file: string; still: boolean; info: Probe }>();
-  const parts: RenderPart[] = [];
+  const parts: PreparedPart[] = [];
   let extended = 0;
   for (const s of segs) {
     if (!probes.has(s.assetId)) {
@@ -766,9 +827,16 @@ async function runRender(projectId: string, cut: StoryCut, job: StoryJob, progre
       ? (v ? Math.max(MIN_CLIP, v.seconds + VOICE_PAD) : scene)
       : Math.max(scene, v ? v.seconds + VOICE_PAD : 0);
     if (duration > scene + 0.05) extended++;
-    parts.push({ file: src.file, start: s.start, duration, hasAudio: src.info.hasAudio, voiceFile: v?.file ?? null, still: src.still });
+    parts.push({
+      file: src.file, start: s.start, duration, hasAudio: src.info.hasAudio, voiceFile: v?.file ?? null, still: src.still,
+      sourceDuration: src.info.duration, voiceSeconds: v?.seconds ?? 0, narration: s.narration,
+    });
   }
+  return { parts, extended };
+}
 
+async function runRender(projectId: string, cut: StoryCut, job: StoryJob, progress: (m: string) => void) {
+  const { parts, extended } = await prepareEdit(projectId, cut, progress);
   const workDir = path.join(projectCacheDir(projectId), `render-${job.id}`);
   const out = path.join(workDir, "out.mp4");
   try {
@@ -783,4 +851,51 @@ async function runRender(projectId: string, cut: StoryCut, job: StoryJob, progre
   } finally {
     await fs.rm(workDir, { recursive: true, force: true });
   }
+}
+
+/* --------------------------------------------------------------- Kdenlive */
+
+/** Folder of a cut's Kdenlive export: data/projects/<id>/kdenlive/<cut id>/ (kept; not a cache). */
+export function kdenliveDir(projectId: string, cutId: string): string {
+  if (!isValidId(cutId)) bad("Invalid story cut id.");
+  return path.join(path.dirname(projectCacheDir(projectId)), "kdenlive", cutId);
+}
+
+/** Writes the cut's edit as a Kdenlive project (+ captions); the voice lines are linked next to it so the project doesn't depend on the cache. */
+async function runKdenlive(projectId: string, cut: StoryCut, job: StoryJob, progress: (m: string) => void) {
+  const { parts, extended } = await prepareEdit(projectId, cut, progress);
+  progress("Writing the Kdenlive project…");
+  const dir = kdenliveDir(projectId, cut.id);
+  const voiceDir = path.join(dir, "voice");
+  await fs.rm(voiceDir, { recursive: true, force: true });
+  await fs.mkdir(voiceDir, { recursive: true });
+  const clips: KdenliveClip[] = [];
+  for (const [i, p] of parts.entries()) {
+    let voiceFile: string | null = null;
+    if (p.voiceFile) {
+      voiceFile = path.join(voiceDir, `line-${String(i + 1).padStart(3, "0")}.wav`);
+      await fs.link(p.voiceFile, voiceFile).catch(() => fs.copyFile(p.voiceFile!, voiceFile!));
+    }
+    clips.push({ file: p.file, sourceDuration: p.sourceDuration, hasAudio: p.hasAudio, still: !!p.still, start: p.start, duration: p.duration, voiceFile, voiceSeconds: p.voiceSeconds, label: p.narration });
+  }
+  const name = (cut.title.trim() || "Story cut").replace(/[^\p{L}\p{N} _-]+/gu, "").trim().slice(0, 60) || "Story cut";
+  const file = path.join(dir, `${name}.kdenlive`);
+  for (const old of await fs.readdir(dir)) if (/\.(kdenlive|srt)$/.test(old)) await fs.rm(path.join(dir, old), { force: true });
+  await fs.writeFile(file, buildKdenlive(clips, { title: cut.title, filmVolume: cut.filmVolume, root: dir }));
+  const srt = buildSrt(clips);
+  if (srt) await fs.writeFile(path.join(dir, `${name}.srt`), srt);
+  const total = parts.reduce((n, p) => n + p.duration, 0);
+  await patch(projectId, job.id, {
+    status: "succeeded", kdenlive: file, finishedAt: nowIso(),
+    notes: `${parts.length} clips, ${Math.floor(total / 60)}:${String(Math.round(total % 60)).padStart(2, "0")} long: video track, voice track and film sound (${Math.round(cut.filmVolume * 100)}%), a guide at every line${srt ? ", captions in the .srt next to it (Kdenlive: Project → Subtitles → Import)" : ""}.${extended ? ` ${extended} clip${extended > 1 ? "s run" : " runs"} past the scene to fit the voice.` : ""}`,
+  });
+}
+
+/** Opens a finished Kdenlive export (by job id, so no path comes from the browser). */
+export async function openKdenliveJob(projectId: string, jobId: string): Promise<void> {
+  const job = (await readSideFile<StoryJob[]>(projectId, "storycuts", [])).find(j => j.id === jobId && j.kind === "kdenlive");
+  if (!job?.kdenlive) bad("That Kdenlive export isn't there any more. Export again.", 404);
+  const dir = path.dirname(kdenliveDir(projectId, job!.cutId));
+  if (!path.resolve(job!.kdenlive!).startsWith(path.resolve(dir) + path.sep)) bad("Invalid export path.", 400);
+  await openInKdenlive(job!.kdenlive!);
 }

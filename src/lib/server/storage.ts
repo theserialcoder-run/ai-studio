@@ -34,7 +34,7 @@ const filesDir = (id: string) => path.join(projectDir(id), "files");
 
 // Serialize writes per project so concurrent requests can't interleave.
 const locks = processState("fileLocks", () => new Map<string, Promise<unknown>>());
-function withLock<T>(key: string, fn: () => Promise<T>): Promise<T> {
+export function withLock<T>(key: string, fn: () => Promise<T>): Promise<T> {
   const prev = locks.get(key) ?? Promise.resolve();
   const next = prev.catch(() => {}).then(fn);
   locks.set(key, next);

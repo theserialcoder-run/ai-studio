@@ -1095,3 +1095,82 @@ select.field:focus { border-color: var(--gold); box-shadow: 0 0 0 3px rgba(221, 
 select.field option, select.field optgroup { background: #1e1e1a; color: var(--text); }
 select.field option:checked { background: #3a3424; color: var(--gold); }
 select.field:disabled { opacity: 0.5; cursor: not-allowed; }
+
+/* ==========================================================================
+   Video Library
+   ========================================================================== */
+.vlib { display: grid; grid-template-columns: 230px minmax(0, 1fr); gap: 16px; align-items: start; }
+.vlib-main { display: flex; flex-direction: column; gap: 14px; min-width: 0; }
+.vlib-main > .panel { margin: 0; }
+.vlib-collections { display: flex; flex-direction: column; gap: 2px; padding: 6px 12px 14px; position: sticky; top: 90px; }
+.vlib-collections .field-label { margin: 10px 0 8px; }
+.vlib-col { display: flex; justify-content: space-between; align-items: center; gap: 8px; width: 100%; padding: 8px 10px; border: 1px solid transparent; border-radius: 6px; background: none; color: var(--text); font-size: var(--fs-sm); text-align: left; }
+.vlib-col span { overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+.vlib-col small { color: var(--muted); font-family: var(--font-mono); font-size: var(--fs-micro); }
+.vlib-col:hover { background: #22221d; }
+.vlib-col.active { border-color: var(--gold); background: #2c281f; box-shadow: var(--glow-gold); }
+.vlib-col.active small { color: var(--gold); }
+.vlib-new { align-self: flex-start; margin-top: 8px; }
+.vlib-col-form { display: flex; flex-direction: column; gap: 6px; margin-top: 8px; }
+.vlib-col-actions { margin-top: 10px; }
+.vlib-card { position: relative; }
+.vlib-card.selected { border-color: var(--gold); box-shadow: var(--glow-gold); }
+.vlib-open { display: block; width: 100%; padding: 0; border: 0; background: none; color: var(--text); text-align: left; }
+.vlib-thumb { position: relative; display: block; }
+.vlib-duration { position: absolute; right: 6px; bottom: 6px; padding: 1px 6px; border-radius: 3px; background: rgba(0, 0, 0, 0.75); color: var(--text); font-family: var(--font-mono); font-size: var(--fs-micro); }
+.vlib-check { position: absolute; top: 6px; left: 6px; margin: 0; padding: 4px 6px 2px; border-radius: 4px; background: rgba(0, 0, 0, 0.6); cursor: pointer; }
+.vlib-check input { accent-color: var(--gold); width: 16px; height: 16px; }
+.vlib-selection { display: flex; flex-wrap: wrap; align-items: center; gap: 10px; padding: 10px 16px; border-color: #5a5139; }
+.vlib-selection b { color: var(--gold); font-size: var(--fs-sm); }
+.vlib-selection > .dropdown { flex: 0 1 200px; }
+.vlib-upload { display: flex; flex-direction: column; gap: 8px; padding: 12px 16px; font-size: var(--fs-sm); }
+.vlib-bar { display: block; height: 6px; border-radius: 3px; background: #10100e; overflow: hidden; }
+.vlib-bar span { display: block; height: 100%; background: linear-gradient(90deg, var(--gold), var(--green)); transition: width 0.3s; }
+.vlib-picker-bar { padding: 0 0 14px; }
+
+@media (max-width: 900px) {
+  .vlib { grid-template-columns: 1fr; }
+  .vlib-collections { position: static; flex-direction: row; flex-wrap: wrap; gap: 6px; }
+  .vlib-collections .field-label { width: 100%; }
+  .vlib-col { width: auto; }
+}
+
+/* Find footage online (Story Cuts) + downloads */
+.footage-finder { margin: 16px 0 6px; padding: 16px; border: 1px solid var(--line); border-radius: 7px; background: var(--panel2); }
+.footage-finder h4 { margin: 0 0 6px; font-size: var(--fs-md); font-weight: 600; color: var(--teal); }
+.footage-finder h4 small { font-weight: 400; font-size: var(--fs-sm); }
+.footage-options { display: flex; flex-wrap: wrap; align-items: center; gap: 8px 18px; margin: 4px 0 12px; }
+.footage-options .check.inline { padding: 0; align-self: center; }
+.footage-options > .dropdown { flex: 0 1 180px; }
+.footage-row { margin-top: 16px; padding-top: 14px; border-top: 1px solid var(--line); }
+.footage-row .field-label { margin-top: 0; }
+.footage-query { display: flex; gap: 10px; align-items: center; margin-bottom: 4px; }
+.footage-query .field { flex: 1; min-width: 0; }
+.footage-link { overflow-wrap: anywhere; font-family: var(--font-mono); font-size: var(--fs-xs); }
+.footage-grid { display: grid; grid-template-columns: repeat(auto-fill, minmax(190px, 1fr)); gap: 10px; margin-top: 10px; }
+.footage-card { position: relative; background: #141411; border: 2px solid var(--line); border-radius: 6px; overflow: hidden; }
+.footage-card.selected { border-color: var(--gold); box-shadow: var(--glow-gold); }
+.footage-pick { display: block; width: 100%; padding: 0; border: 0; background: none; color: var(--text); text-align: left; }
+.footage-pick .asset-preview { height: 110px; }
+.footage-tick { position: absolute; top: 6px; left: 6px; width: 26px; height: 26px; display: grid; place-items: center; border-radius: 50%; background: var(--gold); color: #1a1a17; font-weight: 700; }
+.footage-body { display: block; padding: 8px 10px 30px; }
+.footage-body strong { display: -webkit-box; -webkit-line-clamp: 2; -webkit-box-orient: vertical; overflow: hidden; font-size: var(--fs-xs); font-weight: 600; line-height: 1.35; }
+.footage-body small { display: block; color: var(--muted); font-size: var(--fs-micro); margin: 4px 0 6px; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+.footage-open { position: absolute; right: 8px; bottom: 6px; color: var(--teal); }
+.footage-download { display: flex; flex-wrap: wrap; align-items: flex-end; gap: 12px; margin-top: 16px; padding-top: 14px; border-top: 1px solid var(--line); }
+.footage-download label { margin: 0; min-width: 220px; }
+.footage-download small { flex-basis: 100%; }
+.download-list { margin-top: 14px; }
+.download-list .field-label { margin-top: 0; }
+.download-row { display: flex; align-items: center; gap: 12px; padding: 8px 0; border-bottom: 1px solid var(--line); }
+.download-row:last-child { border-bottom: 0; }
+.download-row img, .download-thumb { width: 80px; height: 45px; flex-shrink: 0; object-fit: cover; border-radius: 4px; background: #10100e; display: grid; place-items: center; color: var(--teal); }
+.download-info { flex: 1; min-width: 0; display: flex; flex-direction: column; gap: 4px; }
+.download-info b { font-size: var(--fs-sm); font-weight: 600; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+.download-info small { color: var(--muted); font-size: var(--fs-xs); overflow-wrap: anywhere; }
+.vlib-downloads { padding: 12px 16px; }
+.vlib-downloads .download-list { margin-top: 0; }
+@media (max-width: 620px) {
+  .footage-query { flex-wrap: wrap; }
+  .footage-download label { min-width: 0; flex: 1 1 100%; }
+}

@@ -77,6 +77,12 @@ src/
       comfyui/route.ts               GET status (?check=1 contacts ComfyUI) · PUT {url, authHeader?, clearAuth?}
       projects/[id]/storycuts/       jobs GET/POST (detect|describe|render|auto|stock|check; `resume`) · story POST · script POST {action: cast|match} · stock POST {action: swap|search} · frames/[name] GET · still GET ?asset&t (a cached frame at any time: the first frame of each line's piece)
       providers/route.ts             GET provider registry (status + capabilities, no secrets)
+      library/…                      Video Library: GET view · POST bulk move/delete; upload POST (raw body, streamed); videos/[vid] PATCH/DELETE, file GET (Range); frames/[name] GET; collections POST, [cid] PATCH/DELETE
+      library/search/                POST {query, youtube?, archive?, ccOnly?} → {results, errors} (search only)
+      library/downloads/             GET {downloads (+live progress), ytdlp status} (?check=1 re-checks) · POST {action: start|cancel|retry|install-ytdlp}
+      projects/[id]/storycuts/kdenlive/ POST {jobId} → opens that export in Kdenlive
+      projects/[id]/storycuts/footage/ POST {cutId, notes?} → {searches, links, by} (AI search plan)
+      projects/[id]/library/         POST {action: import, videoIds} → assets (hard links) · {action: save, assetIds, collectionId?} → links
   components/
     studio.tsx                       StudioContext/useStudio, TABS, shared UI (fields, Modal, AssetPreview, ReferenceImages…)
     CompanionView.tsx                AI chat: conversations, voice in/out, proposals
@@ -84,6 +90,8 @@ src/
     ScriptStudio.tsx, ScriptAssistant.tsx
     ShotPlanner.tsx, ContinuityPicker.tsx, CharacterLibrary.tsx, LocationLibrary.tsx, AssetLibrary.tsx
     GenerationStudio.tsx             Image/Video Studio: provider, shot/refs, source/start frame, settings, jobs
+    VideoLibrary.tsx                 Video Library tab (collections, tags, licence, upload with progress) + LibraryPickButton (used by Story Cuts)
+    FootageFinder.tsx                Find footage online (Story Cuts script mode): AI searches → YouTube/Archive results → downloads; DownloadList, YtdlpSetup, LinkDownloader, useDownloadImports
     StoryCutStudio.tsx               Story Cuts: footage → scenes → AI descriptions → AI story → voice + MP4 render
     VoiceStudio.tsx                  Text-to-speech: engine/voice, speed or style, text from scenes, shot link, history
     DashboardView.tsx, ProjectsView.tsx, SettingsView.tsx (incl. AI providers panel)
@@ -92,10 +100,12 @@ src/
     types.ts                         Domain types
     projectModel.ts                  PURE: factories, normalizeProject, selectors, cascading mutations
     continuity.ts                    PURE: ContinuityBundle + prompt text for a shot / manual selection
+    library.ts                       PURE: Video Library types (LibraryVideo, scans, collections), LICENSES, helpers
     storyCut.ts                      PURE: story styles, word budget (2.4 words/s × speed), StoryJob types
     proposals.ts                     PURE: Proposal types, normalizeProposal(s), applyProposal, chat-block parsing
     ai/types.ts                      Shared AI types (caps, provider info, GenerationRequest/Record, Conversation)
     client/api.ts, client/useWorkspace.ts, client/legacy.ts
+    client/library.ts                libraryApi (XHR upload with progress) + useLibrary
     client/ai.ts                     AI route wrappers + prepareImage (canvas downscale for references)
     client/useAi.ts                  Providers + generation polling; imports finished outputs into the project once
     server/storage.ts                fs persistence, side files, generated-file saving (server-only)
@@ -107,6 +117,10 @@ src/
     server/ai/comfyui.ts             ComfyUI on your GPU: Z-Image Turbo + Qwen-Image-Edit workflows, /object_info model check, upload/queue/history/view, status check
     server/media.ts                  ffmpeg/ffprobe via spawn (no shell): probe, scene detection, keyframes, 1080p render + concat
     server/storycut.ts               Story Cut jobs (detect/describe/render, one at a time), writeStory, keyframe paths
+    server/library.ts                Video Library storage: streamed upload, probe + thumbnail, hard-link import/save, collections, scene-scan cache (cachedScan/storeScan/storeDescriptions)
+    server/kdenlive.ts               Kdenlive export: buildKdenlive (MLT XML in Kdenlive's 1.04 format, which Kdenlive upgrades on open; no `kdenlive:projectTractor` on the last tractor or the timeline loads empty; every bin clip and its timeline copies share a `kdenlive:control_uuid`, which current Kdenlive uses to link them; tracks A1 film sound + volume effect, A2 voice, V1 clips; guides per line), buildSrt, openInKdenlive (KDENLIVE_CMD → kdenlive → flatpak org.kde.kdenlive, detached)
+    server/ytdlp.ts                  yt-dlp (YTDLP_PATH → data/bin/yt-dlp → PATH): status, install from GitHub (button), YouTube search (CC filter), download; Internet Archive search + download via archive.org's API (no yt-dlp)
+    server/footage.ts                Download queue (one at a time, cancel/retry, data/library/downloads.json), combined search, AI search plan
     server/stock.ts                  Pixabay (preferred) / Pexels stock search/download for Story Cuts stock mode; script → lines + searches (AI or bracket-note fallback)
     server/processState.ts           globalThis-backed state (job maps, queues, locks, Kokoro) that survives dev recompiles
     server/settings.ts               data/settings.json (ComfyUI address + optional auth header), sync cached read
@@ -127,6 +141,12 @@ data/projects/<id>/generations.json      generation job records (server-owned)
 data/projects/<id>/conversations.json    AI conversations (server-owned)
 data/projects/<id>/storycuts.json        Story Cut job records (server-owned)
 data/projects/<id>/cache/                keyframes/thumbnails, cached voice lines, downloads and render temp (derived; safe to delete)
+data/library/library.json                Video Library: videos + collections + cached scene scans (server-owned, locked writes)
+data/library/files/<id>.<ext>            library videos (projects use them through hard links)
+data/library/frames/                     library thumbnails and cached scan keyframes
+data/projects/<id>/kdenlive/<cutId>/      Kdenlive export: <title>.kdenlive, <title>.srt, voice/line-NNN.wav (hard links; kept, not a cache)
+data/library/downloads.json              download records (server-owned); data/library/tmp/ = downloads in progress
+data/bin/yt-dlp                          yt-dlp installed by the app's button (official zipapp)
 data/settings.json                       server settings edited in the UI (ComfyUI address/auth; never sent to the browser)
 data/models/                             Kokoro model cache (downloaded on first TTS use)
 ```
@@ -138,7 +158,8 @@ data/models/                             Kokoro model cache (downloaded on first
 
 ## Data model highlights (`src/lib/types.ts`)
 
-- Story cuts: `project.storyCuts[]` with `mode` (`stock`: user script → lines with a stock-site `query` and found `stock` options; the chosen clip is downloaded as a `stock`-tagged asset + segment, unused ones are deleted on swap/re-run (`dropUnusedStock`); `story`: AI writes narration per scene; `script`, the default: user script → `cast` + `lines[]` each pointing at a chosen scene with AI `options`; the `auto` job runs detect → describe → cast → match → check in one go and stores partial results on the job (it scans only when asked, on the first run, or for videos added since — `scanPlan` ignores a file added twice, which never gets scenes of its own); failed jobs show **Resume**, which restarts the step with finished work skipped (`check` takes `resume: true` to skip lines that already have a `fit`); `check` (also its own job, script mode only) extracts ~1 frame/1.5 s of each line's scene and up to 2 alternatives (same video when mixing), and the vision model picks the best scene, the start second (`line.offset`) and a `fit` rating (good/loose/poor); `linePiece()` in `storyCut.ts` is the shared rule for which part of the scene a line uses; `mix` (default on) with several videos: scenes are labelled `[video N]`, the AI is told to spread picks evenly, casting is skipped, and `matchFor` balances picks per video, using a random unused scene from the least-used video when every suggestion is from an overused one), `sources` (video assets + optional range), `segments` (array order = edit order; start/end in the source, keyframes, description, narration, skip), voice settings, `filmVolume`, `outputAssetIds`. Job results (scenes, descriptions, renders) are imported by `useStoryCuts` once, tracked in `importedGenerationIds`.
+- Story cuts: `footageNotes` (what to look for online; links in it are offered as downloads). `project.storyCuts[]` with `mode` (`stock`: user script → lines with a stock-site `query` and found `stock` options; the chosen clip is downloaded as a `stock`-tagged asset + segment, unused ones are deleted on swap/re-run (`dropUnusedStock`); `story`: AI writes narration per scene; `script`, the default: user script → `cast` + `lines[]` each pointing at a chosen scene with AI `options`; the `auto` job runs detect → describe → cast → match → check in one go and stores partial results on the job (it scans only when asked, on the first run, or for videos added since — `scanPlan` ignores a file added twice, which never gets scenes of its own); failed jobs show **Resume**, which restarts the step with finished work skipped (`check` takes `resume: true` to skip lines that already have a `fit`); `check` (also its own job, script mode only) extracts ~1 frame/1.5 s of each line's scene and up to 2 alternatives (same video when mixing), and the vision model picks the best scene, the start second (`line.offset`) and a `fit` rating (good/loose/poor); `linePiece()` in `storyCut.ts` is the shared rule for which part of the scene a line uses; `mix` (default on) with several videos: scenes are labelled `[video N]`, the AI is told to spread picks evenly, casting is skipped, and `matchFor` balances picks per video, using a random unused scene from the least-used video when every suggestion is from an overused one), `sources` (video assets + optional range), `segments` (array order = edit order; start/end in the source, keyframes, description, narration, skip), voice settings, `filmVolume`, `outputAssetIds`. Job results (scenes, descriptions, renders) are imported by `useStoryCuts` once, tracked in `importedGenerationIds`.
+- Video Library: shared by all projects, outside `project.json`. A project asset with `libraryId` is a hard link to a library video (`importToProject`, falls back to a copy across file systems), so removing either side never breaks the other. `detectSegments` reuses a library video's `LibraryScan` when the whole video is used at the same threshold (and the scan wasn't truncated below this run's per-video limit), copying its keyframes into the project cache; fresh whole-video scans and new descriptions are written back (`storeScan`, `storeDescriptions`, matched by start/end).
 - Project: `scripts`, `scenes` (array order = scene order per script), `shots` (array order = shot order per scene), `characters` (+ `variations`), `locations` (+ `angles`), `assets`, `activity`, `importedGenerationIds`.
 - Shot: camera fields, `characters: {characterId, variationId}[]`, `locationId`, `locationAngleId`, `assetIds` (references), and `generatedAssetIds` (AI takes).
 - Shot and scene numbers are derived (`shotNumber`, `sceneNumber`). Never store them.
@@ -154,6 +175,8 @@ data/models/                             Kokoro model cache (downloaded on first
 - **ComfyUI:** API-format graphs built in `comfyui.ts`. Before each job it fetches `/object_info/<Class>` to check model files exist and to fill defaults for required inputs newer ComfyUI versions add (`fillDefaults`). Progress comes from polling `/queue` + `/history`. It never starts/stops pods. Verify node names against the official templates in Comfy-Org/workflow_templates when changing workflows.
 - **Story Cuts** need ffmpeg on the machine (`sudo apt install ffmpeg`, or `FFMPEG_PATH`/`FFPROBE_PATH`); the UI shows setup if missing. Jobs run one at a time (RAM). Scene description sends keyframes to the active LLM as images (`LlmMessage.images`: Gemini `inline_data`, OpenAI-compatible `image_url`). Render (`clipsFor`): story mode — each scene lasts max(scene, voice + 0.5 s); script mode — each line's clip starts at its `offset` in the scene and follows the voice (min 2 s), continuing into later footage if the voice is longer; 1920×1080 pad, 30 fps, libx264 veryfast CRF 21, AAC; silent sources get a silent track; parts joined with the concat demuxer.
 - **Stock clips:** Pixabay when `PIXABAY_API_KEY` is set (`/api/` and `/api/videos/`, key as a query param, plain-text errors, 100 req/60 s, results cached 24 h in `data/cache/pixabay/` as its terms require; video "medium" rendition ≤1920 px, landscape only; fresh link via `?id=` before download). Otherwise Pexels: `PEXELS_API_KEY` (free; 200 requests/hour). Auth header is the raw key; endpoints `/v1/videos/search`, `/v1/search`, `/v1/videos/videos/:id` (fresh signed link before download, since `player.vimeo.com` links can expire). Downloads only from https Pexels/Vimeo hosts, streamed to disk. Picks the widest MP4 ≤1920 px. Without an AI key, lines/queries come from bracket notes (`planWithoutAi`: names/titles stripped). Photos render with a zoompan "Ken Burns" (about 5× slower than real time on the dev CPU).
+- **Kdenlive:** the `kdenlive` Story Cut job runs `prepareEdit` (shared with `runRender`: voice per line, clip lengths) and writes the project with the same timing as the MP4 render (voice 150 ms into each clip, film sound at `filmVolume`). Photos are plain stills (no zoom). The browser opens it by job id (`POST storycuts/kdenlive {jobId}`, path checked to be inside the project's kdenlive folder); Story Cuts opens it automatically when an export it started finishes. Validated with the Flatpak's `melt` and by opening in Kdenlive 26.08 (its log shows `qml: loaded clip:` per placed clip); reference files: `tests/dataset/*.kdenlive` in KDE/kdenlive. Check new layouts the same way (`flatpak run --command=melt org.kde.kdenlive file.kdenlive -consumer avformat:out.mp4`).
+- **Online footage:** `planSearches` (AI, or the notes/bracket notes without a key) → `searchFootage` (YouTube via yt-dlp `--flat-playlist`, CC filter `sp=EgIwAQ%3D%3D`; Archive via `advancedsearch.php`) → the user ticks videos → `startDownloads` queues them (one at a time). Archive items download through `archive.org/metadata` + `/download` (no yt-dlp); others through yt-dlp (`-S res:<h>,ext:mp4:m4a`, merge to mp4, `--js-runtimes node:<process.execPath>` when supported). Finished videos go to the library (`addDownloaded`; same page = `footageKey` match, never downloaded twice) and the client adds them to the cut once (`useDownloadImports`, tracked in `importedGenerationIds`). Standard-licence YouTube videos are labelled `copyrighted` and the UI confirms before downloading them. Never install/update yt-dlp without the user pressing the button.
 - **Long calls** (Gemini image/video) use `postJsonLong` (`node:https`, up to 20 min), because undici `fetch` has a 5-minute header timeout. fal.ai uses its queue (submit → poll `status_url` → `response_url`). Gemini Omni uses `delivery: "uri"`, then polls Files API state and downloads.
 - **Text:** `chat()` uses `LLM_PROVIDER`, or else the first configured provider (Gemini, then OpenAI-compatible). Busy/rate-limited answers (502/503/504 → status 502, and 429) are retried after 5, 15 and 40 s (`onRetry` reports the wait to job progress); Gemini then tries `GEMINI_FALLBACK_MODEL` (default `gemini-3.5-flash-lite`) once and otherwise reports the original error. Stock mode falls back to `planWithoutAi` if the AI is unavailable. The companion sends the last 24 messages plus a live project context (`projectContext`, IDs included, ~40k chars max). The client calls `ws.saveNow()` before chat and assist so the server reads current data.
 - **Proposals:** the companion appends a ` ```wonderboy {"proposals":[…]} ``` ` block, and the assistant returns JSON. Both go through `normalizeProposal` (IDs validated against the project). `applyProposal` never deletes. A script replacement needs `replace: true`, which the UI sends only after `confirm()`. Scene updates and logline replacement also ask for confirmation.
@@ -168,6 +191,10 @@ data/models/                             Kokoro model cache (downloaded on first
 | `/api/projects/[id]/files` | POST | multipart `files` → `{ assets }` (200 MB max each) |
 | `/api/projects/[id]/files/[assetId]` | GET | Stream with Range, nosniff, sandbox CSP |
 | `/api/providers` | GET | `ProvidersResponse` |
+| `/api/library` | GET / POST | `LibraryView` / `{action: move\|delete, ids, collectionId?}` |
+| `/api/library/upload?name=&collection=` | POST | raw file body (streamed, 8 GB max) → `{video, duplicate}` |
+| `/api/library/videos/[vid]` | PATCH / DELETE | `LibraryVideoEdit` → `{video}` / delete (project copies stay) |
+| `/api/projects/[id]/library` | POST | `import` → `{assets}` (client adds them) · `save` → `{links, added}` (client sets `libraryId`) |
 | `/api/projects/[id]/generations` | GET | `{ generations: (GenerationRecord & {progress})[] }` |
 | `/api/projects/[id]/generations` | POST | `GenerationRequest & {label}` → `202 { generation }`, or `400` with a reason |
 | `/api/projects/[id]/conversations` | GET / POST | List / create |

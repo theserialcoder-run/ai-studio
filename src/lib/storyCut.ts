@@ -60,7 +60,7 @@ export function linePiece(offset: number, sceneLength: number, text: string, spe
 /* ---------------------------------------------------------------- jobs */
 
 /** "auto" = script mode in one go: detect (if needed) → describe → cast (if empty) → match → check. "check" = the AI looks at each chosen clip's frames and pins the moment. */
-export type StoryJobKind = "detect" | "describe" | "render" | "auto" | "stock" | "check";
+export type StoryJobKind = "detect" | "describe" | "render" | "auto" | "stock" | "check" | "kdenlive";
 
 export interface StoryJob {
   id: ID;
@@ -78,6 +78,8 @@ export interface StoryJob {
   descriptions?: Record<ID, string>;
   /** render: the finished video. */
   output?: Asset;
+  /** kdenlive: absolute path of the exported .kdenlive project. */
+  kdenlive?: string;
   /** auto: the suggested cast (only when the cut had none). */
   cast?: StoryCastMember[];
   /** auto / stock / check: the script timeline. */

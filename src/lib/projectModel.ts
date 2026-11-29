@@ -71,7 +71,7 @@ export function makeAngle(partial: Partial<LocationAngle> = {}): LocationAngle {
 export function makeStoryCut(partial: Partial<StoryCut> = {}): StoryCut {
   const t = nowIso();
   return {
-    id: newId(), title: "Untitled story", mode: "script", script: "", cast: [], lines: [], sources: [], style: "life-lesson", instructions: "",
+    id: newId(), title: "Untitled story", mode: "script", script: "", footageNotes: "", cast: [], lines: [], sources: [], style: "life-lesson", instructions: "",
     voice: { providerId: "kokoro", voice: "af_heart", speed: 1 }, filmVolume: 0.15, mix: true, segments: [], outputAssetIds: [],
     createdAt: t, updatedAt: t, ...partial,
   };
@@ -176,6 +176,7 @@ export function normalizeProject(raw: unknown): Project {
         id: id(a.id), name: str(a.name, "file"), kind: (["image", "video", "audio", "document", "other"] as const).includes(a.kind as AssetKind) ? (a.kind as AssetKind) : assetKindFromMime(mimeType),
         mimeType, size: typeof a.size === "number" ? a.size : 0, fileName: str(a.fileName), tags: strArr(a.tags), notes: str(a.notes),
         createdAt: str(a.createdAt, t),
+        ...(typeof a.libraryId === "string" && a.libraryId ? { libraryId: a.libraryId } : {}),
       } satisfies Asset;
     }),
     activity: arr(r.activity).map(e => ({ id: id(e.id), at: str(e.at, t), message: str(e.message) })).slice(0, MAX_ACTIVITY),
@@ -242,6 +243,7 @@ export function normalizeProject(raw: unknown): Project {
       id: id(c.id), title: str(c.title, "Untitled story"),
       mode: c.mode === "script" || c.mode === "stock" ? c.mode : "story",
       script: str(c.script),
+      footageNotes: str(c.footageNotes).slice(0, 4000),
       cast: arr(c.cast).map(m => ({ name: str(m.name), look: str(m.look) })).filter(m => m.name || m.look).slice(0, 30),
       lines: arr(c.lines).map(l => ({
         id: id(l.id), text: str(l.text),

@@ -35,6 +35,7 @@ export const aiApi = {
     call<{ asset: Asset; segment: StoryCutSegment }>(`/api/projects/${pid}/storycuts/stock`, post({ action: "swap", cutId, lineId, optionId })),
   stockSearch: (pid: ID, cutId: ID, lineId: ID, query: string, kind: "video" | "photo") =>
     call<{ options: StockOption[]; query: string }>(`/api/projects/${pid}/storycuts/stock`, post({ action: "search", cutId, lineId, query, kind })),
+  openKdenlive: (pid: ID, jobId: ID) => call<{ ok: true }>(`/api/projects/${pid}/storycuts/kdenlive`, post({ jobId })),
   comfyStatus: (check: boolean) => call<ComfyStatus>(`/api/comfyui${check ? "?check=1" : ""}`),
   saveComfy: (body: { url: string; authHeader?: string; clearAuth?: boolean }) => call<ComfyStatus>("/api/comfyui", post(body, "PUT")),
   generations: (pid: ID) => call<{ generations: GenerationView[] }>(`/api/projects/${pid}/generations`).then(d => d.generations),
