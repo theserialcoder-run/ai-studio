@@ -4,7 +4,7 @@
 import { spawn } from "node:child_process";
 import { existsSync, promises as fs } from "node:fs";
 import path from "node:path";
-import { ProviderError } from "./ai/http";
+import { ProviderError, throwIfAborted } from "./ai/http";
 
 const ffmpegBin = () => (process.env.FFMPEG_PATH || "").trim() || "ffmpeg";
 const ffprobeBin = () => (process.env.FFPROBE_PATH || "").trim() || "ffprobe";
@@ -13,10 +13,12 @@ interface RunOptions {
   onStderrLine?: (line: string) => void;
   onStdoutLine?: (line: string) => void;
   timeoutMs?: number;
+  signal?: AbortSignal;
 }
 
 function run(bin: string, args: string[], opts: RunOptions = {}): Promise<{ code: number; stdout: string; stderrTail: string }> {
   return new Promise((resolve, reject) => {
+    try { throwIfAborted(opts.signal); } catch (e) { reject(e); return; }
     let child;
     try {
       child = spawn(bin, args, { stdio: ["ignore", "pipe", "pipe"] });
@@ -26,6 +28,18 @@ function run(bin: string, args: string[], opts: RunOptions = {}): Promise<{ code
     }
     let stdout = "", stderrTail = "", outBuf = "", errBuf = "";
     const timer = opts.timeoutMs ? setTimeout(() => child.kill("SIGKILL"), opts.timeoutMs) : null;
+    let abortTimer: ReturnType<typeof setTimeout> | null = null;
+    const cleanup = () => {
+      if (timer) clearTimeout(timer);
+      if (abortTimer) clearTimeout(abortTimer);
+      opts.signal?.removeEventListener("abort", abort);
+    };
+    const abort = () => {
+      child.kill("SIGTERM");
+      abortTimer = setTimeout(() => child.kill("SIGKILL"), 3000);
+    };
+    opts.signal?.addEventListener("abort", abort, { once: true });
+    if (opts.signal?.aborted) abort();
     child.stdout.on("data", (d: Buffer) => {
       const s = d.toString();
       if (stdout.length < 2_000_000) stdout += s;
@@ -46,11 +60,12 @@ function run(bin: string, args: string[], opts: RunOptions = {}): Promise<{ code
         lines.forEach(opts.onStderrLine);
       }
     });
-    child.on("error", e => { if (timer) clearTimeout(timer); reject(e); });
+    child.on("error", e => { cleanup(); reject(opts.signal?.aborted ? new ProviderError("Cancelled.", 499) : e); });
     child.on("close", code => {
-      if (timer) clearTimeout(timer);
+      cleanup();
       if (errBuf && opts.onStderrLine) opts.onStderrLine(errBuf);
-      resolve({ code: code ?? -1, stdout, stderrTail });
+      if (opts.signal?.aborted) reject(new ProviderError("Cancelled.", 499));
+      else resolve({ code: code ?? -1, stdout, stderrTail });
     });
   });
 }
@@ -82,9 +97,9 @@ function ffError(what: string, tail: string): ProviderError {
 
 export interface Probe { duration: number; hasAudio: boolean; width: number; height: number }
 
-export async function probe(file: string): Promise<Probe> {
+export async function probe(file: string, signal?: AbortSignal): Promise<Probe> {
   await requireTools();
-  const r = await run(ffprobeBin(), ["-v", "error", "-print_format", "json", "-show_format", "-show_streams", file], { timeoutMs: 60_000 });
+  const r = await run(ffprobeBin(), ["-v", "error", "-print_format", "json", "-show_format", "-show_streams", file], { timeoutMs: 60_000, signal });
   if (r.code !== 0) throw ffError("Reading the video", r.stderrTail);
   const j = JSON.parse(r.stdout) as { format?: { duration?: string }; streams?: { codec_type?: string; width?: number; height?: number; duration?: string }[] };
   const video = j.streams?.find(s => s.codec_type === "video");
@@ -101,8 +116,9 @@ const MAX_SCENE = 12;
  * Finds hard cuts between `start` and `end` and returns scene ranges (seconds in the source).
  * Short scenes are merged into their neighbour; long ones are split evenly.
  */
-export async function detectScenes(file: string, start: number, end: number, threshold: number, onProgress: (fraction: number) => void): Promise<{ start: number; end: number }[]> {
+export async function detectScenes(file: string, start: number, end: number, threshold: number, onProgress: (fraction: number) => void, signal?: AbortSignal): Promise<{ start: number; end: number }[]> {
   await requireTools();
+  throwIfAborted(signal);
   const span = end - start;
   const cuts: number[] = [];
   const args = ["-hide_banner", "-nostats", "-ss", String(start), "-t", String(span), "-i", file, "-an", "-sn",
@@ -118,6 +134,7 @@ export async function detectScenes(file: string, start: number, end: number, thr
       if (m) onProgress(Math.min(1, Number(m[1]) / 1e6 / span));
     },
     timeoutMs: 3 * 60 * 60_000,
+    signal,
   });
   if (r.code !== 0) throw ffError("Scene detection", r.stderrTail);
 
@@ -144,10 +161,11 @@ export async function detectScenes(file: string, start: number, end: number, thr
 const round = (n: number) => Math.round(n * 1000) / 1000;
 
 /** One small JPEG frame at `time` seconds. */
-export async function extractFrame(file: string, time: number, outPath: string): Promise<void> {
+export async function extractFrame(file: string, time: number, outPath: string, signal?: AbortSignal): Promise<void> {
   await requireTools();
+  throwIfAborted(signal);
   const r = await run(ffmpegBin(), ["-hide_banner", "-loglevel", "error", "-y", "-ss", String(Math.max(0, time)), "-i", file,
-    "-frames:v", "1", "-vf", "scale=480:-2", "-q:v", "5", outPath], { timeoutMs: 120_000 });
+    "-frames:v", "1", "-vf", "scale=480:-2", "-q:v", "5", outPath], { timeoutMs: 120_000, signal });
   if (r.code !== 0) throw ffError("Extracting a frame", r.stderrTail);
 }
 
@@ -155,11 +173,12 @@ export async function extractFrame(file: string, time: number, outPath: string):
  * Up to `count` small frames spread evenly over [start, start + length], in one ffmpeg run.
  * Returns the frames that were written, with their time from `start`.
  */
-export async function extractFramesEvery(file: string, start: number, length: number, count: number, outDir: string, prefix: string): Promise<{ path: string; time: number }[]> {
+export async function extractFramesEvery(file: string, start: number, length: number, count: number, outDir: string, prefix: string, signal?: AbortSignal): Promise<{ path: string; time: number }[]> {
   await requireTools();
+  throwIfAborted(signal);
   const step = length / count;
   const r = await run(ffmpegBin(), ["-hide_banner", "-loglevel", "error", "-y", "-ss", String(round(Math.max(0, start + step / 2))), "-t", String(round(length)), "-i", file,
-    "-vf", `fps=${(1 / step).toFixed(4)},scale=320:-2`, "-frames:v", String(count), "-q:v", "6", path.join(outDir, `${prefix}-%02d.jpg`)], { timeoutMs: 120_000 });
+    "-vf", `fps=${(1 / step).toFixed(4)},scale=320:-2`, "-frames:v", String(count), "-q:v", "6", path.join(outDir, `${prefix}-%02d.jpg`)], { timeoutMs: 120_000, signal });
   if (r.code !== 0) throw ffError("Extracting frames", r.stderrTail);
   const out: { path: string; time: number }[] = [];
   for (let i = 0; i < count; i++) {
@@ -181,14 +200,16 @@ export interface RenderPart {
 const W = 1920, H = 1080, FPS = 30, VOICE_DELAY_MS = 150;
 
 /** Renders each part to 1080p30 H.264/AAC, then joins them losslessly into `outPath`. */
-export async function renderParts(parts: RenderPart[], filmVolume: number, workDir: string, outPath: string, onProgress: (fraction: number, message: string) => void): Promise<void> {
+export async function renderParts(parts: RenderPart[], filmVolume: number, workDir: string, outPath: string, onProgress: (fraction: number, message: string) => void, signal?: AbortSignal): Promise<void> {
   await requireTools();
+  throwIfAborted(signal);
   await fs.mkdir(workDir, { recursive: true });
   const total = parts.reduce((s, p) => s + p.duration, 0) || 1;
   let done = 0;
   const partFiles: string[] = [];
 
   for (let i = 0; i < parts.length; i++) {
+    throwIfAborted(signal);
     const p = parts[i];
     const partFile = path.join(workDir, `part-${String(i).padStart(4, "0")}.mp4`);
     const args = p.still
@@ -222,6 +243,7 @@ export async function renderParts(parts: RenderPart[], filmVolume: number, workD
         if (m) onProgress(Math.min(1, (base + Math.min(p.duration, Number(m[1]) / 1e6)) / total), `Rendering part ${i + 1} of ${parts.length}…`);
       },
       timeoutMs: 60 * 60_000,
+      signal,
     });
     if (r.code !== 0) throw ffError(`Rendering part ${i + 1}`, r.stderrTail);
     partFiles.push(partFile);
@@ -230,8 +252,9 @@ export async function renderParts(parts: RenderPart[], filmVolume: number, workD
   }
 
   onProgress(1, "Joining parts…");
+  throwIfAborted(signal);
   const list = path.join(workDir, "parts.txt");
   await fs.writeFile(list, partFiles.map(f => `file '${f.replace(/'/g, "'\\''")}'`).join("\n"));
-  const r = await run(ffmpegBin(), ["-hide_banner", "-loglevel", "error", "-y", "-f", "concat", "-safe", "0", "-i", list, "-c", "copy", "-movflags", "+faststart", outPath], { timeoutMs: 30 * 60_000 });
+  const r = await run(ffmpegBin(), ["-hide_banner", "-loglevel", "error", "-y", "-f", "concat", "-safe", "0", "-i", list, "-c", "copy", "-movflags", "+faststart", outPath], { timeoutMs: 30 * 60_000, signal });
   if (r.code !== 0) throw ffError("Joining the parts", r.stderrTail);
 }

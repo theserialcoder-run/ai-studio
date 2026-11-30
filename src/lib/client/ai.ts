@@ -23,8 +23,10 @@ const post = (body: unknown, method = "POST"): RequestInit => ({ method, headers
 export const aiApi = {
   providers: () => call<ProvidersResponse>("/api/providers"),
   storyJobs: (pid: ID) => call<{ jobs: StoryJobView[]; tools: { ok: boolean; error?: string; stock?: string | null } }>(`/api/projects/${pid}/storycuts/jobs`),
-  startStoryJob: (pid: ID, body: { kind: StoryJob["kind"]; cutId: ID; overwrite?: boolean; sensitivity?: number; rescan?: boolean; resume?: boolean }) =>
+  startStoryJob: (pid: ID, body: { kind: StoryJob["kind"]; cutId: ID; overwrite?: boolean; sensitivity?: number; rescan?: boolean; resume?: boolean; youtube?: boolean; archive?: boolean; ccOnly?: boolean; skipVoice?: boolean }) =>
     call<{ job: StoryJob }>(`/api/projects/${pid}/storycuts/jobs`, post(body)).then(d => d.job),
+  cancelStoryJob: (pid: ID, jobId: ID) =>
+    call<{ job: StoryJob }>(`/api/projects/${pid}/storycuts/jobs`, post({ action: "cancel", jobId })).then(d => d.job),
   writeStory: (pid: ID, body: { cutId: ID; style: string; instructions: string }) =>
     call<StoryDraft & { provider: string }>(`/api/projects/${pid}/storycuts/story`, post(body)),
   suggestCast: (pid: ID, cutId: ID) =>

@@ -1,6 +1,6 @@
 "use client";
 
-import { useCallback, useMemo, useState } from "react";
+import { useCallback, useEffect, useMemo, useState } from "react";
 import { useWorkspace } from "@/lib/client/useWorkspace";
 import { useAi } from "@/lib/client/useAi";
 import type { ID } from "@/lib/types";
@@ -24,17 +24,36 @@ const ICONS: Record<Tab, string> = {
   Overview: "◫", Projects: "▦", "AI Companion": "✳", Script: "≡", Shots: "▤", Characters: "◉", Locations: "⌂",
   Assets: "◈", "Video Library": "▣", "Image Studio": "▧", "Video Studio": "▷", "Voice Studio": "♪", "Story Cuts": "✂", Settings: "⚙",
 };
+const ACTIVE_TAB_KEY = "wonderboy.activeTab";
 
 export default function Home() {
   const ws = useWorkspace();
   const ai = useAi(ws);
   const [tab, setTab] = useState<Tab>("Overview");
+  const [tabRestored, setTabRestored] = useState(false);
   const [notice, setNotice] = useState("Workspace · projects are saved on this computer");
   const [focusShotId, setFocusShotId] = useState<ID | null>(null);
   const [focusSceneId, setFocusSceneId] = useState<ID | null>(null);
   const [pendingSourceId, setPendingSourceId] = useState<ID | null>(null);
 
-  const go = useCallback((t: Tab) => setTab(t), []);
+  useEffect(() => {
+    try {
+      const saved = TABS.find(candidate => candidate === localStorage.getItem(ACTIVE_TAB_KEY));
+      if (saved) setTab(saved);
+    } catch { /* local storage may be unavailable */ }
+    setTabRestored(true);
+  }, []);
+
+  useEffect(() => {
+    if (!tabRestored) return;
+    try { localStorage.setItem(ACTIVE_TAB_KEY, tab); } catch { /* local storage may be unavailable */ }
+  }, [tab, tabRestored]);
+
+  const selectTab = useCallback((next: Tab) => {
+    setTab(next);
+    try { localStorage.setItem(ACTIVE_TAB_KEY, next); } catch { /* local storage may be unavailable */ }
+  }, []);
+  const go = useCallback((t: Tab) => selectTab(t), [selectTab]);
   const project = ws.project;
 
   const ctx = useMemo<StudioCtx | null>(() => project ? {
@@ -69,7 +88,7 @@ export default function Home() {
           }))} />
         <nav>
           {TABS.map(n => (
-            <button key={n} className={view === n ? "nav-item active" : "nav-item"} onClick={() => setTab(n)} disabled={!project && n !== "Projects"}>
+            <button key={n} className={view === n ? "nav-item active" : "nav-item"} onClick={() => selectTab(n)} disabled={!project && n !== "Projects"}>
               <span className="nav-icon">{ICONS[n]}</span>{n}
             </button>
           ))}
@@ -98,7 +117,7 @@ export default function Home() {
         {ws.status === "loading" && <div className="content"><p className="muted">Loading your workspace…</p></div>}
         {ws.status === "error" && <div className="content"><div className="empty-state">Could not load projects: {ws.loadError}. Check that the dev server is running, then refresh.</div></div>}
 
-        {ws.status === "ready" && view === "Projects" && <ProjectsView ws={ws} notify={setNotice} onOpened={() => setTab("Overview")} />}
+        {ws.status === "ready" && view === "Projects" && <ProjectsView ws={ws} notify={setNotice} onOpened={() => selectTab("Overview")} />}
 
         {ws.status === "ready" && ctx && (
           <StudioContext.Provider value={ctx}>
