@@ -16,7 +16,7 @@ import { pipeline } from "node:stream/promises";
 import type { ReadableStream as WebReadableStream } from "node:stream/web";
 import { countWords, wordBudget } from "../storyCut";
 import type { Asset, StockOption, StoryCut, StoryCutLine, StoryCutSegment } from "../types";
-import { env, explainHttpError, errorDetail, ProviderError } from "./ai/http";
+import { env, explainHttpError, errorDetail, ProviderError, throwIfAborted } from "./ai/http";
 import { activeLlm, chat } from "./ai/llm";
 import { dataRoot, projectCacheDir, saveGeneratedFileFromPath } from "./storage";
 
@@ -57,7 +57,8 @@ interface PixabayImage { id: number; pageURL: string; tags?: string; webformatUR
 
 const PIXABAY_CACHE_MS = 24 * 60 * 60_000; // Pixabay requires caching search results for 24 hours
 
-async function pixabay<T>(pathAndQuery: string, useCache = true): Promise<T> {
+async function pixabay<T>(pathAndQuery: string, useCache = true, signal?: AbortSignal): Promise<T> {
+  throwIfAborted(signal);
   const key = env("PIXABAY_API_KEY");
   if (!key) throw new ProviderError(SETUP_HINT, 400);
   const cacheFile = path.join(dataRoot(), "cache", "pixabay", `${createHash("sha1").update(pathAndQuery).digest("hex")}.json`);
@@ -69,8 +70,9 @@ async function pixabay<T>(pathAndQuery: string, useCache = true): Promise<T> {
   }
   let res: Response;
   try {
-    res = await fetch(`https://pixabay.com/api/${pathAndQuery}&key=${encodeURIComponent(key)}`, { signal: AbortSignal.timeout(30_000), cache: "no-store" });
+    res = await fetch(`https://pixabay.com/api/${pathAndQuery}&key=${encodeURIComponent(key)}`, { signal: signal ? AbortSignal.any([signal, AbortSignal.timeout(30_000)]) : AbortSignal.timeout(30_000), cache: "no-store" });
   } catch (e) {
+    throwIfAborted(signal);
     throw new ProviderError(`Could not reach Pixabay: ${e instanceof Error ? e.message : String(e)}`, 502);
   }
   const text = await res.text();
@@ -91,11 +93,11 @@ function pixabayFile(v: PixabayVideo): PixabayRendition | null {
 }
 const pixabayUserUrl = (user?: string, id?: number) => (user && id ? `https://pixabay.com/users/${encodeURIComponent(user)}-${id}/` : "https://pixabay.com/");
 
-async function searchPixabay(query: string, kind: "video" | "photo", secondsNeeded: number, exclude: Set<string>): Promise<{ option: Omit<StockOption, "thumb">; thumb: string }[]> {
+async function searchPixabay(query: string, kind: "video" | "photo", secondsNeeded: number, exclude: Set<string>, signal?: AbortSignal): Promise<{ option: Omit<StockOption, "thumb">; thumb: string }[]> {
   const q = encodeURIComponent(query.trim().slice(0, 100));
   const out: { option: Omit<StockOption, "thumb">; thumb: string }[] = [];
   if (kind === "video") {
-    const r = await pixabay<{ hits?: PixabayVideo[] }>(`videos/?q=${q}&video_type=film&min_width=1280&safesearch=true&per_page=20&lang=en`);
+    const r = await pixabay<{ hits?: PixabayVideo[] }>(`videos/?q=${q}&video_type=film&min_width=1280&safesearch=true&per_page=20&lang=en`, true, signal);
     const hits = (r.hits ?? []).map(v => ({ v, f: pixabayFile(v) }))
       .filter(({ v, f }) => f && !exclude.has(`pixabay-video-${v.id}`) && (f.width ?? 0) >= 1.3 * (f.height ?? 1)) // landscape only
       .sort((a, b) => Number(b.v.duration >= secondsNeeded) - Number(a.v.duration >= secondsNeeded));
@@ -107,7 +109,7 @@ async function searchPixabay(query: string, kind: "video" | "photo", secondsNeed
     }
   }
   if (kind === "photo" || out.length === 0) {
-    const r = await pixabay<{ hits?: PixabayImage[] }>(`?q=${q}&image_type=photo&orientation=horizontal&min_width=1280&safesearch=true&per_page=10&lang=en`);
+    const r = await pixabay<{ hits?: PixabayImage[] }>(`?q=${q}&image_type=photo&orientation=horizontal&min_width=1280&safesearch=true&per_page=10&lang=en`, true, signal);
     for (const p of (r.hits ?? []).filter(x => !exclude.has(`pixabay-photo-${x.id}`) && x.largeImageURL).slice(0, OPTIONS_PER_LINE - out.length)) {
       out.push({
         option: { id: `pixabay-photo-${p.id}`, kind: "photo", duration: 0, width: p.imageWidth, height: p.imageHeight, pageUrl: p.pageURL, author: p.user ?? "Pixabay", authorUrl: pixabayUserUrl(p.user, p.user_id), fileUrl: p.largeImageURL!, query },
@@ -119,13 +121,13 @@ async function searchPixabay(query: string, kind: "video" | "photo", secondsNeed
 }
 
 /** A fresh download link by id (Pixabay image links expire after 24 hours). */
-async function refreshPixabay(option: StockOption): Promise<string> {
+async function refreshPixabay(option: StockOption, signal?: AbortSignal): Promise<string> {
   const id = encodeURIComponent(option.id.split("-").pop() ?? "");
   if (option.kind === "video") {
-    const r = await pixabay<{ hits?: PixabayVideo[] }>(`videos/?id=${id}`, false);
+    const r = await pixabay<{ hits?: PixabayVideo[] }>(`videos/?id=${id}`, false, signal);
     return (r.hits?.[0] && pixabayFile(r.hits[0])?.url) || option.fileUrl;
   }
-  const r = await pixabay<{ hits?: PixabayImage[] }>(`?id=${id}`, false);
+  const r = await pixabay<{ hits?: PixabayImage[] }>(`?id=${id}`, false, signal);
   return r.hits?.[0]?.largeImageURL || option.fileUrl;
 }
 
@@ -141,12 +143,13 @@ interface PexelsPhoto {
   src?: Record<string, string>;
 }
 
-async function pexels<T>(pathAndQuery: string): Promise<T> {
+async function pexels<T>(pathAndQuery: string, signal?: AbortSignal): Promise<T> {
   const key = requireKey();
   let res: Response;
   try {
-    res = await fetch(`${API}${pathAndQuery}`, { headers: { Authorization: key }, signal: AbortSignal.timeout(30_000), cache: "no-store" });
+    res = await fetch(`${API}${pathAndQuery}`, { headers: { Authorization: key }, signal: signal ? AbortSignal.any([signal, AbortSignal.timeout(30_000)]) : AbortSignal.timeout(30_000), cache: "no-store" });
   } catch (e) {
+    throwIfAborted(signal);
     throw new ProviderError(`Could not reach Pexels: ${e instanceof Error ? e.message : String(e)}`, 502);
   }
   if (res.status === 429) throw new ProviderError("Pexels' free limit was reached (200 searches per hour). Wait a while, then press the button again: clips already found are kept.", 429);
@@ -172,12 +175,14 @@ function allowedUrl(url: string): boolean {
   }
 }
 
-async function download(url: string, dest: string, expect: "video" | "image", maxBytes: number): Promise<void> {
+async function download(url: string, dest: string, expect: "video" | "image", maxBytes: number, signal?: AbortSignal): Promise<void> {
   if (!allowedUrl(url)) throw new ProviderError("Refusing to download from an unexpected address.", 400);
+  throwIfAborted(signal);
   let res: Response;
   try {
-    res = await fetch(url, { signal: AbortSignal.timeout(10 * 60_000) });
+    res = await fetch(url, { signal: signal ? AbortSignal.any([signal, AbortSignal.timeout(10 * 60_000)]) : AbortSignal.timeout(10 * 60_000) });
   } catch (e) {
+    throwIfAborted(signal);
     throw new ProviderError(`Download failed: ${e instanceof Error ? e.message : String(e)}`, 502);
   }
   const type = res.headers.get("content-type") ?? "";
@@ -185,24 +190,36 @@ async function download(url: string, dest: string, expect: "video" | "image", ma
   if (!type.startsWith(`${expect}/`) && !type.startsWith("application/octet-stream")) throw new ProviderError(`Expected ${expect}, got ${type || "unknown"}.`, 502);
   const len = Number(res.headers.get("content-length") ?? 0);
   if (len > maxBytes) throw new ProviderError("The file is too large.", 413);
-  await pipeline(Readable.fromWeb(res.body as unknown as WebReadableStream), createWriteStream(dest));
+  try {
+    await pipeline(Readable.fromWeb(res.body as unknown as WebReadableStream), createWriteStream(dest), ...(signal ? [{ signal }] : []));
+  } catch (e) {
+    throwIfAborted(signal);
+    throw e;
+  }
   if ((await fs.stat(dest)).size > maxBytes) { await fs.rm(dest, { force: true }); throw new ProviderError("The file is too large.", 413); }
 }
 
-async function saveThumb(projectId: string, url: string): Promise<string> {
+async function saveThumb(projectId: string, url: string, signal?: AbortSignal): Promise<string> {
   await fs.mkdir(framesDir(projectId), { recursive: true });
   const name = `${randomUUID()}.jpg`;
-  await download(url, path.join(framesDir(projectId), name), "image", 5_000_000);
-  return name;
+  const file = path.join(framesDir(projectId), name);
+  try {
+    await download(url, file, "image", 5_000_000, signal);
+    return name;
+  } catch (e) {
+    await fs.rm(file, { force: true });
+    throw e;
+  }
 }
 
 /** Searches the stock provider for a line; downloads thumbnails only. Skips ids in `exclude`. */
-export async function searchStock(projectId: string, query: string, kind: "video" | "photo", secondsNeeded: number, exclude: Set<string>): Promise<StockOption[]> {
+export async function searchStock(projectId: string, query: string, kind: "video" | "photo", secondsNeeded: number, exclude: Set<string>, signal?: AbortSignal): Promise<StockOption[]> {
   if (requireProvider() === "pixabay") {
-    const found = await searchPixabay(query, kind, secondsNeeded, exclude);
+    const found = await searchPixabay(query, kind, secondsNeeded, exclude, signal);
     const out: StockOption[] = [];
     for (const f of found) {
-      try { out.push({ ...f.option, thumb: await saveThumb(projectId, f.thumb) }); } catch { /* skip options whose thumbnail fails */ }
+      throwIfAborted(signal);
+      try { out.push({ ...f.option, thumb: await saveThumb(projectId, f.thumb, signal) }); } catch (e) { if (signal?.aborted) throw e; /* skip options whose thumbnail fails */ }
     }
     return out;
   }
@@ -210,7 +227,7 @@ export async function searchStock(projectId: string, query: string, kind: "video
   const found: Omit<StockOption, "thumb">[] = [];
   const thumbs: string[] = [];
   if (kind === "video") {
-    const r = await pexels<{ videos?: PexelsVideo[] }>(`/videos/search?query=${q}&orientation=landscape&per_page=15&locale=en-US`);
+    const r = await pexels<{ videos?: PexelsVideo[] }>(`/videos/search?query=${q}&orientation=landscape&per_page=15&locale=en-US`, signal);
     const videos = (r.videos ?? []).filter(v => !exclude.has(`pexels-video-${v.id}`) && pickFile(v) && v.width >= 1280)
       // Prefer clips long enough for the line, then the closest to 16:9.
       .sort((a, b) => Number(b.duration >= secondsNeeded) - Number(a.duration >= secondsNeeded) || Math.abs(a.width / a.height - 16 / 9) - Math.abs(b.width / b.height - 16 / 9));
@@ -220,7 +237,7 @@ export async function searchStock(projectId: string, query: string, kind: "video
     }
   }
   if (kind === "photo" || found.length === 0) {
-    const r = await pexels<{ photos?: PexelsPhoto[] }>(`/search?query=${q}&orientation=landscape&per_page=10&locale=en-US`);
+    const r = await pexels<{ photos?: PexelsPhoto[] }>(`/search?query=${q}&orientation=landscape&per_page=10&locale=en-US`, signal);
     for (const p of (r.photos ?? []).filter(x => !exclude.has(`pexels-photo-${x.id}`) && x.src?.large2x).slice(0, OPTIONS_PER_LINE - found.length)) {
       found.push({ id: `pexels-photo-${p.id}`, kind: "photo", duration: 0, width: p.width, height: p.height, pageUrl: p.url, author: p.photographer ?? "Pexels", authorUrl: p.photographer_url ?? "", fileUrl: p.src!.large2x, query });
       thumbs.push(p.src!.medium ?? p.src!.large2x);
@@ -228,31 +245,33 @@ export async function searchStock(projectId: string, query: string, kind: "video
   }
   const out: StockOption[] = [];
   for (const [i, o] of found.entries()) {
-    try { out.push({ ...o, thumb: await saveThumb(projectId, thumbs[i]) }); } catch { /* skip options whose thumbnail fails */ }
+    throwIfAborted(signal);
+    try { out.push({ ...o, thumb: await saveThumb(projectId, thumbs[i], signal) }); } catch (e) { if (signal?.aborted) throw e; /* skip options whose thumbnail fails */ }
   }
   return out;
 }
 
 /** Downloads a chosen option into the project and returns its asset + a segment covering it. */
-export async function fetchStock(projectId: string, option: StockOption): Promise<{ asset: Asset; segment: StoryCutSegment }> {
+export async function fetchStock(projectId: string, option: StockOption, signal?: AbortSignal): Promise<{ asset: Asset; segment: StoryCutSegment }> {
   const provider: StockProvider = option.id.startsWith("pixabay-") ? "pixabay" : "pexels";
   const name = provider === "pixabay" ? "Pixabay" : "Pexels";
   let url = option.fileUrl;
   if (provider === "pixabay") {
-    try { url = await refreshPixabay(option); } catch { /* fall back to the stored link */ }
+    try { url = await refreshPixabay(option, signal); } catch (e) { if (signal?.aborted) throw e; /* fall back to the stored link */ }
   } else if (option.kind === "video") {
     // Video links are signed and can expire: get a fresh one by id when possible.
     const id = option.id.replace("pexels-video-", "");
     try {
-      const v = await pexels<PexelsVideo>(`/videos/videos/${encodeURIComponent(id)}`);
+      const v = await pexels<PexelsVideo>(`/videos/videos/${encodeURIComponent(id)}`, signal);
       url = pickFile(v) || url;
-    } catch { /* fall back to the stored link */ }
+    } catch (e) { if (signal?.aborted) throw e; /* fall back to the stored link */ }
   }
   const dir = path.join(projectCacheDir(projectId), "downloads");
   await fs.mkdir(dir, { recursive: true });
   const tmp = path.join(dir, `${randomUUID()}.${option.kind === "video" ? "mp4" : "jpg"}`);
   try {
-    await download(url, tmp, option.kind === "video" ? "video" : "image", 400_000_000);
+    await download(url, tmp, option.kind === "video" ? "video" : "image", 400_000_000, signal);
+    throwIfAborted(signal);
     const asset = await saveGeneratedFileFromPath(projectId, tmp, option.kind === "video" ? "video/mp4" : "image/jpeg", `${name} ${option.kind} ${option.id.split("-").pop()} by ${option.author}`.replace(/[\\/:*?"<>|]/g, "-").slice(0, 80));
     asset.tags = ["stock", provider];
     asset.notes = `${option.kind === "video" ? "Video" : "Photo"} by ${option.author} on ${name}: ${option.pageUrl} (search: “${option.query}”). ${name} licence: free for commercial use; don't show recognisable people in an offensive or misleading way.`;
@@ -334,12 +353,13 @@ export function planWithoutAi(script: string, maxWords: number): PlannedLine[] {
   return lines;
 }
 
-async function planLines(script: string, maxWords: number, progress: (m: string) => void): Promise<{ lines: PlannedLine[]; by: string }> {
+async function planLines(script: string, maxWords: number, progress: (m: string) => void, signal?: AbortSignal): Promise<{ lines: PlannedLine[]; by: string }> {
   if (!activeLlm()) return { lines: planWithoutAi(script, maxWords), by: "the bracket notes (no AI key set)" };
   let r: { text: string; provider: string };
   try {
-    r = await chat({ system: PLAN_SYSTEM.replace("MAX_WORDS", String(maxWords)), json: true, maxTokens: 16384, onRetry: progress, messages: [{ role: "user", content: script.slice(0, 30000) }] });
+    r = await chat({ system: PLAN_SYSTEM.replace("MAX_WORDS", String(maxWords)), json: true, maxTokens: 16384, onRetry: progress, signal, messages: [{ role: "user", content: script.slice(0, 30000) }] });
   } catch (e) {
+    if (signal?.aborted) throw e;
     // The AI is optional here: the bracket notes are enough to search.
     const lines = planWithoutAi(script, maxWords);
     if (!lines.length) throw e;
@@ -365,11 +385,11 @@ export interface StockResult { lines: StoryCutLine[]; segments: StoryCutSegment[
  * Plans lines from the script, searches each, downloads the top pick.
  * `save` is called after every line so partial results survive a failure (e.g. the hourly limit).
  */
-export async function runStockSearch(projectId: string, cut: StoryCut, progress: (m: string) => void, save: (r: StockResult) => Promise<void>): Promise<StockResult> {
+export async function runStockSearch(projectId: string, cut: StoryCut, progress: (m: string) => void, save: (r: StockResult) => Promise<void>, signal?: AbortSignal): Promise<StockResult> {
   requireProvider();
   progress("Reading your script…");
   const maxWords = Math.max(12, wordBudget(9, cut.voice.speed));
-  const plan = await planLines(cut.script, maxWords, progress);
+  const plan = await planLines(cut.script, maxWords, progress, signal);
   if (plan.lines.length > MAX_LINES) throw new ProviderError(`The script has ${plan.lines.length} lines; the limit per run is ${MAX_LINES}. Split it into parts.`, 400);
 
   // Keep clips already chosen for identical lines from an earlier run (no re-download).
@@ -380,6 +400,7 @@ export async function runStockSearch(projectId: string, cut: StoryCut, progress:
   let missing = 0;
 
   for (const [i, p] of plan.lines.entries()) {
+    throwIfAborted(signal);
     const old = previous.get(`${p.text}|${p.query}`);
     const oldSeg = old?.sceneId ? keptSegments.get(old.sceneId) : undefined;
     if (old && oldSeg) {
@@ -390,12 +411,12 @@ export async function runStockSearch(projectId: string, cut: StoryCut, progress:
     }
     progress(`Line ${i + 1} of ${plan.lines.length}: searching “${p.query}”…`);
     const seconds = countWords(p.text) / (2.4 * cut.voice.speed) + 0.5;
-    const options = await searchStock(projectId, p.query, p.kind, seconds, used);
+    const options = await searchStock(projectId, p.query, p.kind, seconds, used, signal);
     const line: StoryCutLine = { id: randomUUID(), text: p.text, sceneId: null, options: [], offset: 0, fit: "", query: p.query, stock: options };
     if (options[0]) {
       used.add(options[0].id);
       progress(`Line ${i + 1} of ${plan.lines.length}: downloading the clip…`);
-      const { asset, segment } = await fetchStock(projectId, options[0]);
+      const { asset, segment } = await fetchStock(projectId, options[0], signal);
       result.assets.push(asset);
       result.segments.push(segment);
       line.sceneId = segment.id;
@@ -407,6 +428,7 @@ export async function runStockSearch(projectId: string, cut: StoryCut, progress:
     await save(result);
   }
   result.notes = `${result.lines.length} lines planned from ${plan.by}; ${result.assets.length} clips downloaded.${missing ? ` ${missing} line${missing > 1 ? "s" : ""} found nothing: search with other words.` : ""} Clips: ${stockProviderName()} (free licence; credits below).`;
+  throwIfAborted(signal);
   return result;
 }
 

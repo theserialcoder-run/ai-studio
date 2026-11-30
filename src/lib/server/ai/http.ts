@@ -7,6 +7,10 @@ export class ProviderError extends Error {
   }
 }
 
+export function throwIfAborted(signal?: AbortSignal): void {
+  if (signal?.aborted) throw new ProviderError("Cancelled.", 499);
+}
+
 /** Turn an HTTP failure into a message the user can act on. */
 export function explainHttpError(provider: string, status: number, detail: string): ProviderError {
   const d = detail ? ` Provider said: ${detail.slice(0, 400)}` : "";
@@ -33,20 +37,35 @@ export function errorDetail(body: string): string {
  * POST JSON with a long timeout using node:https (undici's fetch has a fixed
  * 5-minute header timeout, too short for video generation).
  */
-export function postJsonLong(url: string, headers: Record<string, string>, body: unknown, timeoutMs = 15 * 60_000): Promise<{ status: number; text: string }> {
+export function postJsonLong(url: string, headers: Record<string, string>, body: unknown, timeoutMs = 15 * 60_000, signal?: AbortSignal): Promise<{ status: number; text: string }> {
   const payload = Buffer.from(JSON.stringify(body));
   return new Promise((resolve, reject) => {
+    if (signal?.aborted) {
+      reject(new ProviderError("Cancelled.", 499));
+      return;
+    }
+    let settled = false;
+    const cleanup = () => signal?.removeEventListener("abort", abort);
+    const finish = (fn: () => void) => {
+      if (settled) return;
+      settled = true;
+      cleanup();
+      fn();
+    };
     const req = https.request(url, {
       method: "POST",
       headers: { "Content-Type": "application/json", "Content-Length": String(payload.length), ...headers },
     }, res => {
       const chunks: Buffer[] = [];
       res.on("data", c => chunks.push(c));
-      res.on("end", () => resolve({ status: res.statusCode ?? 0, text: Buffer.concat(chunks).toString("utf8") }));
-      res.on("error", reject);
+      res.on("end", () => finish(() => resolve({ status: res.statusCode ?? 0, text: Buffer.concat(chunks).toString("utf8") })));
+      res.on("error", e => finish(() => reject(e)));
+      res.on("aborted", () => finish(() => reject(signal?.aborted ? new ProviderError("Cancelled.", 499) : new ProviderError("The provider closed its response unexpectedly.", 502))));
     });
+    const abort = () => req.destroy(new ProviderError("Cancelled.", 499));
+    signal?.addEventListener("abort", abort, { once: true });
     req.setTimeout(timeoutMs, () => req.destroy(new ProviderError("The provider did not respond in time.", 504)));
-    req.on("error", e => reject(e instanceof ProviderError ? e : new ProviderError(`Could not reach the provider: ${e.message}`, 502)));
+    req.on("error", e => finish(() => reject(signal?.aborted ? new ProviderError("Cancelled.", 499) : e instanceof ProviderError ? e : new ProviderError(`Could not reach the provider: ${e.message}`, 502))));
     req.end(payload);
   });
 }

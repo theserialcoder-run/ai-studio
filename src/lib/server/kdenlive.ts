@@ -256,9 +256,20 @@ export async function openInKdenlive(file: string): Promise<void> {
   if (!l) throw new ProviderError("Kdenlive isn't installed. Install it from your software centre (Flatpak) or with: sudo apt install kdenlive", 400);
   try {
     const child = spawn(l.cmd, [...l.args, file], { stdio: "ignore", detached: true });
-    child.on("error", () => { /* reported below only if spawn itself throws */ });
+    await new Promise<void>((resolve, reject) => {
+      const onSpawn = () => {
+        child.off("error", onError);
+        resolve();
+      };
+      const onError = (error: Error) => {
+        child.off("spawn", onSpawn);
+        reject(error);
+      };
+      child.once("spawn", onSpawn);
+      child.once("error", onError);
+    });
     child.unref();
-  } catch {
-    throw new ProviderError("Kdenlive could not be started.", 500);
+  } catch (e) {
+    throw new ProviderError(`Kdenlive could not be started: ${e instanceof Error ? e.message : String(e)}`, 500);
   }
 }

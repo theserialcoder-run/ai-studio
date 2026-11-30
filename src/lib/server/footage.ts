@@ -9,7 +9,7 @@ import path from "node:path";
 import { nowIso } from "../projectModel";
 import { DOWNLOAD_QUALITIES, footageKey, type DownloadRecord, type DownloadView, type FootageCandidate, type FootageLicense } from "../library";
 import type { ID } from "../types";
-import { ProviderError } from "./ai/http";
+import { ProviderError, throwIfAborted } from "./ai/http";
 import { activeLlm, chat } from "./ai/llm";
 import { addDownloaded, downloadTempDir, videoForUrl } from "./library";
 import { processState } from "./processState";
@@ -158,7 +158,7 @@ export async function retryDownload(id: string): Promise<DownloadRecord[]> {
 /* -------------------------------------------------------------------- search */
 
 /** Searches the chosen sites for one query. Errors from one site don't hide the other's results. */
-export async function searchFootage(body: { query?: unknown; youtube?: unknown; archive?: unknown; ccOnly?: unknown; limit?: unknown }): Promise<{ results: FootageCandidate[]; errors: string[] }> {
+export async function searchFootage(body: { query?: unknown; youtube?: unknown; archive?: unknown; ccOnly?: unknown; limit?: unknown }, signal?: AbortSignal): Promise<{ results: FootageCandidate[]; errors: string[] }> {
   const query = typeof body.query === "string" ? body.query.trim() : "";
   if (!query) throw new ProviderError("Type what to search for.", 400);
   const limit = Math.min(20, Math.max(3, Number(body.limit) || 8));
@@ -169,9 +169,10 @@ export async function searchFootage(body: { query?: unknown; youtube?: unknown; 
   try {
     const errors: string[] = [];
     const [yt, ia] = await Promise.all([
-      useYt ? searchYoutube(query, { limit, ccOnly: body.ccOnly === true }).catch(e => { errors.push(e instanceof Error ? e.message : String(e)); return []; }) : [],
-      useIa ? searchArchive(query, Math.min(limit, 8)).catch(e => { errors.push(e instanceof Error ? e.message : String(e)); return []; }) : [],
+      useYt ? searchYoutube(query, { limit, ccOnly: body.ccOnly === true, signal }).catch(e => { if (signal?.aborted) throw e; errors.push(e instanceof Error ? e.message : String(e)); return []; }) : [],
+      useIa ? searchArchive(query, Math.min(limit, 8), signal).catch(e => { if (signal?.aborted) throw e; errors.push(e instanceof Error ? e.message : String(e)); return []; }) : [],
     ]);
+    throwIfAborted(signal);
     return { results: [...yt, ...ia], errors };
   } finally {
     searching.n--;
@@ -204,7 +205,7 @@ function bracketQueries(script: string): string[] {
   return out;
 }
 
-export async function planSearches(projectId: string, body: { cutId?: unknown; notes?: unknown }): Promise<{ searches: { query: string; why: string }[]; links: string[]; by: string }> {
+export async function planSearches(projectId: string, body: { cutId?: unknown; notes?: unknown }, signal?: AbortSignal): Promise<{ searches: { query: string; why: string }[]; links: string[]; by: string }> {
   const project = await readProject(projectId);
   const cut = project.storyCuts.find(c => c.id === body.cutId);
   if (!cut) throw new ProviderError("Story cut not found. Wait for the project to save and try again.", 404);
@@ -229,7 +230,7 @@ export async function planSearches(projectId: string, body: { cutId?: unknown; n
   }
   try {
     const prompt = [`SCRIPT:\n${cut.script.slice(0, 20000) || "(none yet)"}`, notesText ? `FOOTAGE NOTES FROM THE CREATOR:\n${notesText}` : ""].filter(Boolean).join("\n\n");
-    const r = await chat({ system: PLAN_SYSTEM, json: true, maxTokens: 2048, messages: [{ role: "user", content: prompt }] });
+    const r = await chat({ system: PLAN_SYSTEM, json: true, maxTokens: 2048, signal, messages: [{ role: "user", content: prompt }] });
     const t = r.text.trim().replace(/^```(?:json)?/i, "").replace(/```$/, "").trim();
     const a = t.indexOf("{"), b = t.lastIndexOf("}");
     const data = JSON.parse(a >= 0 && b > a ? t.slice(a, b + 1) : t) as { searches?: { query?: unknown; why?: unknown }[] };
@@ -239,6 +240,7 @@ export async function planSearches(projectId: string, body: { cutId?: unknown; n
     if (!searches.length) throw new Error("no searches");
     return { searches, links, by: r.provider };
   } catch (e) {
+    if (signal?.aborted) throw e;
     const searches = fallback();
     if (searches.length || links.length) return { searches, links, by: `your notes (the AI failed: ${e instanceof Error ? e.message.slice(0, 120) : "error"})` };
     throw e instanceof ProviderError ? e : new ProviderError("The AI couldn't plan searches. Try again, or write your own searches.", 502);

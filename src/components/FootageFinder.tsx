@@ -6,6 +6,7 @@ import { DOWNLOAD_QUALITIES, footageKey, formatDuration, type DownloadView, type
 import { libraryApi, useDownloads, useLibrary } from "@/lib/client/library";
 import type { Workspace } from "@/lib/client/useWorkspace";
 import type { ID, Project, StoryCut } from "@/lib/types";
+import type { StoryJobView } from "@/lib/storyCut";
 import { Dropdown } from "./Dropdown";
 import { Modal, useStudio } from "./studio";
 
@@ -15,6 +16,7 @@ interface SearchRow { key: string; query: string; why: string; results: FootageC
 interface Options { youtube: boolean; archive: boolean; ccOnly: boolean; maxLen: number; quality: number }
 const DEFAULTS: Options = { youtube: true, archive: true, ccOnly: false, maxLen: 0, quality: 1080 };
 const OPTIONS_KEY = "wonderboy.footageOptions";
+type SearchOptions = Pick<Options, "youtube" | "archive" | "ccOnly">;
 
 function loadOptions(): Options {
   try { return { ...DEFAULTS, ...JSON.parse(localStorage.getItem(OPTIONS_KEY) ?? "{}") }; } catch { return DEFAULTS; }
@@ -32,19 +34,65 @@ const MAX_LEN = [{ value: 0, label: "Any length" }, { value: 600, label: "Up to 
 /* --------------------------------------------------------------- the panel */
 
 /** `dl` comes from the Story Cuts view, which also adds finished downloads to their story (useDownloadImports). */
-export function FootageFinder({ cut, dl }: { cut: StoryCut; dl: ReturnType<typeof useDownloads> }) {
+export function FootageFinder({ cut, dl, job, onFind, onCancel }: {
+  cut: StoryCut;
+  dl: ReturnType<typeof useDownloads>;
+  job?: StoryJobView;
+  onFind: (options: SearchOptions) => Promise<void>;
+  onCancel: (jobId: ID) => Promise<void>;
+}) {
   const { ws, project, notify } = useStudio();
   const lib = useLibrary();
   const [opts, setOpts] = useState<Options>(DEFAULTS);
   const [rows, setRows] = useState<SearchRow[]>([]);
+  const [dismissedRows, setDismissedRows] = useState<Set<string>>(new Set());
   const [links, setLinks] = useState<string[]>([]);
   const [chosen, setChosen] = useState<Map<string, FootageCandidate>>(new Map());
+  const [previewId, setPreviewId] = useState<string | null>(null);
   const [planning, setPlanning] = useState(false);
   const [planNote, setPlanNote] = useState("");
   const [starting, setStarting] = useState(false);
-  const stop = useRef(false);
+  const [cancelling, setCancelling] = useState(false);
+  const lastSyncedJob = useRef("");
+  const lastCutId = useRef(cut.id);
 
-  useEffect(() => { setOpts(loadOptions()); return () => { stop.current = true; }; }, []);
+  useEffect(() => { setOpts(loadOptions()); }, []);
+  useEffect(() => {
+    try {
+      const saved = JSON.parse(localStorage.getItem(`wonderboy.dismissedFootageSearches.${project.id}`) ?? "[]");
+      if (Array.isArray(saved)) setDismissedRows(new Set(saved.filter((key): key is string => typeof key === "string")));
+    } catch { /* private window or invalid local data */ }
+  }, [project.id]);
+  useEffect(() => {
+    if (lastCutId.current === cut.id) return;
+    lastCutId.current = cut.id;
+    lastSyncedJob.current = "";
+    setRows([]);
+    setLinks([]);
+    setChosen(new Map());
+    setPreviewId(null);
+    setPlanNote("");
+  }, [cut.id]);
+  useEffect(() => {
+    if (!job) return;
+    const snapshot = JSON.stringify([job.id, job.status, job.footageSearches, job.footageLinks, job.footageBy]);
+    if (snapshot === lastSyncedJob.current) return;
+    lastSyncedJob.current = snapshot;
+    setRows((job.footageSearches ?? []).map((search, i) => ({
+      key: `${job.id}-${i}`,
+      query: search.query,
+      why: search.why,
+      results: search.status === "succeeded" || (search.status === "failed" && search.results.length > 0) ? search.results : null,
+      loading: search.status === "queued" || search.status === "running",
+      error: search.error ?? "",
+    })).filter(row => !dismissedRows.has(row.key)));
+    setLinks(job.footageLinks ?? []);
+    setChosen(new Map((job.footageLinks ?? []).map(url => [`link:${url}`, linkCandidate(url)])));
+    setPlanNote(job.footageBy ? `Searches by ${job.footageBy}. Edit any search and press Search again.` : "");
+  }, [job, dismissedRows]);
+  useEffect(() => {
+    setRows(current => current.filter(row => !dismissedRows.has(row.key)));
+  }, [dismissedRows]);
   const setOpt = (patch: Partial<Options>) => setOpts(o => {
     const next = { ...o, ...patch };
     try { localStorage.setItem(OPTIONS_KEY, JSON.stringify(next)); } catch { /* private window */ }
@@ -53,6 +101,9 @@ export function FootageFinder({ cut, dl }: { cut: StoryCut; dl: ReturnType<typeo
 
   const inLibrary = useMemo(() => new Set((lib.data?.videos ?? []).filter(v => v.source.url).map(v => footageKey(v.source.url))), [lib.data]);
   const cutDownloads = dl.downloads.filter(d => d.projectId === project.id && d.cutId === cut.id).slice(0, 12);
+  const searching = planning || job?.status === "running";
+  const searchDuration = job ? Math.max(0, Math.floor(((job.finishedAt ? new Date(job.finishedAt).getTime() : Date.now()) - new Date(job.createdAt).getTime()) / 1000)) : 0;
+  const searchTime = searchDuration < 60 ? `${searchDuration}s` : `${Math.floor(searchDuration / 60)}m ${searchDuration % 60}s`;
   const editNotes = (notes: string) => ws.mutate(d => { const c = d.storyCuts.find(x => x.id === cut.id); if (c) c.footageNotes = notes; });
 
   async function searchRow(key: string, query: string) {
@@ -70,17 +121,7 @@ export function FootageFinder({ cut, dl }: { cut: StoryCut; dl: ReturnType<typeo
     setPlanning(true);
     setPlanNote("");
     try {
-      await ws.saveNow();
-      const r = await libraryApi.planSearches(project.id, cut.id, cut.footageNotes);
-      const fresh = r.searches.map((s, i) => ({ key: `${Date.now()}-${i}`, query: s.query, why: s.why, results: null, loading: false, error: "" }));
-      setRows(fresh);
-      setLinks(r.links);
-      setChosen(new Map(r.links.map(u => [`link:${u}`, linkCandidate(u)])));
-      setPlanNote(r.by ? `Searches by ${r.by}. Edit any search and press Search again.` : "");
-      for (const row of fresh) {
-        if (stop.current) break;
-        await searchRow(row.key, row.query);
-      }
+      await onFind({ youtube: opts.youtube, archive: opts.archive, ccOnly: opts.ccOnly });
     } catch (e) {
       alert(errText(e));
     } finally {
@@ -94,6 +135,24 @@ export function FootageFinder({ cut, dl }: { cut: StoryCut; dl: ReturnType<typeo
       if (next.has(c.id)) next.delete(c.id); else next.set(c.id, c);
       return next;
     });
+  }
+
+  function removeRow(row: SearchRow) {
+    const count = row.results?.length ?? 0;
+    if (!confirm(`Remove this search${count ? ` and its ${count} results` : ""}?`)) return;
+    const nextDismissed = new Set(dismissedRows);
+    nextDismissed.add(row.key);
+    setDismissedRows(nextDismissed);
+    try {
+      localStorage.setItem(`wonderboy.dismissedFootageSearches.${project.id}`, JSON.stringify([...nextDismissed].slice(-200)));
+    } catch { /* private window */ }
+    setRows(current => current.filter(item => item.key !== row.key));
+    setChosen(current => {
+      const next = new Map(current);
+      for (const result of row.results ?? []) next.delete(result.id);
+      return next;
+    });
+    if (row.results?.some(result => result.id === previewId)) setPreviewId(null);
   }
 
   async function download() {
@@ -142,11 +201,28 @@ export function FootageFinder({ cut, dl }: { cut: StoryCut; dl: ReturnType<typeo
       </div>
 
       <div className="button-row">
-        <button className="button primary" disabled={planning || (!cut.script.trim() && !cut.footageNotes.trim())} onClick={() => void plan()}>
-          {planning ? "Searching…" : rows.length ? "Plan and search again" : "Find footage for my script"}
+        <button className="button primary" disabled={searching || (!cut.script.trim() && !cut.footageNotes.trim())} onClick={() => void plan()}>
+          {searching ? "Searching…" : rows.length ? "Plan and search again" : "Find footage for my script"}
         </button>
-        <button className="button secondary" disabled={planning} onClick={() => setRows(rs => [...rs, { key: `${Date.now()}`, query: "", why: "your search", results: null, loading: false, error: "" }])}>+ Add a search</button>
+        <button className="button secondary" disabled={searching} onClick={() => setRows(rs => [...rs, { key: `${Date.now()}`, query: "", why: "your search", results: null, loading: false, error: "" }])}>+ Add a search</button>
       </div>
+      {job && (
+        <div className="find-progress">
+          <div className="button-row">
+            <p className="small">
+              <span className={`status-pill ${job.status}`}>{job.status === "running" ? job.cancelRequested ? "Cancelling" : "Searching" : job.status === "succeeded" ? "Done" : job.status === "cancelled" ? "Cancelled" : "Failed"}</span>
+              {" "}<span className="elapsed">⏱ {searchTime}</span>
+              {job.status === "running" && <> · {job.progress ?? "Starting…"}</>}
+              {job.status === "succeeded" && job.notes && <> · {job.notes}</>}
+            </p>
+            {job.status === "running" && <button className="tiny-button" disabled={cancelling || job.cancelRequested} onClick={async () => {
+              setCancelling(true);
+              try { await onCancel(job.id); } finally { setCancelling(false); }
+            }}>{cancelling || job.cancelRequested ? "Cancelling…" : "Cancel search"}</button>}
+          </div>
+          {(job.status === "failed" || job.status === "cancelled") && job.error && <p className="small error-text">{job.error}</p>}
+        </div>
+      )}
       {planNote && <p className="muted small">{planNote}</p>}
 
       {links.length > 0 && (
@@ -156,7 +232,7 @@ export function FootageFinder({ cut, dl }: { cut: StoryCut; dl: ReturnType<typeo
             const c = linkCandidate(u);
             return (
               <label key={u} className="check">
-                <input type="checkbox" checked={chosen.has(c.id)} onChange={() => toggle(c)} />
+                <input type="checkbox" checked={chosen.has(c.id)} disabled={searching} onChange={() => toggle(c)} />
                 <span className="footage-link">{u}{inLibrary.has(footageKey(u)) && <small className="muted"> · already in your library</small>}</span>
               </label>
             );
@@ -167,10 +243,10 @@ export function FootageFinder({ cut, dl }: { cut: StoryCut; dl: ReturnType<typeo
       {rows.map(r => (
         <div key={r.key} className="footage-row">
           <form className="footage-query" onSubmit={e => { e.preventDefault(); if (r.query.trim()) void searchRow(r.key, r.query.trim()); }}>
-            <input className="field" value={r.query} placeholder="e.g. abandoned house at night 4k" aria-label="Search"
+            <input className="field" value={r.query} placeholder="e.g. abandoned house at night 4k" aria-label="Search" disabled={searching}
               onChange={e => setRows(rs => rs.map(x => (x.key === r.key ? { ...x, query: e.target.value } : x)))} />
-            <button className="button secondary" type="submit" disabled={r.loading || !r.query.trim()}>{r.loading ? "Searching…" : "Search"}</button>
-            <button className="tiny-button" type="button" onClick={() => setRows(rs => rs.filter(x => x.key !== r.key))}>Remove</button>
+            <button className="button secondary" type="submit" disabled={searching || r.loading || !r.query.trim()}>{r.loading ? "Searching…" : "Search"}</button>
+            <button className="tiny-button" type="button" disabled={searching} onClick={() => removeRow(r)}>Remove</button>
           </form>
           {r.why && <small className="muted">For: {r.why}</small>}
           {r.error && <p className="error-text">{r.error}</p>}
@@ -187,7 +263,7 @@ export function FootageFinder({ cut, dl }: { cut: StoryCut; dl: ReturnType<typeo
           <label>QUALITY
             <Dropdown value={String(opts.quality)} onChange={v => setOpt({ quality: Number(v) })} options={DOWNLOAD_QUALITIES.map(q => ({ value: String(q), label: QUALITY_LABEL[q] }))} />
           </label>
-          <button className="button primary" disabled={!chosen.size || starting} onClick={() => void download()}>
+          <button className="button primary" disabled={!chosen.size || starting || searching} onClick={() => void download()}>
             {starting ? "Starting…" : `Download ${chosen.size || ""} video${chosen.size === 1 ? "" : "s"}`}
           </button>
           {chosen.size > 0 && <button className="tiny-button" onClick={() => setChosen(new Map())}>Clear choice</button>}
@@ -202,9 +278,11 @@ export function FootageFinder({ cut, dl }: { cut: StoryCut; dl: ReturnType<typeo
   function renderCandidate(c: FootageCandidate) {
     const lic = LICENSE_CHIP[c.license];
     const have = inLibrary.has(footageKey(c.url));
+    const playerUrl = footagePlayerUrl(c);
+    const previewing = previewId === c.id;
     return (
       <div key={c.id} className={`footage-card${chosen.has(c.id) ? " selected" : ""}`}>
-        <button type="button" className="footage-pick" onClick={() => toggle(c)} title={chosen.has(c.id) ? "Chosen: click to unselect" : "Click to choose"}>
+        <button type="button" className="footage-pick" disabled={searching} onClick={() => toggle(c)} title={chosen.has(c.id) ? "Chosen: click to unselect" : "Click to choose"}>
           <span className="vlib-thumb">
             {/* eslint-disable-next-line @next/next/no-img-element */}
             <img className="asset-preview" src={c.thumb} alt="" loading="lazy" referrerPolicy="no-referrer" />
@@ -220,7 +298,19 @@ export function FootageFinder({ cut, dl }: { cut: StoryCut; dl: ReturnType<typeo
             </span>
           </span>
         </button>
-        <a className="tiny-button footage-open" href={c.url} target="_blank" rel="noreferrer">Open ↗</a>
+        {previewing && playerUrl && (
+          <div className="footage-player">
+            <iframe
+              src={playerUrl}
+              title={`Preview: ${c.title}`}
+              loading="lazy"
+              referrerPolicy="strict-origin-when-cross-origin"
+              allow="accelerometer; autoplay; clipboard-write; encrypted-media; gyroscope; picture-in-picture; web-share"
+              allowFullScreen
+            />
+          </div>
+        )}
+        {playerUrl && <button className="tiny-button footage-open" type="button" onClick={() => setPreviewId(previewing ? null : c.id)}>{previewing ? "Close preview" : "Play here"}</button>}
       </div>
     );
   }
@@ -228,6 +318,28 @@ export function FootageFinder({ cut, dl }: { cut: StoryCut; dl: ReturnType<typeo
 
 function linkCandidate(url: string): FootageCandidate {
   return { id: `link:${url}`, source: /archive\.org/.test(url) ? "archive" : "youtube", url, title: url, author: "", duration: 0, thumb: "", views: 0, license: "unknown", query: "" };
+}
+
+function footagePlayerUrl(candidate: FootageCandidate): string | null {
+  let id = candidate.id.startsWith(candidate.source === "youtube" ? "yt:" : "ia:")
+    ? candidate.id.slice(3)
+    : "";
+  if (!id) {
+    try {
+      const url = new URL(candidate.url);
+      if (candidate.source === "youtube" && ["youtube.com", "www.youtube.com", "m.youtube.com", "youtu.be"].includes(url.hostname)) {
+        id = url.hostname === "youtu.be" ? url.pathname.split("/").filter(Boolean)[0] ?? "" : url.searchParams.get("v") ?? url.pathname.split("/").filter(Boolean).at(-1) ?? "";
+      } else if (candidate.source === "archive" && ["archive.org", "www.archive.org"].includes(url.hostname)) {
+        const parts = url.pathname.split("/").filter(Boolean);
+        id = parts[0] === "details" ? parts[1] ?? "" : "";
+      }
+    } catch {
+      return null;
+    }
+  }
+  if (candidate.source === "youtube" && /^[A-Za-z0-9_-]{6,20}$/.test(id)) return `https://www.youtube-nocookie.com/embed/${id}?rel=0`;
+  if (candidate.source === "archive" && /^[A-Za-z0-9._-]{1,120}$/.test(id)) return `https://archive.org/embed/${encodeURIComponent(id)}`;
+  return null;
 }
 
 const compact = (n: number) => (n >= 1e6 ? `${(n / 1e6).toFixed(1)}M` : n >= 1e3 ? `${Math.round(n / 1e3)}K` : String(n));

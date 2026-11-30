@@ -5,11 +5,12 @@ import { createHash, randomUUID } from "node:crypto";
 import { existsSync, promises as fs } from "node:fs";
 import path from "node:path";
 import { nowIso } from "../projectModel";
-import { linePiece, segmentLength, speakSeconds, styleById, wordBudget, type StoryDraft, type StoryJob, type StoryJobKind, type StoryJobView } from "../storyCut";
+import { linePiece, segmentLength, speakSeconds, styleById, wordBudget, type StoryDraft, type StoryFootageSearch, type StoryJob, type StoryJobKind, type StoryJobView } from "../storyCut";
 import type { ID, StoryCut, StoryCutLine, StoryCutSegment } from "../types";
 import { audioProvider, parseWav } from "./ai/audio";
-import { ProviderError } from "./ai/http";
+import { ProviderError, throwIfAborted } from "./ai/http";
 import { activeLlm, chat } from "./ai/llm";
+import { planSearches, searchFootage } from "./footage";
 import { fetchStock, runStockSearch, searchStock, secondsFor, stockConfigured } from "./stock";
 import { detectScenes, extractFrame, extractFramesEvery, mediaTools, probe, renderParts, type Probe, type RenderPart } from "./media";
 import { processState } from "./processState";
@@ -22,6 +23,7 @@ const MAX_SCENES = 400;
 const DESCRIBE_BATCH = 10;
 
 const active = processState("storyJobs", () => new Map<ID, string>()); // job id → progress message
+const controllers = processState("storyJobControllers", () => new Map<ID, AbortController>());
 const queue = processState("storyQueue", () => ({ chain: Promise.resolve() as Promise<unknown> })); // one job at a time
 
 const bad = (msg: string, status = 400): never => { throw new ProviderError(msg, status); };
@@ -57,18 +59,39 @@ export async function stillFrame(projectId: string, assetId: string, time: numbe
 }
 
 async function patch(projectId: string, id: ID, changes: Partial<StoryJob>) {
-  await updateSideFile<StoryJob[]>(projectId, "storycuts", [], list => list.map(j => (j.id === id ? { ...j, ...changes } : j)));
+  const updates = changes.status && changes.status !== "running" ? { ...changes, cancelRequested: false } : changes;
+  await updateSideFile<StoryJob[]>(projectId, "storycuts", [], list => list.map(j => (j.id === id ? { ...j, ...updates } : j)));
 }
 
 export async function listStoryJobs(projectId: string): Promise<StoryJobView[]> {
   const list = await readSideFile<StoryJob[]>(projectId, "storycuts", []);
   const stale = list.filter(j => j.status === "running" && !active.has(j.id));
   if (stale.length) {
-    const msg = "Stopped because the Wonderboy server was closed or restarted. Press Resume to continue where it left off.";
-    await updateSideFile<StoryJob[]>(projectId, "storycuts", [], cur => cur.map(j => (stale.some(s => s.id === j.id) ? { ...j, status: "failed", error: msg, finishedAt: nowIso() } : j)));
-    for (const j of stale) Object.assign(j, { status: "failed", error: msg });
+    const failure = (j: StoryJob) => j.kind === "footage-search"
+      ? "Stopped because the Wonderboy server was closed or restarted. Search again."
+      : "Stopped because the Wonderboy server was closed or restarted. Press Resume to continue where it left off.";
+    await updateSideFile<StoryJob[]>(projectId, "storycuts", [], cur => cur.map(j => {
+      const old = stale.find(s => s.id === j.id);
+      return old ? { ...j, status: "failed", cancelRequested: false, error: failure(j), finishedAt: nowIso() } : j;
+    }));
+    for (const j of stale) Object.assign(j, { status: "failed", cancelRequested: false, error: failure(j) });
   }
   return list.map(j => ({ ...j, progress: active.get(j.id) ?? null }));
+}
+
+export async function cancelStoryJob(projectId: string, id: string): Promise<StoryJob> {
+  const jobs = await readSideFile<StoryJob[]>(projectId, "storycuts", []);
+  const job = jobs.find(j => j.id === id);
+  if (!job) bad("Story Cut operation not found.", 404);
+  if (job!.status !== "running") return job!;
+  const controller = controllers.get(job!.id);
+  if (!controller) return bad("This operation is no longer active. Refresh the activity list.", 409);
+
+  active.set(job!.id, "Cancelling…");
+  await patch(projectId, job!.id, { cancelRequested: true });
+  const latest = (await readSideFile<StoryJob[]>(projectId, "storycuts", [])).find(j => j.id === id);
+  if (latest?.status === "running") controller.abort();
+  return latest ?? job!;
 }
 
 async function loadCut(projectId: string, cutId: string): Promise<StoryCut> {
@@ -79,11 +102,12 @@ async function loadCut(projectId: string, cutId: string): Promise<StoryCut> {
 }
 
 /** Validates and queues a background job. */
-export async function startStoryJob(projectId: string, body: { kind?: unknown; cutId?: unknown; overwrite?: unknown; sensitivity?: unknown; rescan?: unknown; resume?: unknown }): Promise<StoryJob> {
+export async function startStoryJob(projectId: string, body: { kind?: unknown; cutId?: unknown; overwrite?: unknown; sensitivity?: unknown; rescan?: unknown; resume?: unknown; youtube?: unknown; archive?: unknown; ccOnly?: unknown; skipVoice?: unknown }): Promise<StoryJob> {
   const kind = body.kind as StoryJobKind;
-  if (!["detect", "describe", "render", "auto", "stock", "check", "kdenlive"].includes(kind)) bad("kind must be detect, describe, render, auto, stock, check or kdenlive.");
+  if (!["detect", "describe", "render", "auto", "stock", "check", "kdenlive", "footage-search"].includes(kind)) bad("kind must be detect, describe, render, auto, stock, check, kdenlive or footage-search.");
   const cut = await loadCut(projectId, String(body.cutId ?? ""));
-  if (kind !== "describe" && kind !== "stock") { const t = await mediaTools(); if (!t.ok) bad(t.error!); }
+  if (kind !== "describe" && kind !== "stock" && kind !== "footage-search") { const t = await mediaTools(); if (!t.ok) bad(t.error!); }
+  if (kind === "footage-search" && body.youtube === false && body.archive !== true) bad("Choose YouTube and/or the Internet Archive.");
   if (kind === "stock") {
     if (!cut.script.trim()) bad("Paste your script first.");
     if (!stockConfigured()) bad("Stock clips need a free Pixabay API key: sign up at pixabay.com, copy your key from pixabay.com/api/docs, add PIXABAY_API_KEY=… to .env.local, then restart Wonderboy.");
@@ -102,15 +126,18 @@ export async function startStoryJob(projectId: string, body: { kind?: unknown; c
     if (!cut.segments.some(s => s.frames.length)) bad("Detect scenes first.");
     if (!activeLlm()) bad("Describing scenes needs an AI text model that can see images. Set GEMINI_API_KEY in .env.local (free tier) and restart.");
   }
+  const skipVoice = kind === "kdenlive" && body.skipVoice === true;
   if (kind === "render" || kind === "kdenlive") {
     const clips = clipsFor(cut);
     if (!clips.length) bad(cut.mode === "story" ? "There are no scenes to render." : "No line has a clip yet. Find clips for your script first.");
-    const p = audioProvider(cut.voice.providerId);
-    if (!p) bad("Choose a voice engine.");
-    const info = p!.info();
-    if (clips.some(c => c.narration)) {
-      if (!info.configured) bad(`${info.label} is not configured: ${info.setup}`);
-      if (!info.caps.voices.some(v => v.id === cut.voice.voice)) bad("Choose a voice.");
+    if (!skipVoice) {
+      const p = audioProvider(cut.voice.providerId);
+      if (!p) bad("Choose a voice engine.");
+      const info = p!.info();
+      if (clips.some(c => c.narration)) {
+        if (!info.configured) bad(`${info.label} is not configured: ${info.setup}`);
+        if (!info.caps.voices.some(v => v.id === cut.voice.voice)) bad("Choose a voice.");
+      }
     }
   }
   const existing = (await readSideFile<StoryJob[]>(projectId, "storycuts", [])).find(j => j.status === "running" && j.cutId === cut.id && j.kind === kind && active.has(j.id));
@@ -122,43 +149,127 @@ export async function startStoryJob(projectId: string, body: { kind?: unknown; c
 
   const job: StoryJob = {
     id: randomUUID(), kind, cutId: cut.id, cutTitle: cut.title, status: "running", error: null, notes: "", createdAt: nowIso(), finishedAt: null,
+    ...(kind === "kdenlive" ? { skipVoice } : {}),
   };
   await updateSideFile<StoryJob[]>(projectId, "storycuts", [], cur => [job, ...cur].slice(0, MAX_RECORDS));
   active.set(job.id, "Waiting for the previous job to finish…");
+  const controller = new AbortController();
+  controllers.set(job.id, controller);
   const sensitivity = typeof body.sensitivity === "number" ? Math.min(0.6, Math.max(0.1, body.sensitivity)) : 0.3;
   const overwrite = body.overwrite === true;
   const rescan = body.rescan === true;
   const resume = body.resume === true;
 
   queue.chain = queue.chain.then(async () => {
-    const progress = (m: string) => active.set(job.id, m);
+    const progress = (m: string) => active.set(job.id, controller.signal.aborted ? "Cancelling…" : m);
     try {
+      throwIfAborted(controller.signal);
       const fresh = await loadCut(projectId, cut.id).catch(() => cut);
-      if (kind === "detect") await runDetect(projectId, fresh, job, sensitivity, progress);
-      if (kind === "describe") await runDescribe(projectId, fresh, job, overwrite, progress);
-      if (kind === "render") await runRender(projectId, fresh, job, progress);
-      if (kind === "kdenlive") await runKdenlive(projectId, fresh, job, progress);
-      if (kind === "check") await runCheck(projectId, fresh, job, resume, progress);
-      if (kind === "auto") await runAuto(projectId, fresh, job, sensitivity, rescan, progress);
+      if (kind === "detect") await runDetect(projectId, fresh, job, sensitivity, progress, controller.signal);
+      if (kind === "describe") await runDescribe(projectId, fresh, job, overwrite, progress, controller.signal);
+      if (kind === "render") await runRender(projectId, fresh, job, progress, controller.signal);
+      if (kind === "kdenlive") await runKdenlive(projectId, fresh, job, progress, controller.signal, skipVoice);
+      if (kind === "check") await runCheck(projectId, fresh, job, resume, progress, controller.signal);
+      if (kind === "auto") await runAuto(projectId, fresh, job, sensitivity, rescan, progress, controller.signal);
+      if (kind === "footage-search") {
+        await runFootageSearch(projectId, fresh, job, {
+          youtube: body.youtube !== false,
+          archive: body.archive === true,
+          ccOnly: body.ccOnly === true,
+        }, progress, controller.signal);
+      }
       if (kind === "stock") {
-        const r = await runStockSearch(projectId, fresh, progress, part => patch(projectId, job.id, { lines: part.lines, segments: part.segments, assets: part.assets, notes: part.notes }));
+        const r = await runStockSearch(projectId, fresh, progress, part => patch(projectId, job.id, { lines: part.lines, segments: part.segments, assets: part.assets, notes: part.notes }), controller.signal);
         await patch(projectId, job.id, { status: "succeeded", lines: r.lines, segments: r.segments, assets: r.assets, notes: r.notes, finishedAt: nowIso() });
       }
     } catch (e) {
-      const message = e instanceof ProviderError || e instanceof StorageError ? e.message : `Unexpected error: ${e instanceof Error ? e.message : String(e)}`;
-      if (!(e instanceof ProviderError)) console.error(e);
-      await patch(projectId, job.id, { status: "failed", error: message, finishedAt: nowIso() }).catch(() => {});
+      const cancelled = controller.signal.aborted;
+      const message = cancelled ? "Cancelled." : e instanceof ProviderError || e instanceof StorageError ? e.message : `Unexpected error: ${e instanceof Error ? e.message : String(e)}`;
+      if (!cancelled && !(e instanceof ProviderError) && !(e instanceof StorageError)) console.error(e);
+      await patch(projectId, job.id, { status: cancelled ? "cancelled" : "failed", error: cancelled ? null : message, finishedAt: nowIso() }).catch(() => {});
     } finally {
       active.delete(job.id);
+      controllers.delete(job.id);
     }
   });
   return job;
 }
 
+async function runFootageSearch(
+  projectId: string,
+  cut: StoryCut,
+  job: StoryJob,
+  options: { youtube: boolean; archive: boolean; ccOnly: boolean },
+  progress: (message: string) => void,
+  signal: AbortSignal,
+) {
+  throwIfAborted(signal);
+  progress("Planning search queries…");
+  const plan = await planSearches(projectId, { cutId: cut.id, notes: cut.footageNotes }, signal);
+  throwIfAborted(signal);
+  const searches: StoryFootageSearch[] = plan.searches.map(search => ({
+    ...search,
+    status: "queued",
+    results: [],
+    error: null,
+  }));
+  await patch(projectId, job.id, { footageSearches: searches, footageLinks: plan.links, footageBy: plan.by });
+
+  for (const [index, search] of searches.entries()) {
+    searches[index] = { ...search, status: "running" };
+    progress(`Searching ${index + 1}/${searches.length}: ${search.query}`);
+    await patch(projectId, job.id, { footageSearches: searches });
+    try {
+    throwIfAborted(signal);
+      const result = await searchFootage({
+        query: search.query,
+        youtube: options.youtube,
+        archive: options.archive,
+        ccOnly: options.ccOnly,
+        limit: 8,
+      }, signal);
+      const error = result.errors.join(" ");
+      searches[index] = {
+        ...searches[index],
+        status: error && result.results.length === 0 ? "failed" : "succeeded",
+        results: result.results,
+        error: error || null,
+      };
+    } catch (e) {
+      if (signal.aborted) {
+        for (let i = index; i < searches.length; i++) {
+          if (searches[i].status === "queued" || searches[i].status === "running") {
+            searches[i] = { ...searches[i], status: "cancelled", error: "Cancelled." };
+          }
+        }
+        await patch(projectId, job.id, { footageSearches: searches });
+        throw e;
+      }
+      if (!(e instanceof ProviderError)) console.error(e);
+      searches[index] = {
+        ...searches[index],
+        status: "failed",
+        error: e instanceof Error ? e.message : String(e),
+      };
+    }
+    await patch(projectId, job.id, { footageSearches: searches });
+  }
+
+  const failed = searches.filter(search => search.status === "failed");
+  if (searches.length > 0 && failed.length === searches.length) {
+    throw new ProviderError(`All ${searches.length} footage searches failed. ${failed.map(search => search.error).filter(Boolean).join(" ")}`, 502);
+  }
+  const results = searches.reduce((count, search) => count + search.results.length, 0);
+  const notes = `${searches.length} searches · ${results} results${plan.links.length ? ` · ${plan.links.length} links from notes` : ""}${failed.length ? ` · ${failed.length} search${failed.length === 1 ? "" : "es"} failed` : ""}`;
+  throwIfAborted(signal);
+  await patch(projectId, job.id, { status: "succeeded", notes, finishedAt: nowIso() });
+}
+
 /* ---------------------------------------------------------------- detect */
 
-async function runDetect(projectId: string, cut: StoryCut, job: StoryJob, sensitivity: number, progress: (m: string) => void) {
-  const segments = await detectSegments(projectId, cut, sensitivity, progress);
+async function runDetect(projectId: string, cut: StoryCut, job: StoryJob, sensitivity: number, progress: (m: string) => void, signal: AbortSignal) {
+  const segments = await detectSegments(projectId, cut, sensitivity, progress, undefined, signal);
+  throwIfAborted(signal);
   const total = segments.reduce((n, s) => n + segmentLength(s), 0);
   await patch(projectId, job.id, { status: "succeeded", segments, notes: `${segments.length} scenes, ${Math.round(total)} s of footage.`, finishedAt: nowIso() });
 }
@@ -179,7 +290,7 @@ function keepLongest<T extends { start: number; end: number }>(scenes: T[], max:
  * A whole Video Library video reuses its saved scan (scenes, keyframes, descriptions) when one exists
  * at this sensitivity, and a fresh scan of one is saved to the library for every other project.
  */
-async function detectSegments(projectId: string, cut: StoryCut, sensitivity: number, progress: (m: string) => void, totalSources = cut.sources.length): Promise<StoryCutSegment[]> {
+async function detectSegments(projectId: string, cut: StoryCut, sensitivity: number, progress: (m: string) => void, totalSources = cut.sources.length, signal?: AbortSignal): Promise<StoryCutSegment[]> {
   // Higher "sensitivity" in the UI = more cuts = lower ffmpeg scene threshold.
   const threshold = Math.round((0.7 - sensitivity) * 100) / 100;
   const found: (StoryCutSegment & { file: string })[] = [];
@@ -190,9 +301,10 @@ async function detectSegments(projectId: string, cut: StoryCut, sensitivity: num
   const toStore: { libraryId: ID; truncated: boolean; segs: (StoryCutSegment & { file: string })[] }[] = [];
   await fs.mkdir(framesDir(projectId), { recursive: true });
   for (const [i, src] of cut.sources.entries()) {
+    throwIfAborted(signal);
     const f = await findFile(projectId, src.assetId);
     if (!f) bad("A footage file is missing from the project.");
-    const pr = await probe(f!.filePath);
+    const pr = await probe(f!.filePath, signal);
     const st = await fs.stat(f!.filePath);
     const same = `${st.size}:${src.start ?? ""}:${src.end ?? ""}`;
     if (seen.has(same)) continue; // the same file added twice
@@ -209,13 +321,14 @@ async function detectSegments(projectId: string, cut: StoryCut, sensitivity: num
       for (const s of keepLongest(cached.scenes, perVideo)) {
         const frames: string[] = [];
         for (const fr of s.frames) {
+          throwIfAborted(signal);
           const name = `${randomUUID()}.jpg`;
           if (await copyLibraryFrame(fr, path.join(framesDir(projectId), name))) frames.push(name);
         }
         found.push({ id: randomUUID(), assetId: src.assetId, start: s.start, end: s.end, frames, description: s.description, narration: "", skip: false, file: f!.filePath });
       }
     } else {
-      const all = await detectScenes(f!.filePath, start, end, threshold, frac => progress(`Finding scenes${label}… ${Math.round(frac * 100)}%`));
+      const all = await detectScenes(f!.filePath, start, end, threshold, frac => progress(`Finding scenes${label}… ${Math.round(frac * 100)}%`), signal);
       const segs = keepLongest(all, perVideo).map(s => ({ id: randomUUID(), assetId: src.assetId, start: s.start, end: s.end, frames: [] as string[], description: "", narration: "", skip: false, file: f!.filePath }));
       found.push(...segs);
       if (libraryId) toStore.push({ libraryId, truncated: all.length > perVideo, segs });
@@ -225,16 +338,18 @@ async function detectSegments(projectId: string, cut: StoryCut, sensitivity: num
 
   const todo = found.filter(s => !s.frames.length);
   for (const [i, s] of todo.entries()) {
+    throwIfAborted(signal);
     progress(`Saving keyframes… ${i + 1} of ${todo.length}`);
     const len = segmentLength(s);
     const times = len < 3 ? [s.start + len / 2] : [s.start + len * 0.3, s.start + len * 0.7];
     for (const t of times) {
       const name = `${randomUUID()}.jpg`;
-      await extractFrame(s.file, t, path.join(framesDir(projectId), name));
+      await extractFrame(s.file, t, path.join(framesDir(projectId), name), signal);
       s.frames.push(name);
     }
   }
   for (const t of toStore) {
+    throwIfAborted(signal);
     progress("Saving the scenes to the Video Library…");
     await storeScan(t.libraryId, {
       threshold, limit: perVideo, truncated: t.truncated,
@@ -243,6 +358,7 @@ async function detectSegments(projectId: string, cut: StoryCut, sensitivity: num
   }
   const segments: StoryCutSegment[] = found.map(s => ({ id: s.id, assetId: s.assetId, start: s.start, end: s.end, frames: s.frames, description: s.description, narration: "", skip: false }));
   // Old keyframes of this cut are no longer referenced once the client imports the new scenes.
+  throwIfAborted(signal);
   for (const s of cut.segments) for (const fr of s.frames) { const p = framePath(projectId, fr); if (p) await fs.rm(p, { force: true }); }
   return segments;
 }
@@ -278,8 +394,9 @@ For each scene you get 1–2 still frames. In 1–3 plain sentences describe wha
 Never identify real people, actors or the film. Refer to people by appearance ("a young woman in a white dress"); when the same-looking person appears again, use the same description so the writer can tell it's the same person.
 Return JSON only: {"scenes":[{"scene":<number>,"description":"…"}]}`;
 
-async function runDescribe(projectId: string, cut: StoryCut, job: StoryJob, overwrite: boolean, progress: (m: string) => void) {
-  const r = await describeSegments(projectId, cut.segments, overwrite, progress, d => patch(projectId, job.id, { descriptions: d }));
+async function runDescribe(projectId: string, cut: StoryCut, job: StoryJob, overwrite: boolean, progress: (m: string) => void, signal: AbortSignal) {
+  const r = await describeSegments(projectId, cut.segments, overwrite, progress, d => patch(projectId, job.id, { descriptions: d }), signal);
+  throwIfAborted(signal);
   if (r.targets === 0) {
     await patch(projectId, job.id, { status: "succeeded", descriptions: {}, notes: "Every scene already has a description.", finishedAt: nowIso() });
     return;
@@ -293,7 +410,7 @@ async function runDescribe(projectId: string, cut: StoryCut, job: StoryJob, over
 }
 
 /** Describes scenes without a description (or all, with `overwrite`) from their keyframes, in batches. */
-async function describeSegments(projectId: string, segments: StoryCutSegment[], overwrite: boolean, progress: (m: string) => void, onBatch: (d: Record<ID, string>) => Promise<void>): Promise<{ descriptions: Record<ID, string>; provider: string; targets: number }> {
+async function describeSegments(projectId: string, segments: StoryCutSegment[], overwrite: boolean, progress: (m: string) => void, onBatch: (d: Record<ID, string>) => Promise<void>, signal?: AbortSignal): Promise<{ descriptions: Record<ID, string>; provider: string; targets: number }> {
   const targets = segments.filter(s => s.frames.length && (overwrite || !s.description.trim()));
   if (!targets.length) return { descriptions: {}, provider: "", targets: 0 };
   const descriptions: Record<ID, string> = {};
@@ -301,6 +418,7 @@ async function describeSegments(projectId: string, segments: StoryCutSegment[], 
   let provider = "";
   try {
     for (let b = 0; b < batches; b++) {
+      throwIfAborted(signal);
       const batch = targets.slice(b * DESCRIBE_BATCH, (b + 1) * DESCRIBE_BATCH);
       progress(`Looking at scenes ${b * DESCRIBE_BATCH + 1}–${b * DESCRIBE_BATCH + batch.length} of ${targets.length}…`);
       const images: { mimeType: string; data: string }[] = [];
@@ -315,7 +433,7 @@ async function describeSegments(projectId: string, segments: StoryCutSegment[], 
         lines.push(`Scene ${i + 1} (${segmentLength(s).toFixed(1)} s): ${n ? `image${n > 1 ? "s" : ""} ${first}${n > 1 ? `–${images.length}` : ""}` : "no image"}`);
       }
       const r = await chat({
-        system: DESCRIBE_SYSTEM, json: true, maxTokens: 4096, onRetry: progress,
+        system: DESCRIBE_SYSTEM, json: true, maxTokens: 4096, onRetry: progress, signal,
         messages: [{ role: "user", content: `The images below are in order.\n${lines.join("\n")}\n\nDescribe scenes 1–${batch.length}.`, images }],
       });
       provider = r.provider;
@@ -329,6 +447,7 @@ async function describeSegments(projectId: string, segments: StoryCutSegment[], 
       await rememberDescriptions(projectId, batch, descriptions);
     }
   } catch (e) {
+    if (signal?.aborted) throw e;
     if (Object.keys(descriptions).length) {
       const msg = e instanceof Error ? e.message : String(e);
       throw new ProviderError(`${msg} (${Object.keys(descriptions).length} of ${targets.length} scenes were described and kept; run it again to continue.)`, 502);
@@ -427,9 +546,9 @@ export async function suggestCast(projectId: string, body: { cutId?: unknown }):
   return castFor(cut);
 }
 
-async function castFor(cut: StoryCut, progress?: (m: string) => void): Promise<{ cast: { name: string; look: string }[]; provider: string }> {
+async function castFor(cut: StoryCut, progress?: (m: string) => void, signal?: AbortSignal): Promise<{ cast: { name: string; look: string }[]; provider: string }> {
   const r = await chat({
-    system: CAST_SYSTEM, json: true, maxTokens: 2048, onRetry: progress,
+    system: CAST_SYSTEM, json: true, maxTokens: 2048, onRetry: progress, signal,
     messages: [{ role: "user", content: `SCRIPT:\n${cut.script.trim().slice(0, 20000)}\n\nFOOTAGE SCENES:\n${sceneCatalogue(cut)}` }],
   });
   const data = parseJsonObject(r.text);
@@ -472,7 +591,7 @@ function sceneNumber(v: unknown): number {
   return NaN;
 }
 
-async function matchFor(cut: StoryCut, progress?: (m: string) => void): Promise<{ lines: StoryCutLine[]; notes: string; provider: string }> {
+async function matchFor(cut: StoryCut, progress?: (m: string) => void, signal?: AbortSignal): Promise<{ lines: StoryCutLine[]; notes: string; provider: string }> {
   const lengths = cut.segments.map(segmentLength).sort((a, b) => a - b);
   const median = lengths[Math.floor(lengths.length / 2)] ?? 5;
   const maxWords = Math.min(30, Math.max(10, wordBudget(median * 1.6, cut.voice.speed)));
@@ -485,7 +604,7 @@ async function matchFor(cut: StoryCut, progress?: (m: string) => void): Promise<
     `FOOTAGE SCENES:\n${sceneCatalogue(cut)}`,
   ].join("\n\n");
   const system = MATCH_SYSTEM.replace("MAX_WORDS", String(maxWords)) + (mix ? MIX_RULES.replace(/VIDEOS/g, String(videos)) : "");
-  const r = await chat({ system, json: true, maxTokens: 16384, onRetry: progress, messages: [{ role: "user", content: prompt }] });
+  const r = await chat({ system, json: true, maxTokens: 16384, onRetry: progress, signal, messages: [{ role: "user", content: prompt }] });
   const data = parseJsonObject(r.text);
   const raw = (Array.isArray(data.lines) ? data.lines as { text?: unknown; scenes?: unknown; scene?: unknown }[] : [])
     .filter(l => typeof l.text === "string" && l.text.trim()).slice(0, 500);
@@ -563,7 +682,7 @@ Return JSON only: {"lines":[{"line":<number>,"pick":"A","start":<seconds>,"fit":
  * spread stays even), lets the AI pick the best one and the second where the moment starts, and rates the fit.
  * Keeps what was checked if the AI stops part-way.
  */
-async function checkClips(projectId: string, cut: StoryCut, input: StoryCutLine[], progress: (m: string) => void, onBatch?: (lines: StoryCutLine[]) => Promise<void>, onlyUnchecked = false): Promise<{ lines: StoryCutLine[]; notes: string }> {
+async function checkClips(projectId: string, cut: StoryCut, input: StoryCutLine[], progress: (m: string) => void, onBatch?: (lines: StoryCutLine[]) => Promise<void>, onlyUnchecked = false, signal?: AbortSignal): Promise<{ lines: StoryCutLine[]; notes: string }> {
   const lines = input.map(l => ({ ...l, options: [...l.options] }));
   const segById = new Map(cut.segments.map(s => [s.id, s]));
   const todo = lines.filter(l => l.sceneId && segById.has(l.sceneId) && l.text.trim() && (!onlyUnchecked || !l.fit));
@@ -585,6 +704,7 @@ async function checkClips(projectId: string, cut: StoryCut, input: StoryCutLine[
   let checked = 0, switched = 0, stopped = "";
   try {
     for (let b = 0; b * CHECK_BATCH < todo.length; b++) {
+      throwIfAborted(signal);
       const batch = todo.slice(b * CHECK_BATCH, (b + 1) * CHECK_BATCH);
       progress(`Looking closely at the clips for lines ${b * CHECK_BATCH + 1}–${b * CHECK_BATCH + batch.length} of ${todo.length}…`);
       const images: { mimeType: string; data: string }[] = [];
@@ -598,16 +718,17 @@ async function checkClips(projectId: string, cut: StoryCut, input: StoryCutLine[
         candidates.push(list);
         text.push(`LINE ${k + 1} (the narrator needs ${Math.max(2, speakSeconds(l.text, cut.voice.speed)).toFixed(1)} s): "${l.text.trim()}"`);
         for (const [c, s] of list.entries()) {
+          throwIfAborted(signal);
           const len = segmentLength(s);
           const count = Math.min(CHECK_MAX_FRAMES, Math.max(2, Math.round(len / CHECK_STEP)));
-          const frames = await extractFramesEvery(await fileFor(s.assetId), s.start, len, count, dir, `${b}-${k}-${c}`);
+          const frames = await extractFramesEvery(await fileFor(s.assetId), s.start, len, count, dir, `${b}-${k}-${c}`, signal);
           const first = images.length + 1;
           for (const fr of frames) images.push({ mimeType: "image/jpeg", data: (await fs.readFile(fr.path)).toString("base64") });
           text.push(`  ${String.fromCharCode(65 + c)} (clip ${len.toFixed(1)} s long): ${frames.map((fr, i) => `image ${first + i} at ${fr.time.toFixed(1)} s`).join(", ") || "no frames"}`);
         }
       }
       const r = await chat({
-        system: CHECK_SYSTEM, json: true, maxTokens: 1024, onRetry: progress,
+        system: CHECK_SYSTEM, json: true, maxTokens: 1024, onRetry: progress, signal,
         messages: [{ role: "user", content: `The images below are in order.\n\n${text.join("\n")}\n\nAnswer for lines 1–${batch.length}.`, images }],
       });
       const data = parseJsonObject(r.text);
@@ -634,6 +755,7 @@ async function checkClips(projectId: string, cut: StoryCut, input: StoryCutLine[
       await onBatch?.(lines);
     }
   } catch (e) {
+    if (signal?.aborted) throw e;
     if (!checked) throw e;
     stopped = ` Stopped after ${checked} of ${todo.length} lines (${e instanceof Error ? e.message : String(e)}); run “Check clips” again to finish.`;
   } finally {
@@ -647,12 +769,14 @@ async function checkClips(projectId: string, cut: StoryCut, input: StoryCutLine[
 }
 
 /** `resume`: only the lines not checked yet (after an interrupted run). */
-async function runCheck(projectId: string, cut: StoryCut, job: StoryJob, resume: boolean, progress: (m: string) => void) {
+async function runCheck(projectId: string, cut: StoryCut, job: StoryJob, resume: boolean, progress: (m: string) => void, signal: AbortSignal) {
+  throwIfAborted(signal);
   if (resume && cut.lines.every(l => l.fit || !l.sceneId || !l.text.trim())) {
     await patch(projectId, job.id, { status: "succeeded", notes: "Every clip was already checked.", finishedAt: nowIso() });
     return;
   }
-  const r = await checkClips(projectId, cut, cut.lines, progress, l => patch(projectId, job.id, { lines: l }), resume);
+  const r = await checkClips(projectId, cut, cut.lines, progress, l => patch(projectId, job.id, { lines: l }), resume, signal);
+  throwIfAborted(signal);
   await patch(projectId, job.id, { status: "succeeded", lines: r.lines, notes: r.notes, finishedAt: nowIso() });
 }
 
@@ -689,7 +813,7 @@ export async function stockSearchLine(projectId: string, body: { cutId?: unknown
  * What a "Find clips" run must scan. Everything on the first run or when asked; otherwise only videos
  * without scenes, ignoring a file added twice (it never gets scenes of its own, so it must not force a rescan).
  */
-async function scanPlan(projectId: string, cut: StoryCut, rescan: boolean): Promise<{ all: boolean; missing: StoryCut["sources"]; dropped: StoryCutSegment[] }> {
+async function scanPlan(projectId: string, cut: StoryCut, rescan: boolean, signal?: AbortSignal): Promise<{ all: boolean; missing: StoryCut["sources"]; dropped: StoryCutSegment[] }> {
   if (rescan || !cut.segments.length) return { all: true, missing: [], dropped: [] };
   const sourceIds = new Set(cut.sources.map(s => s.assetId));
   const dropped = cut.segments.filter(s => !sourceIds.has(s.assetId));
@@ -699,9 +823,13 @@ async function scanPlan(projectId: string, cut: StoryCut, rescan: boolean): Prom
     return `${(await fs.stat(f!.filePath)).size}:${src.start ?? ""}:${src.end ?? ""}`;
   };
   const seen = new Set<string>();
-  for (const src of cut.sources) if (cut.segments.some(s => s.assetId === src.assetId)) seen.add(await keyOf(src));
+  for (const src of cut.sources) {
+    throwIfAborted(signal);
+    if (cut.segments.some(s => s.assetId === src.assetId)) seen.add(await keyOf(src));
+  }
   const missing: StoryCut["sources"] = [];
   for (const src of cut.sources) {
+    throwIfAborted(signal);
     if (cut.segments.some(s => s.assetId === src.assetId)) continue;
     const key = await keyOf(src);
     if (!seen.has(key)) { seen.add(key); missing.push(src); }
@@ -710,16 +838,16 @@ async function scanPlan(projectId: string, cut: StoryCut, rescan: boolean): Prom
 }
 
 /** Script mode in one go. Each step's result is saved on the job as it finishes, so a later failure keeps earlier work. */
-async function runAuto(projectId: string, cut: StoryCut, job: StoryJob, sensitivity: number, rescan: boolean, progress: (m: string) => void) {
+async function runAuto(projectId: string, cut: StoryCut, job: StoryJob, sensitivity: number, rescan: boolean, progress: (m: string) => void, signal: AbortSignal) {
   const work: StoryCut = { ...cut, segments: cut.segments.map(s => ({ ...s })), cast: cut.cast.map(m => ({ ...m })) };
-  const plan = await scanPlan(projectId, cut, rescan);
+  const plan = await scanPlan(projectId, cut, rescan, signal);
   if (plan.all) {
-    work.segments = await detectSegments(projectId, cut, sensitivity, m => progress(`Step 1 of 5 · ${m}`));
+    work.segments = await detectSegments(projectId, cut, sensitivity, m => progress(`Step 1 of 5 · ${m}`), cut.sources.length, signal);
     await patch(projectId, job.id, { segments: work.segments });
   } else if (plan.missing.length || plan.dropped.length) {
     // Keep the scenes (and descriptions) already found; scan only videos added since, and drop removed ones.
     const added = plan.missing.length
-      ? await detectSegments(projectId, { ...cut, sources: plan.missing, segments: [] }, sensitivity, m => progress(`Step 1 of 5 · New video: ${m}`), cut.sources.length)
+      ? await detectSegments(projectId, { ...cut, sources: plan.missing, segments: [] }, sensitivity, m => progress(`Step 1 of 5 · New video: ${m}`), cut.sources.length, signal)
       : [];
     for (const s of plan.dropped) for (const fr of s.frames) { const p = framePath(projectId, fr); if (p) await fs.rm(p, { force: true }); }
     const dropped = new Set(plan.dropped.map(s => s.id));
@@ -728,33 +856,35 @@ async function runAuto(projectId: string, cut: StoryCut, job: StoryJob, sensitiv
   }
 
   const d = await describeSegments(projectId, work.segments, false, m => progress(`Step 2 of 5 · Watching the film: ${m.replace(/^Looking at /, "")}`),
-    desc => patch(projectId, job.id, { descriptions: desc }));
+    desc => patch(projectId, job.id, { descriptions: desc }), signal);
   for (const s of work.segments) if (d.descriptions[s.id]) s.description = d.descriptions[s.id];
   if (!work.segments.some(s => s.description.trim())) bad("The AI couldn't describe any scene, so it can't match your script. Try again.", 502);
 
   let castNote = "";
   if (!work.cast.some(m => m.name.trim()) && !mixing(work)) { // when mixing videos, a fixed cast would pull every pick back to one film
     progress("Step 3 of 5 · Casting your characters…");
-    const c = await castFor(work, m => progress(`Step 3 of 5 · ${m}`));
+    const c = await castFor(work, m => progress(`Step 3 of 5 · ${m}`), signal);
     work.cast = c.cast;
     await patch(projectId, job.id, { cast: c.cast });
     castNote = ` Cast: ${c.cast.map(m => `${m.name} = ${m.look || "not in the footage"}`).join("; ")}.`;
   }
 
   progress("Step 4 of 5 · Picking a clip for each line of your script…");
-  const m = await matchFor(work, msg => progress(`Step 4 of 5 · ${msg}`));
+  const m = await matchFor(work, msg => progress(`Step 4 of 5 · ${msg}`), signal);
   const matched = `${work.segments.length} scenes watched. ${m.notes}${castNote}`;
   await patch(projectId, job.id, { lines: m.lines, notes: matched });
 
   // Step 5: look at the real frames of each pick and pin the moment. If it fails, the matched lines still stand.
   let lines = m.lines, checkNote = "";
   try {
-    const c = await checkClips(projectId, work, m.lines, msg => progress(`Step 5 of 5 · ${msg}`), l => patch(projectId, job.id, { lines: l }));
+    const c = await checkClips(projectId, work, m.lines, msg => progress(`Step 5 of 5 · ${msg}`), l => patch(projectId, job.id, { lines: l }), false, signal);
     lines = c.lines;
     checkNote = ` ${c.notes}`;
   } catch (e) {
+    if (signal.aborted) throw e;
     checkNote = ` The close look at each clip didn't finish (${e instanceof Error ? e.message : String(e)}); press “Check clips” to try again.`;
   }
+  throwIfAborted(signal);
   await patch(projectId, job.id, { status: "succeeded", lines, finishedAt: nowIso(), notes: `${matched}${checkNote}` });
 }
 
@@ -783,15 +913,16 @@ const MIN_CLIP = 2; // seconds; very short lines still show their picture for a 
 interface PreparedPart extends RenderPart { sourceDuration: number; voiceSeconds: number; narration: string }
 
 /** Records (or reuses) each line's voice and works out every clip's place and length: shared by the render and the Kdenlive export. */
-async function prepareEdit(projectId: string, cut: StoryCut, progress: (m: string) => void): Promise<{ parts: PreparedPart[]; extended: number }> {
+async function prepareEdit(projectId: string, cut: StoryCut, progress: (m: string) => void, signal: AbortSignal, includeVoice = true): Promise<{ parts: PreparedPart[]; extended: number }> {
   const segs = clipsFor(cut);
-  const voiced = segs.filter(s => s.narration);
+  const voiced = includeVoice ? segs.filter(s => s.narration) : [];
   const voiceDir = path.join(projectCacheDir(projectId), "voice");
   await fs.mkdir(voiceDir, { recursive: true });
   const voiceFor = new Map<ID, { file: string; seconds: number }>();
-  const provider = audioProvider(cut.voice.providerId);
+  const provider = includeVoice ? audioProvider(cut.voice.providerId) : undefined;
 
   for (const [i, s] of voiced.entries()) {
+    throwIfAborted(signal);
     const key = createHash("sha1").update(`${cut.voice.providerId}|${cut.voice.voice}|${cut.voice.speed}|${s.narration}`).digest("hex");
     const file = path.join(voiceDir, `${key}.wav`);
     if (!existsSync(file)) {
@@ -799,7 +930,9 @@ async function prepareEdit(projectId: string, cut: StoryCut, progress: (m: strin
       const r = await provider!.generate(
         { text: s.narration, settings: { voice: cut.voice.voice, speed: cut.voice.speed } },
         m => progress(`Voice ${i + 1} of ${voiced.length}: ${m}`),
+        signal,
       );
+      throwIfAborted(signal);
       await fs.writeFile(file, r.data);
     } else {
       progress(`Voice ${i + 1} of ${voiced.length}: reusing the earlier recording`);
@@ -813,19 +946,21 @@ async function prepareEdit(projectId: string, cut: StoryCut, progress: (m: strin
   const parts: PreparedPart[] = [];
   let extended = 0;
   for (const s of segs) {
+    throwIfAborted(signal);
     if (!probes.has(s.assetId)) {
       const f = await findFile(projectId, s.assetId);
       if (!f) bad("A footage file is missing from the project.");
       const still = f!.mimeType.startsWith("image/");
-      probes.set(s.assetId, { file: f!.filePath, still, info: still ? { duration: 0, hasAudio: false, width: 0, height: 0 } : await probe(f!.filePath) });
+      probes.set(s.assetId, { file: f!.filePath, still, info: still ? { duration: 0, hasAudio: false, width: 0, height: 0 } : await probe(f!.filePath, signal) });
     }
     const src = probes.get(s.assetId)!;
     const v = voiceFor.get(s.key);
     const scene = s.sceneLength;
+    const estimatedVoiceSeconds = speakSeconds(s.narration, cut.voice.speed);
     // Script mode follows the voice (the scene is trimmed or runs on); story mode keeps whole scenes.
     const duration = s.fitToVoice
-      ? (v ? Math.max(MIN_CLIP, v.seconds + VOICE_PAD) : scene)
-      : Math.max(scene, v ? v.seconds + VOICE_PAD : 0);
+      ? (v ? Math.max(MIN_CLIP, v.seconds + VOICE_PAD) : includeVoice ? scene : Math.max(MIN_CLIP, estimatedVoiceSeconds))
+      : Math.max(scene, v ? v.seconds + VOICE_PAD : includeVoice ? 0 : estimatedVoiceSeconds);
     if (duration > scene + 0.05) extended++;
     parts.push({
       file: src.file, start: s.start, duration, hasAudio: src.info.hasAudio, voiceFile: v?.file ?? null, still: src.still,
@@ -835,12 +970,13 @@ async function prepareEdit(projectId: string, cut: StoryCut, progress: (m: strin
   return { parts, extended };
 }
 
-async function runRender(projectId: string, cut: StoryCut, job: StoryJob, progress: (m: string) => void) {
-  const { parts, extended } = await prepareEdit(projectId, cut, progress);
+async function runRender(projectId: string, cut: StoryCut, job: StoryJob, progress: (m: string) => void, signal: AbortSignal) {
+  const { parts, extended } = await prepareEdit(projectId, cut, progress, signal);
   const workDir = path.join(projectCacheDir(projectId), `render-${job.id}`);
   const out = path.join(workDir, "out.mp4");
   try {
-    await renderParts(parts, cut.filmVolume, workDir, out, (frac, m) => progress(`${m} ${Math.round(frac * 100)}%`));
+    await renderParts(parts, cut.filmVolume, workDir, out, (frac, m) => progress(`${m} ${Math.round(frac * 100)}%`), signal);
+    throwIfAborted(signal);
     const total = parts.reduce((n, p) => n + p.duration, 0);
     const output = await saveGeneratedFileFromPath(projectId, out, "video/mp4", cut.title.trim() || "Story cut");
     output.notes = `Story cut “${cut.title}”: ${parts.length} scenes, ${Math.round(total)} s. Voice: ${cut.voice.voice} (${cut.voice.providerId}).`;
@@ -862,8 +998,9 @@ export function kdenliveDir(projectId: string, cutId: string): string {
 }
 
 /** Writes the cut's edit as a Kdenlive project (+ captions); the voice lines are linked next to it so the project doesn't depend on the cache. */
-async function runKdenlive(projectId: string, cut: StoryCut, job: StoryJob, progress: (m: string) => void) {
-  const { parts, extended } = await prepareEdit(projectId, cut, progress);
+async function runKdenlive(projectId: string, cut: StoryCut, job: StoryJob, progress: (m: string) => void, signal: AbortSignal, skipVoice: boolean) {
+  const { parts, extended } = await prepareEdit(projectId, cut, progress, signal, !skipVoice);
+  throwIfAborted(signal);
   progress("Writing the Kdenlive project…");
   const dir = kdenliveDir(projectId, cut.id);
   const voiceDir = path.join(dir, "voice");
@@ -871,6 +1008,7 @@ async function runKdenlive(projectId: string, cut: StoryCut, job: StoryJob, prog
   await fs.mkdir(voiceDir, { recursive: true });
   const clips: KdenliveClip[] = [];
   for (const [i, p] of parts.entries()) {
+    throwIfAborted(signal);
     let voiceFile: string | null = null;
     if (p.voiceFile) {
       voiceFile = path.join(voiceDir, `line-${String(i + 1).padStart(3, "0")}.wav`);
@@ -880,14 +1018,24 @@ async function runKdenlive(projectId: string, cut: StoryCut, job: StoryJob, prog
   }
   const name = (cut.title.trim() || "Story cut").replace(/[^\p{L}\p{N} _-]+/gu, "").trim().slice(0, 60) || "Story cut";
   const file = path.join(dir, `${name}.kdenlive`);
+  throwIfAborted(signal);
   for (const old of await fs.readdir(dir)) if (/\.(kdenlive|srt)$/.test(old)) await fs.rm(path.join(dir, old), { force: true });
   await fs.writeFile(file, buildKdenlive(clips, { title: cut.title, filmVolume: cut.filmVolume, root: dir }));
   const srt = buildSrt(clips);
   if (srt) await fs.writeFile(path.join(dir, `${name}.srt`), srt);
+  throwIfAborted(signal);
   const total = parts.reduce((n, p) => n + p.duration, 0);
+  const notes = `${parts.length} clips, ${Math.floor(total / 60)}:${String(Math.round(total % 60)).padStart(2, "0")} long: video track${skipVoice ? "" : ", voice track"} and film sound (${Math.round(cut.filmVolume * 100)}%), a guide at every line${srt ? ", captions in the .srt next to it (Kdenlive: Project → Subtitles → Import)" : ""}.${skipVoice ? " Narration was not generated; clip lengths are estimated from the script." : ""}${extended ? ` ${extended} clip${extended > 1 ? "s run" : " runs"} past the scene to fit ${skipVoice ? "the script" : "the voice"}.` : ""}`;
+  progress("Opening Kdenlive…");
+  let openWarning = "";
+  try {
+    await openInKdenlive(file);
+  } catch (e) {
+    openWarning = ` The project was saved, but Kdenlive could not be opened automatically: ${e instanceof Error ? e.message : String(e)}`;
+  }
   await patch(projectId, job.id, {
     status: "succeeded", kdenlive: file, finishedAt: nowIso(),
-    notes: `${parts.length} clips, ${Math.floor(total / 60)}:${String(Math.round(total % 60)).padStart(2, "0")} long: video track, voice track and film sound (${Math.round(cut.filmVolume * 100)}%), a guide at every line${srt ? ", captions in the .srt next to it (Kdenlive: Project → Subtitles → Import)" : ""}.${extended ? ` ${extended} clip${extended > 1 ? "s run" : " runs"} past the scene to fit the voice.` : ""}`,
+    notes: `${notes}${openWarning}`,
   });
 }
 

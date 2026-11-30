@@ -5,14 +5,14 @@ import path from "node:path";
 import type { AudioProviderInfo, AudioSettings, VoiceOption } from "../../ai/types";
 import { processState } from "../processState";
 import { dataRoot } from "../storage";
-import { env, errorDetail, explainHttpError, postJsonLong, ProviderError } from "./http";
+import { env, errorDetail, explainHttpError, postJsonLong, ProviderError, throwIfAborted } from "./http";
 
 export interface AudioJob { text: string; settings: AudioSettings }
 export interface AudioResult { data: Buffer; mimeType: string; notes: string }
 export interface AudioProvider {
   info(): AudioProviderInfo;
   estimate(job: AudioJob): string;
-  generate(job: AudioJob, onProgress: (msg: string) => void): Promise<AudioResult>;
+  generate(job: AudioJob, onProgress: (msg: string) => void, signal?: AbortSignal): Promise<AudioResult>;
 }
 
 /* ---------------------------------------------------------------- WAV utils */
@@ -150,12 +150,13 @@ const kokoroProvider: AudioProvider = {
     },
   }),
   estimate: job => `Free (local). About ${Math.max(1, Math.round(job.text.split(/\s+/).length / 150))} min of speech.`,
-  async generate(job, onProgress) {
+  async generate(job, onProgress, signal) {
     const voice = KOKORO_VOICES.find(v => v[0] === job.settings.voice)?.[0];
     if (!voice) throw new ProviderError("Unknown Kokoro voice.", 400);
     const speed = Math.min(2, Math.max(0.5, job.settings.speed ?? 1));
     // One local job at a time: protects RAM/CPU on small machines.
     const run = K.busy.then(async () => {
+      throwIfAborted(signal);
       if (K.unloadTimer) clearTimeout(K.unloadTimer);
       onProgress("Loading Kokoro…");
       const tts = await loadKokoro(onProgress);
@@ -166,11 +167,13 @@ const kokoroProvider: AudioProvider = {
       let sampleRate = 24000, seconds = 0;
       const estTotal = Math.max(1, Math.round(job.text.split(/\s+/).length / 2.5 / speed)); // ~150 wpm
       for (const [pi, para] of paragraphs.entries()) {
+        throwIfAborted(signal);
         const splitter = new Splitter();
         splitter.push(para);
         splitter.close();
         let first = true;
         for await (const chunk of tts.stream(splitter, { voice, speed })) {
+          throwIfAborted(signal);
           sampleRate = chunk.audio.sampling_rate;
           if (!first) parts.push(silence(sampleRate, 0.12));
           parts.push(floatToPcm16(chunk.audio.audio));
@@ -218,7 +221,7 @@ const geminiTts: AudioProvider = {
     },
   }),
   estimate: () => "Free tier (rate-limited).",
-  async generate(job, onProgress) {
+  async generate(job, onProgress, signal) {
     const key = env("GEMINI_API_KEY");
     if (!key) throw new ProviderError("Gemini is not configured. Add GEMINI_API_KEY to .env.local.", 400);
     if (!GEMINI_VOICES.some(v => v[0] === job.settings.voice)) throw new ProviderError("Unknown Gemini voice.", 400);
@@ -227,13 +230,14 @@ const geminiTts: AudioProvider = {
     const pcm: Buffer[] = [];
     let sampleRate = 24000, channels = 1;
     for (const [i, text] of chunks.entries()) {
+      throwIfAborted(signal);
       onProgress(`Generating speech with Gemini… part ${i + 1}/${chunks.length}`);
       const content: Record<string, unknown> = { type: "text", text };
       if (job.settings.style?.trim()) content.annotations = [{ type: "speech_metadata", style: job.settings.style.trim().slice(0, 500) }];
       const { status, text: body } = await postJsonLong("https://generativelanguage.googleapis.com/v1beta/interactions",
         { "x-goog-api-key": key },
         { model, store: false, input: [{ type: "user_input", content: [content] }], response_format: { type: "audio", mime_type: "audio/wav" }, generation_config: { speech_config: [{ voice: job.settings.voice }] } },
-        5 * 60_000);
+        5 * 60_000, signal);
       if (status < 200 || status >= 300) throw explainHttpError("Gemini TTS", status, errorDetail(body));
       const data = JSON.parse(body) as { steps?: { type?: string; content?: { type?: string; data?: string; mime_type?: string }[] }[] };
       const audio = (data.steps ?? []).filter(s => s.type === "model_output").flatMap(s => s.content ?? []).filter(c => c.type === "audio" && c.data).at(-1);

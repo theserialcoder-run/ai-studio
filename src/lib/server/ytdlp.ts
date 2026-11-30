@@ -8,7 +8,7 @@
 import { spawn, type ChildProcess } from "node:child_process";
 import { createWriteStream, existsSync, promises as fs } from "node:fs";
 import path from "node:path";
-import { ProviderError } from "./ai/http";
+import { ProviderError, throwIfAborted } from "./ai/http";
 import { dataRoot } from "./storage";
 import type { FootageCandidate, YtdlpStatusView } from "../library";
 
@@ -26,8 +26,9 @@ function binary(): string {
 
 interface RunResult { code: number; stdout: string; stderrTail: string }
 
-function run(args: string[], opts: { timeoutMs: number; onLine?: (line: string) => void; onSpawn?: (c: ChildProcess) => void }): Promise<RunResult> {
+function run(args: string[], opts: { timeoutMs: number; onLine?: (line: string) => void; onSpawn?: (c: ChildProcess) => void; signal?: AbortSignal }): Promise<RunResult> {
   return new Promise((resolve, reject) => {
+    try { throwIfAborted(opts.signal); } catch (e) { reject(e); return; }
     let child: ChildProcess;
     try {
       child = spawn(binary(), args, { stdio: ["ignore", "pipe", "pipe"] });
@@ -38,6 +39,18 @@ function run(args: string[], opts: { timeoutMs: number; onLine?: (line: string) 
     opts.onSpawn?.(child);
     let stdout = "", stderrTail = "", buf = "";
     const timer = setTimeout(() => child.kill("SIGKILL"), opts.timeoutMs);
+    let abortTimer: ReturnType<typeof setTimeout> | null = null;
+    const cleanup = () => {
+      clearTimeout(timer);
+      if (abortTimer) clearTimeout(abortTimer);
+      opts.signal?.removeEventListener("abort", abort);
+    };
+    const abort = () => {
+      child.kill("SIGTERM");
+      abortTimer = setTimeout(() => child.kill("SIGKILL"), 3000);
+    };
+    opts.signal?.addEventListener("abort", abort, { once: true });
+    if (opts.signal?.aborted) abort();
     child.stdout!.on("data", (d: Buffer) => {
       const s = d.toString();
       if (stdout.length < 20_000_000) stdout += s;
@@ -49,11 +62,12 @@ function run(args: string[], opts: { timeoutMs: number; onLine?: (line: string) 
       }
     });
     child.stderr!.on("data", (d: Buffer) => { stderrTail = (stderrTail + d.toString()).slice(-6000); });
-    child.on("error", e => { clearTimeout(timer); reject(e); });
+    child.on("error", e => { cleanup(); reject(opts.signal?.aborted ? new ProviderError("Cancelled.", 499) : e); });
     child.on("close", code => {
-      clearTimeout(timer);
+      cleanup();
       if (buf && opts.onLine) opts.onLine(buf);
-      resolve({ code: code ?? -1, stdout, stderrTail });
+      if (opts.signal?.aborted) reject(new ProviderError("Cancelled.", 499));
+      else resolve({ code: code ?? -1, stdout, stderrTail });
     });
   });
 }
@@ -140,14 +154,14 @@ function explain(tail: string, what: string): ProviderError {
 export const youtubeUrl = (id: string) => `https://www.youtube.com/watch?v=${id}`;
 
 /** YouTube search. `ccOnly` uses YouTube's own "Creative Commons" filter. */
-export async function searchYoutube(query: string, opts: { limit: number; ccOnly: boolean }): Promise<FootageCandidate[]> {
+export async function searchYoutube(query: string, opts: { limit: number; ccOnly: boolean; signal?: AbortSignal }): Promise<FootageCandidate[]> {
   const q = query.trim().slice(0, 200);
   if (!q) return [];
   const target = opts.ccOnly
     ? `https://www.youtube.com/results?search_query=${encodeURIComponent(q)}&sp=EgIwAQ%3D%3D`
     : `ytsearch${opts.limit}:${q}`;
   const args = [...await baseArgs(), "--flat-playlist", "--dump-single-json", "--playlist-end", String(opts.limit), "--", target];
-  const r = await run(args, { timeoutMs: 90_000 });
+  const r = await run(args, { timeoutMs: 90_000, signal: opts.signal });
   if (r.code !== 0) throw explain(r.stderrTail, `Searching YouTube for “${q}”`);
   let data: { entries?: Record<string, unknown>[] };
   try { data = JSON.parse(r.stdout); } catch { throw new ProviderError("yt-dlp returned something unreadable for the YouTube search.", 502); }
@@ -167,15 +181,16 @@ export async function searchYoutube(query: string, opts: { limit: number; ccOnly
 }
 
 /** Internet Archive search (movies). Free, no key; much of it is public domain. */
-export async function searchArchive(query: string, limit: number): Promise<FootageCandidate[]> {
+export async function searchArchive(query: string, limit: number, signal?: AbortSignal): Promise<FootageCandidate[]> {
   const q = query.trim().slice(0, 200);
   if (!q) return [];
   const params = new URLSearchParams({ q: `(${q}) AND mediatype:(movies)`, rows: String(limit), output: "json", sort: "downloads desc" });
   for (const f of ["identifier", "title", "creator", "licenseurl", "downloads", "runtime"]) params.append("fl[]", f);
   let res: Response;
   try {
-    res = await fetch(`https://archive.org/advancedsearch.php?${params}`, { signal: AbortSignal.timeout(30_000), headers: { "User-Agent": "WonderboyStudio/1.0" } });
+    res = await fetch(`https://archive.org/advancedsearch.php?${params}`, { signal: signal ? AbortSignal.any([signal, AbortSignal.timeout(30_000)]) : AbortSignal.timeout(30_000), headers: { "User-Agent": "WonderboyStudio/1.0" } });
   } catch {
+    throwIfAborted(signal);
     throw new ProviderError(`Could not reach archive.org to search for “${q}”.`, 502);
   }
   if (!res.ok) throw new ProviderError(`archive.org answered ${res.status} for “${q}”.`, 502);
@@ -217,7 +232,7 @@ export interface Downloaded {
  * Downloads one video at up to `maxHeight` (prefers MP4/H.264 when that quality exists; 1440p/2160p on
  * YouTube are usually VP9/AV1). Writes into `outDir`; `onProgress` gets 0–1 and a short message.
  */
-export async function downloadVideo(url: string, maxHeight: number, outDir: string, onProgress: (fraction: number, message: string) => void, onSpawn: (c: ChildProcess) => void): Promise<Downloaded> {
+export async function downloadVideo(url: string, maxHeight: number, outDir: string, onProgress: (fraction: number, message: string) => void, onSpawn: (c: ChildProcess) => void, signal?: AbortSignal): Promise<Downloaded> {
   if (!/^https?:\/\/\S+$/i.test(url)) throw new ProviderError("Only http(s) links can be downloaded.", 400);
   await fs.mkdir(outDir, { recursive: true });
   const marker = "WBDONE ";
@@ -244,6 +259,7 @@ export async function downloadVideo(url: string, maxHeight: number, outDir: stri
         onProgress(1, "Joining video and audio…");
       }
     },
+    signal,
   });
   if (r.code !== 0 || !result) throw explain(r.stderrTail, "Downloading");
   const res = result as Record<string, unknown>;

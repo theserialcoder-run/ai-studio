@@ -1,7 +1,7 @@
 "use client";
 // Story Cuts: tell a new, original story over existing footage (free stock clips,
 // public-domain films). Footage → scenes → AI descriptions → AI story → voice + MP4.
-import { useEffect, useRef, useState } from "react";
+import { useEffect, useState } from "react";
 import { assetById, fileUrl, makeStoryCut, nowIso } from "@/lib/projectModel";
 import { aiApi } from "@/lib/client/ai";
 import { dropUnusedStock, useStoryCuts } from "@/lib/client/useStoryCuts";
@@ -20,7 +20,7 @@ const SENSITIVITY = [
   { value: 0.3, label: "Normal" },
   { value: 0.45, label: "More scenes" },
 ];
-const KIND_LABEL: Record<StoryJobView["kind"], string> = { detect: "Scene detection", describe: "Scene descriptions", render: "Render", auto: "Find clips for my script", stock: "Find stock clips", check: "Check clips", kdenlive: "Kdenlive project" };
+const KIND_LABEL: Record<StoryJobView["kind"], string> = { detect: "Scene detection", describe: "Scene descriptions", render: "Render", auto: "Analyze footage & match script", stock: "Find stock footage", check: "Check clip matches", kdenlive: "Kdenlive project", "footage-search": "Find online footage" };
 
 /** "83", "1:23" or "1:02:03" → seconds; "" → null. */
 function parseTime(text: string): number | null {
@@ -50,8 +50,8 @@ export function StoryCutStudio() {
   const [addId, setAddId] = useState("");
   const [pickLineId, setPickLineId] = useState<ID | null>(null);
   const [rescan, setRescan] = useState(false);
+  const [skipKdenliveVoice, setSkipKdenliveVoice] = useState(false);
   const [lineQuery, setLineQuery] = useState<Record<ID, string>>({});
-  const autoOpen = useRef(new Set<ID>()); // Kdenlive exports started here: open them when they finish
   // Ticks once a second while a job runs, so elapsed times stay live.
   const [now, setNow] = useState(() => Date.now());
   const anyRunning = jobs.some(j => j.status === "running");
@@ -61,19 +61,41 @@ export function StoryCutStudio() {
     return () => clearInterval(t);
   }, [anyRunning]);
 
-  useEffect(() => {
-    for (const j of jobs) {
-      if (j.kind !== "kdenlive" || !autoOpen.current.has(j.id) || j.status === "running") continue;
-      autoOpen.current.delete(j.id);
-      if (j.status === "succeeded") void aiApi.openKdenlive(project.id, j.id).then(() => notify("Opening Kdenlive… (the first start can take a few seconds)")).catch(e => notify(e instanceof Error ? e.message : String(e)));
-    }
-  }, [jobs, project.id, notify]);
-
   const cut = project.storyCuts.find(c => c.id === selectedId) ?? project.storyCuts[0] ?? null;
   const audioProviders = ai.providers?.audio ?? [];
   const videoAssets = project.assets.filter(a => a.kind === "video");
   const cutJobs = cut ? jobs.filter(j => j.cutId === cut.id) : [];
   const running = new Set(cutJobs.filter(j => j.status === "running").map(j => j.kind));
+  const [activeSection, setActiveSection] = useState("");
+  const sectionItems: { id: string; label: string }[] = [];
+  if (cut?.mode === "story") {
+    sectionItems.push({ id: "story-nav-footage", label: "Source footage" });
+    if (cut.segments.length) sectionItems.push({ id: "story-nav-scenes", label: "Scene breakdown" }, { id: "story-nav-story", label: "Story" });
+    if (cut.segments.length) sectionItems.push({ id: "story-nav-voice", label: "Voice & export" });
+  } else if (cut) {
+    sectionItems.push({ id: "story-nav-script", label: "Script" });
+    sectionItems.push({ id: "story-nav-footage", label: cut.mode === "stock" ? "Stock footage" : "Source footage" });
+    if (cut.lines.length > 0) sectionItems.push({ id: "story-nav-clips", label: "Clip matches" });
+    if (cut.mode === "script" && cut.segments.length > 0) sectionItems.push({ id: "story-nav-scenes", label: "AI scene library" });
+    if (cut.lines.length > 0) sectionItems.push({ id: "story-nav-voice", label: "Voice & export" });
+  }
+  if (cutJobs.length) sectionItems.push({ id: "story-nav-activity", label: "Activity" });
+  const sectionKey = sectionItems.map(item => item.id).join("|");
+
+  useEffect(() => {
+    if (!sectionKey) { setActiveSection(""); return; }
+    const mainArea = document.querySelector(".main-area");
+    const root = mainArea && getComputedStyle(mainArea).overflowY !== "visible" ? mainArea : null;
+    const ids = sectionKey.split("|");
+    setActiveSection(ids[0]);
+    const observer = new IntersectionObserver(entries => {
+      const visible = entries.filter(entry => entry.isIntersecting).sort((a, b) => a.boundingClientRect.top - b.boundingClientRect.top);
+      if (visible[0]) setActiveSection(visible[0].target.id);
+    }, { root, rootMargin: "-100px 0px -65% 0px" });
+    const targets = ids.map(id => document.getElementById(id)).filter((el): el is HTMLElement => !!el);
+    targets.forEach(target => observer.observe(target));
+    return () => observer.disconnect();
+  }, [sectionKey]);
 
   function editCut(fn: (c: StoryCut) => void, activity?: string) {
     if (!cut) return;
@@ -81,6 +103,14 @@ export function StoryCutStudio() {
   }
   function editSegment(segId: ID, fn: (s: StoryCutSegment) => void, activity = "Edited a story cut") {
     editCut(c => { const s = c.segments.find(x => x.id === segId); if (s) fn(s); }, activity);
+  }
+
+  function navigateSection(id: string) {
+    document.getElementById(id)?.scrollIntoView({
+      behavior: window.matchMedia("(prefers-reduced-motion: reduce)").matches ? "auto" : "smooth",
+      block: "start",
+    });
+    setActiveSection(id);
   }
 
   function createCut() {
@@ -105,18 +135,26 @@ export function StoryCutStudio() {
     }
   }
 
-  async function start(kind: StoryJobView["kind"], extra: { overwrite?: boolean; sensitivity?: number; rescan?: boolean; resume?: boolean } = {}) {
+  async function start(kind: StoryJobView["kind"], extra: { overwrite?: boolean; sensitivity?: number; rescan?: boolean; resume?: boolean; youtube?: boolean; archive?: boolean; ccOnly?: boolean; skipVoice?: boolean } = {}) {
     if (!cut) return;
     setBusy(kind);
     try {
       await ws.saveNow(); // the server reads the saved project
-      const job = await aiApi.startStoryJob(project.id, { kind, cutId: cut.id, ...extra });
-      if (kind === "kdenlive") autoOpen.current.add(job.id);
+      await aiApi.startStoryJob(project.id, { kind, cutId: cut.id, ...extra });
       await refresh();
     } catch (e) {
       notify(e instanceof Error ? e.message : String(e));
     } finally {
       setBusy("");
+    }
+  }
+
+  async function cancelJob(jobId: ID) {
+    try {
+      await aiApi.cancelStoryJob(project.id, jobId);
+      await refresh();
+    } catch (e) {
+      notify(e instanceof Error ? e.message : String(e));
     }
   }
 
@@ -129,7 +167,7 @@ export function StoryCutStudio() {
 
   /** A failed job can be resumed when it's the latest of its kind for this story and nothing else is running on it. */
   function canResume(j: StoryJobView): boolean {
-    return j.status === "failed" && j.kind !== "stock" && cutJobs.find(x => x.kind === j.kind)?.id === j.id
+    return j.status === "failed" && j.kind !== "stock" && j.kind !== "footage-search" && cutJobs.find(x => x.kind === j.kind)?.id === j.id
       && !cutJobs.some(x => x.status === "running" && x.kind !== "render");
   }
 
@@ -497,14 +535,19 @@ export function StoryCutStudio() {
   function renderLive(j: StoryJobView | undefined) {
     if (j?.status === "failed") return <div className="job-failed"><p className="small error-text">Last run failed after {elapsed(j)}: {j.error}</p>{renderResume(j)}</div>;
     if (j?.status !== "running") return null;
-    return <p className="small find-progress"><span className="elapsed">⏱ {elapsed(j)}</span> {j.progress ?? "Starting…"}</p>;
+    return (
+      <div className="find-progress button-row">
+        <p className="small"><span className="elapsed">⏱ {elapsed(j)}</span> {j.progress ?? "Starting…"}</p>
+        <button className="tiny-button" disabled={j.cancelRequested} onClick={() => void cancelJob(j.id)}>{j.cancelRequested ? "Cancelling…" : "Cancel"}</button>
+      </div>
+    );
   }
 
   function renderJob(j: StoryJobView) {
     return (
       <div key={j.id} className={`gen-card ${j.status}`}>
         <div className="gen-head">
-          <span className={`status-pill ${j.status}`}>{j.status === "running" ? "Running" : j.status === "succeeded" ? "Done" : "Failed"}</span>
+          <span className={`status-pill ${j.status}`}>{j.status === "running" ? j.cancelRequested ? "Cancelling" : "Running" : j.status === "succeeded" ? "Done" : j.status === "cancelled" ? "Cancelled" : "Failed"}</span>
           <small className="muted">{KIND_LABEL[j.kind]}</small>
           <small className="muted job-time" title={`Started ${new Date(j.createdAt).toLocaleString()}`}>
             {j.status === "running" ? `⏱ ${elapsed(j)} so far` : `took ${elapsed(j)}`} · started {clock(j.createdAt)}
@@ -513,6 +556,7 @@ export function StoryCutStudio() {
         {j.status === "running" && <p className="small">{j.progress ?? "Working…"}</p>}
         {j.error && <p className="error-text small">{j.error}</p>}
         {j.notes && j.status !== "running" && <p className="muted small">{j.notes}</p>}
+        {j.status === "running" && <button className="tiny-button" disabled={j.cancelRequested} onClick={() => void cancelJob(j.id)}>{j.cancelRequested ? "Cancelling…" : "Cancel"}</button>}
         {renderResume(j)}
       </div>
     );
@@ -575,8 +619,10 @@ export function StoryCutStudio() {
 
   return (
     <div className="content story-cuts">
-      {header}
-      {tools && !tools.ok && <div className="setup-note"><strong>One-time setup:</strong><p>{tools.error}</p></div>}
+      <div className="story-cuts-layout">
+        <div className="story-cuts-main">
+          {header}
+          {tools && !tools.ok && <div className="setup-note"><strong>One-time setup:</strong><p>{tools.error}</p></div>}
 
       <div className="panel story-cut-bar">
         <Dropdown ariaLabel="Story cut" value={cut.id} onChange={v => setSelectedId(v)}
@@ -602,7 +648,7 @@ export function StoryCutStudio() {
 
       {lineMode ? <>
         {/* Script / stock mode: script first */}
-        <div className="panel">
+        <div className="panel" id="story-nav-script">
           <h3 className="step-title"><span className="step-num">1</span> Your script</h3>
           <textarea className="field script-box" aria-label="Your script" value={cut.script} placeholder="Paste the narration your voiceover will read…"
             onChange={e => editCut(c => { c.script = e.target.value; }, "Edited a story cut script")} />
@@ -630,13 +676,13 @@ export function StoryCutStudio() {
         </div>
 
         {stockMode && <>
-          <div className="panel">
-            <h3 className="step-title"><span className="step-num">2</span> Find free stock clips</h3>
+          <div className="panel" id="story-nav-footage">
+            <h3 className="step-title"><span className="step-num">2</span> Find free stock footage</h3>
             {tools && !tools.stock && <p className="warn-text">Needs a free Pixabay API key: sign up at pixabay.com, copy your key from pixabay.com/api/docs, add <code>PIXABAY_API_KEY=…</code> to .env.local, then close the Wonderboy window and start it again.</p>}
             {!ai.providers?.activeLlm && ai.providers && <p className="muted small">No AI key set: lines and searches come straight from your bracket notes. With GEMINI_API_KEY the AI splits the script and writes better searches.</p>}
             <div className="find-clips">
               <button className="button primary big" disabled={!cut.script.trim() || !!busy || running.has("stock") || (!!tools && !tools.stock)} onClick={findStock}>
-                {running.has("stock") ? "Finding clips…" : cut.lines.length ? "Find stock clips again" : "Find stock clips for my script"}
+                {running.has("stock") ? "Finding footage…" : cut.lines.length ? "Find stock footage again" : "Find stock footage for my script"}
               </button>
               {renderLive(stockJob)}
               {!running.has("stock") && <small className="muted">Searches {tools?.stock ?? "Pixabay"} for each line and downloads the best clip (about 5–30 MB each). A 2–3 minute script takes a few minutes.</small>}
@@ -650,8 +696,8 @@ export function StoryCutStudio() {
           </div>
 
           {cut.lines.length > 0 && (
-            <div className="panel">
-              <h3 className="step-title"><span className="step-num">3</span> Clips for your script <small className="muted">{cut.lines.length} lines · {linesWithScene.length} with a clip · about {formatTime(estVideo)} of video</small></h3>
+            <div className="panel" id="story-nav-clips">
+              <h3 className="step-title"><span className="step-num">3</span> Stock clip matches <small className="muted">{cut.lines.length} lines · {linesWithScene.length} with a clip · about {formatTime(estVideo)} of video</small></h3>
               <p className="muted small">Click a picture to play the clip. Click a small thumbnail to use that clip instead, or search with your own words.</p>
               <div className="scene-cut-list">{cut.lines.map((l, i) => renderStockLine(l, i, cut))}</div>
               {stockCredits(cut) && (
@@ -666,13 +712,16 @@ export function StoryCutStudio() {
         </>}
 
         {scriptMode && <>
-        <div className="panel">
-          <h3 className="step-title"><span className="step-num">2</span> Your film</h3>
+        <div className="panel" id="story-nav-footage">
+          <h3 className="step-title"><span className="step-num">2</span> Source footage</h3>
+        <p className="muted small">
+          These are the original videos the AI will analyze. Detected scenes and their script matches appear in the next sections.
+        </p>
         <p className="muted small">
           Use footage you&apos;re allowed to monetize: free stock clips (Pexels, Pixabay) or public-domain films (check each film&apos;s status).
           Clips from copyrighted movies are usually claimed by YouTube&apos;s Content ID.
         </p>
-        <FootageFinder cut={cut} dl={downloads} />
+        <FootageFinder cut={cut} dl={downloads} job={cutJobs.find(j => j.kind === "footage-search")} onFind={options => start("footage-search", options)} onCancel={cancelJob} />
         <span className="field-label">VIDEOS IN THIS STORY</span>
         {cut.sources.length === 0 && <p className="small">Find footage above, upload your own videos, or add some from the Video Library. One long film or several clips both work.</p>}
         <div className="stack">
@@ -707,7 +756,7 @@ export function StoryCutStudio() {
           </label>}
           <div className="find-clips">
             <button className="button primary big" disabled={!cut.sources.length || !cut.script.trim() || !!busy || running.has("auto") || running.has("detect") || running.has("describe") || tools?.ok === false} onClick={findClips}>
-              {running.has("auto") ? "Finding clips…" : cut.lines.length ? "Find clips again" : "Find clips for my script"}
+              {running.has("auto") ? "Analyzing footage…" : cut.lines.length ? "Analyze footage again" : "Analyze footage & match script"}
             </button>
             {renderLive(autoJob)}
             {!running.has("auto") && <small className="muted">The AI scans your film, watches every scene, picks a clip for each line, then looks closely at each pick and starts it at the right moment. A 15-minute stretch of film takes about 5–15 minutes on this laptop.</small>}
@@ -736,8 +785,8 @@ export function StoryCutStudio() {
         </div>
 
         {(cut.lines.length > 0 || cut.segments.length > 0) && (
-          <div className="panel">
-            <h3 className="step-title"><span className="step-num">3</span> Clips for your script <small className="muted">{cut.lines.length} lines · {linesWithScene.length} with a clip · about {formatTime(estVideo)} of video</small></h3>
+          <div className="panel" id="story-nav-clips">
+            <h3 className="step-title"><span className="step-num">3</span> Clip matches for your script <small className="muted">{cut.lines.length} lines · {linesWithScene.length} matched · about {formatTime(estVideo)} of video</small></h3>
             {cut.lines.length > 0 && <p className="muted small">Click a picture to play exactly the part that goes into the video. ◀ Earlier / Later ▶ moves it within the scene. Click a small thumbnail to swap in another suggestion, or “Choose scene…” to browse every scene.</p>}
             {linesWithScene.length > 0 && <div className="find-clips">
               <div className="button-row">
@@ -749,18 +798,18 @@ export function StoryCutStudio() {
               {!running.has("check") && <small className="muted">The AI looks at frames from each line&apos;s clip and its alternatives, keeps the one that shows the line best, starts it at the right moment and marks weak matches. About 1–3 minutes for 30 lines.</small>}
             </div>}
             {cut.lines.length > 0 && <div className="scene-cut-list">{cut.lines.map((l, i) => renderLine(l, i, cut))}</div>}
-            <details className="scene-library">
-              <summary>Scene library ({cut.segments.length} scenes): check and fix descriptions</summary>
+            {cut.mode === "script" && cut.segments.length > 0 && <details className="scene-library" id="story-nav-scenes">
+              <summary>AI-detected scene library ({cut.segments.length} scenes): review and fix descriptions</summary>
               <div className="scene-cut-list">{cut.segments.map((s, i) => renderSegment(s, i, cut, true))}</div>
-            </details>
+            </details>}
             {renderScenePicker(cut)}
           </div>
         )}
         </>}
       </> : <>
         {/* Story mode: footage → scenes → AI story */}
-        <div className="panel">
-          <h3 className="step-title"><span className="step-num">1</span> Footage</h3>
+        <div className="panel" id="story-nav-footage">
+          <h3 className="step-title"><span className="step-num">1</span> Source footage</h3>
         <p className="muted small">
           Use footage you&apos;re allowed to monetize: free stock clips (Pexels, Pixabay) or public-domain films (check each film&apos;s status).
           Clips from copyrighted movies are usually claimed by YouTube&apos;s Content ID.
@@ -803,8 +852,8 @@ export function StoryCutStudio() {
         </div>
 
         {cut.segments.length > 0 && (
-          <div className="panel">
-            <h3 className="step-title"><span className="step-num">2</span> Scenes <small className="muted">{cut.segments.length} scenes · {described} described · {formatTime(cut.segments.reduce((n, x) => n + segmentLength(x), 0))} of footage</small></h3>
+          <div className="panel" id="story-nav-scenes">
+            <h3 className="step-title"><span className="step-num">2</span> AI scene breakdown <small className="muted">{cut.segments.length} scenes · {described} described · {formatTime(cut.segments.reduce((n, x) => n + segmentLength(x), 0))} of footage</small></h3>
             <p className="muted small">The AI sees 1–2 still frames per scene, so it can misread an action or a feeling. Fix descriptions where needed: the story is written from them.</p>
           <div className="button-row">
             <button className="button primary" disabled={!!busy || running.has("describe")} onClick={() => void start("describe", { overwrite: overwriteDescriptions })}>
@@ -813,7 +862,7 @@ export function StoryCutStudio() {
             <label className="check inline"><input type="checkbox" checked={overwriteDescriptions} onChange={e => setOverwriteDescriptions(e.target.checked)} /><span>Redo existing descriptions</span></label>
           </div>
           {renderLive(cutJobs.find(j => j.kind === "describe"))}
-            <h3 className="step-title"><span className="step-num">3</span> Story</h3>
+            <h3 className="step-title" id="story-nav-story"><span className="step-num">3</span> Story</h3>
           <div className="form-grid">
             <label>STYLE
               <Dropdown value={cut.style} onChange={v => editCut(c => { c.style = v; }, "Changed story cut style")}
@@ -837,8 +886,8 @@ export function StoryCutStudio() {
 
       {/* 4. Voice and render */}
       {(lineMode ? cut.lines.length > 0 : cut.segments.length > 0) && (
-        <div className="panel">
-          <h3 className="step-title"><span className="step-num">4</span> Voice &amp; video</h3>
+        <div className="panel" id="story-nav-voice">
+          <h3 className="step-title"><span className="step-num">4</span> Voice &amp; export</h3>
           <div className="form-grid three">
             <label>VOICE ENGINE
               <Dropdown value={voiceProvider?.id ?? ""} onChange={v => {
@@ -866,17 +915,21 @@ export function StoryCutStudio() {
             Output: 1920×1080, 30 fps MP4. About {formatTime(estVideo)} long. On this laptop the voice takes roughly {Math.max(1, Math.round(estVoice * 3 / 60))} min
             and the video about {Math.max(1, Math.round(estVideo / 60))} min to render; it runs in the background. Re-renders reuse unchanged voice lines.
           </p>
+          <label className="check inline">
+            <input type="checkbox" checked={skipKdenliveVoice} onChange={e => setSkipKdenliveVoice(e.target.checked)} />
+            <span>Skip voice generation — clips only; I’ll add audio in Kdenlive <small className="muted">(clip timing is estimated from the script; original footage sound still follows the slider above)</small></span>
+          </label>
           <div className="button-row">
             <button className="button primary" disabled={!!busy || running.has("render") || !renderable || tools?.ok === false} onClick={() => void start("render")}>
               {running.has("render") ? "Rendering…" : "Render video"}
             </button>
-            <button className="button secondary" disabled={!!busy || running.has("kdenlive") || !renderable || tools?.ok === false} onClick={() => void start("kdenlive")}
-              title="Builds the same edit as a Kdenlive project (video, voice and film-sound tracks, a guide at every line) and opens it in Kdenlive">
+            <button className="button secondary" disabled={!!busy || running.has("kdenlive") || !renderable || tools?.ok === false} onClick={() => void start("kdenlive", { skipVoice: skipKdenliveVoice })}
+              title={skipKdenliveVoice ? "Builds a Kdenlive project without generating narration; clip timing is estimated from the script." : "Builds the same edit as the MP4 render and opens it in Kdenlive."}>
               {running.has("kdenlive") ? "Building the Kdenlive project…" : "Edit in Kdenlive"}
             </button>
             {kdenliveJob?.status === "succeeded" && <button className="tiny-button" onClick={() => void openKdenlive(kdenliveJob.id)}>Open the last Kdenlive project again</button>}
           </div>
-          <p className="muted small">“Edit in Kdenlive” records the voice (reusing earlier recordings), builds the timeline and opens it in Kdenlive, where you can fine-tune cuts, add music, titles and effects, then render from Kdenlive. Captions are saved as an .srt next to the project.</p>
+          <p className="muted small">“Edit in Kdenlive” builds and opens the timeline. With voice generation enabled, it records the narration (reusing earlier recordings) and saves captions alongside the project. With it skipped, no narration requests are made and clip lengths are estimated from the script. Add audio, music, titles or effects in Kdenlive, then render there.</p>
           {renderLive(cutJobs.find(j => j.kind === "render"))}
           {renderLive(kdenliveJob)}
           {kdenliveJob?.status === "succeeded" && kdenliveJob.notes && <p className="muted small">Kdenlive project: {kdenliveJob.notes}</p>}
@@ -898,11 +951,25 @@ export function StoryCutStudio() {
       )}
 
       {cutJobs.length > 0 && (
-        <div className="panel">
+        <div className="panel" id="story-nav-activity">
           <div className="panel-head"><h3>Activity</h3><button className="text-button" onClick={() => void refresh()}>Refresh</button></div>
           <div className="stack">{cutJobs.slice(0, 6).map(renderJob)}</div>
         </div>
       )}
+        </div>
+        {sectionItems.length > 1 && (
+          <nav className="story-step-nav" aria-label="Story workflow sections">
+            <span className="story-step-nav-title">IN THIS STORY</span>
+            {sectionItems.map((item, index) => (
+              <button key={item.id} type="button" className={activeSection === item.id ? "active" : ""}
+                aria-current={activeSection === item.id ? "location" : undefined}
+                title={item.label} onClick={() => navigateSection(item.id)}>
+                <span className="story-step-nav-num">{index + 1}</span><span className="story-step-nav-label">{item.label}</span>
+              </button>
+            ))}
+          </nav>
+        )}
+      </div>
     </div>
   );
 }

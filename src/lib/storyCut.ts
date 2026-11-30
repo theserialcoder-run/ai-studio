@@ -1,5 +1,6 @@
 // PURE helpers for Story Cuts, shared by the browser and the server.
 import type { Asset, ID, StoryCastMember, StoryCutLine, StoryCutSegment } from "./types";
+import type { FootageCandidate } from "./library";
 
 export interface StoryStyle { id: string; label: string; footage: string; prompt: string }
 
@@ -60,14 +61,25 @@ export function linePiece(offset: number, sceneLength: number, text: string, spe
 /* ---------------------------------------------------------------- jobs */
 
 /** "auto" = script mode in one go: detect (if needed) → describe → cast (if empty) → match → check. "check" = the AI looks at each chosen clip's frames and pins the moment. */
-export type StoryJobKind = "detect" | "describe" | "render" | "auto" | "stock" | "check" | "kdenlive";
+export type StoryJobKind = "detect" | "describe" | "render" | "auto" | "stock" | "check" | "kdenlive" | "footage-search";
+
+export interface StoryFootageSearch {
+  query: string;
+  why: string;
+  status: "queued" | "running" | "succeeded" | "failed" | "cancelled";
+  results: FootageCandidate[];
+  error: string | null;
+}
 
 export interface StoryJob {
   id: ID;
   kind: StoryJobKind;
   cutId: ID;
   cutTitle: string;
-  status: "running" | "succeeded" | "failed";
+  status: "running" | "succeeded" | "failed" | "cancelled";
+  cancelRequested?: boolean;
+  /** kdenlive: build a footage timeline without generating narration. */
+  skipVoice?: boolean;
   error: string | null;
   notes: string;
   createdAt: string;
@@ -86,6 +98,10 @@ export interface StoryJob {
   lines?: StoryCutLine[];
   /** stock: downloaded clips to add to the asset library (their segments are in `segments`). */
   assets?: Asset[];
+  /** footage-search: planned searches and their results, updated as each query completes. */
+  footageSearches?: StoryFootageSearch[];
+  footageLinks?: string[];
+  footageBy?: string;
 }
 
 export type StoryJobView = StoryJob & { progress: string | null };
