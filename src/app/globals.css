@@ -1174,3 +1174,9 @@ select.field:disabled { opacity: 0.5; cursor: not-allowed; }
   .footage-query { flex-wrap: wrap; }
   .footage-download label { min-width: 0; flex: 1 1 100%; }
 }
+
+/* ▶ Preview next to voice pickers */
+.voice-preview { display: inline-flex; align-items: center; gap: 10px; flex-wrap: wrap; margin: 2px 0 12px; }
+.voice-preview .error-text { font-size: var(--fs-xs); }
+.voice-preview-cell { display: flex; align-items: flex-end; }
+.voice-preview-cell .voice-preview { margin: 0 0 2px; }

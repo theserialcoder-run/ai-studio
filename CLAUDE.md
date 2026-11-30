@@ -77,6 +77,7 @@ src/
       comfyui/route.ts               GET status (?check=1 contacts ComfyUI) · PUT {url, authHeader?, clearAuth?}
       projects/[id]/storycuts/       jobs GET/POST (detect|describe|render|auto|stock|check; `resume`) · story POST · script POST {action: cast|match} · stock POST {action: swap|search} · frames/[name] GET · still GET ?asset&t (a cached frame at any time: the first frame of each line's piece)
       providers/route.ts             GET provider registry (status + capabilities, no secrets)
+      voices/preview/route.ts        GET ?provider=&voice= → short WAV sample (made on first request, cached in data/voice-previews/)
       library/…                      Video Library: GET view · POST bulk move/delete; upload POST (raw body, streamed); videos/[vid] PATCH/DELETE, file GET (Range); frames/[name] GET; collections POST, [cid] PATCH/DELETE
       library/search/                POST {query, youtube?, archive?, ccOnly?} → {results, errors} (search only)
       library/downloads/             GET {downloads (+live progress), ytdlp status} (?check=1 re-checks) · POST {action: start|cancel|retry|install-ytdlp}
@@ -93,6 +94,7 @@ src/
     VideoLibrary.tsx                 Video Library tab (collections, tags, licence, upload with progress) + LibraryPickButton (used by Story Cuts)
     FootageFinder.tsx                Find footage online (Story Cuts script mode): AI searches → YouTube/Archive results → downloads; DownloadList, YtdlpSetup, LinkDownloader, useDownloadImports
     StoryCutStudio.tsx               Story Cuts: footage → scenes → AI descriptions → AI story → voice + MP4 render
+    VoicePreview.tsx                 ▶ Preview button for a voice (Voice Studio, Story Cuts): plays the cached sample, nothing is saved to the project
     VoiceStudio.tsx                  Text-to-speech: engine/voice, speed or style, text from scenes, shot link, history
     DashboardView.tsx, ProjectsView.tsx, SettingsView.tsx (incl. AI providers panel)
     Dropdown.tsx                     Styled <select> replacement (combobox + listbox, keyboard support)
@@ -125,6 +127,7 @@ src/
     server/processState.ts           globalThis-backed state (job maps, queues, locks, Kokoro) that survives dev recompiles
     server/settings.ts               data/settings.json (ComfyUI address + optional auth header), sync cached read
     server/ai/video.ts               Gemini Omni Flash (Interactions API), fal.ai queue (Kling/Wan)
+    server/voicePreview.ts           One sample per voice, generated on the first click (deduped while running) and cached
     server/ai/audio.ts               TTS: Kokoro (local, lazy-loaded, 1 job at a time, idle unload) + Gemini TTS; WAV utils
     server/generations.ts            Job validation (caps, paid approval), background runner, records
     server/assistant.ts              Project context builder, companion prompt, conversations, script-assistant tasks
@@ -148,6 +151,7 @@ data/projects/<id>/kdenlive/<cutId>/      Kdenlive export: <title>.kdenlive, <ti
 data/library/downloads.json              download records (server-owned); data/library/tmp/ = downloads in progress
 data/bin/yt-dlp                          yt-dlp installed by the app's button (official zipapp)
 data/settings.json                       server settings edited in the UI (ComfyUI address/auth; never sent to the browser)
+data/voice-previews/<provider>/<voice>.wav  voice preview samples (derived; safe to delete)
 data/models/                             Kokoro model cache (downloaded on first TTS use)
 ```
 

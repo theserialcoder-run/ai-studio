@@ -5,14 +5,10 @@ import { assetById, fileUrl, sceneLabel, shotNumber, timeAgo } from "@/lib/proje
 import type { AudioProviderInfo } from "@/lib/ai/types";
 import type { ID } from "@/lib/types";
 import { Dropdown } from "./Dropdown";
+import { VoicePreview } from "./VoicePreview";
 import { AudioPlayer, useStudio } from "./studio";
 
 const DEVANAGARI = /[ऀ-ॿ]/;
-const SAMPLES: Record<string, string> = {
-  en: "Every story begins with a single moment. This one begins in a quiet room, just before sunrise.",
-  hi: "हर कहानी एक छोटे से पल से शुरू होती है। यह कहानी सूरज उगने से ठीक पहले, एक शांत कमरे में शुरू होती है।",
-};
-
 /** Text-to-speech: narration and dialogue voiceovers saved to the project (and optionally a shot). */
 export function VoiceStudio() {
   const { project, ai, notify, go } = useStudio();
@@ -124,6 +120,7 @@ export function VoiceStudio() {
                 options={(caps?.voices ?? []).map(v => ({ value: v.id, label: v.label }))} />
             </label>
           </div>
+          <VoicePreview providerId={provider?.id ?? ""} voice={voice} cloud={provider?.id !== "kokoro"} />
           {provider && (
             <div className="provider-note">
               <strong>{provider.caps.languages.join(" · ")}</strong>
@@ -182,10 +179,6 @@ export function VoiceStudio() {
           {error && <p className="error-text">{error}</p>}
           <div className="button-row">
             <button className="button primary" disabled={busy || !provider || !!hindiOnEnglishEngine} onClick={() => void generate()}>{busy ? "Starting…" : "Generate voice ↗"}</button>
-            <button className="button secondary" disabled={busy || !provider} title="Generate a short sample with this voice"
-              onClick={() => void generate(provider?.caps.languages.some(l => l.startsWith("Hindi")) && isHindi ? SAMPLES.hi : SAMPLES.en, `Voice sample - ${voice}`)}>
-              Try this voice
-            </button>
           </div>
         </div>
 

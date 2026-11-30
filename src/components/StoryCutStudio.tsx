@@ -11,6 +11,7 @@ import type { ID, StoryCut, StoryCutLine, StoryCutSegment } from "@/lib/types";
 import { Dropdown } from "./Dropdown";
 import { EmptyState, Modal, UploadButton, useStudio } from "./studio";
 import { LibraryPickButton } from "./VideoLibrary";
+import { VoicePreview } from "./VoicePreview";
 import { FootageFinder, useDownloadImports } from "./FootageFinder";
 import { useDownloads } from "@/lib/client/library";
 
@@ -849,6 +850,7 @@ export function StoryCutStudio() {
               <Dropdown value={cut.voice.voice} onChange={val => editCut(c => { c.voice.voice = val; }, "Changed story cut voice")}
                 options={(voiceCaps?.voices ?? []).map(v => ({ value: v.id, label: v.label }))} />
             </label>
+            <div className="voice-preview-cell"><VoicePreview providerId={voiceProvider?.id ?? ""} voice={cut.voice.voice} cloud={voiceProvider?.id !== "kokoro"} /></div>
             {voiceCaps?.speed && (
               <label>SPEED {cut.voice.speed.toFixed(2)}×
                 <input className="range" type="range" min={voiceCaps.speed.min} max={voiceCaps.speed.max} step={0.05} value={cut.voice.speed}
