@@ -1090,6 +1090,11 @@ button.stat-card:hover { border-color: var(--gold); box-shadow: var(--glow-gold)
 .elapsed { font-family: var(--font-mono); font-size: var(--fs-xs); color: var(--text); margin-right: 6px; }
 .gen-head .job-time { margin-left: auto; }
 .story-cuts .gen-head { flex-wrap: wrap; }
+.job-activity { margin-top: 8px; }
+.job-activity summary { cursor: pointer; color: var(--teal); font-size: var(--fs-micro); }
+.job-activity ol { display: grid; gap: 5px; max-height: 180px; overflow-y: auto; margin: 8px 0 0; padding: 0 0 0 20px; color: var(--muted); font-size: var(--fs-micro); }
+.job-activity li { padding-left: 2px; }
+.job-activity time { color: var(--text); font-family: var(--font-mono); margin-right: 8px; }
 
 @media (max-width: 900px) {
   .story-cuts-layout { grid-template-columns: minmax(0, 1fr); gap: 0; }

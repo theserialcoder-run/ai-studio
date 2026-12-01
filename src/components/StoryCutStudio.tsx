@@ -561,6 +561,16 @@ export function StoryCutStudio() {
           </small>
         </div>
         {j.status === "running" && <p className="small">{j.progress ?? "Working…"}</p>}
+        {j.activityLog.length > 0 && (
+          <details className="job-activity" open={j.status === "running"}>
+            <summary>Activity log ({j.activityLog.length})</summary>
+            <ol>
+              {j.activityLog.slice(-40).map((entry, index) => (
+                <li key={`${entry.at}-${index}`}><time>{clock(entry.at)}</time>{entry.message}</li>
+              ))}
+            </ol>
+          </details>
+        )}
         {j.error && <p className="error-text small">{j.error}</p>}
         {j.notes && j.status !== "running" && <p className="muted small">{j.notes}</p>}
         {j.status === "running" && <button className="tiny-button" disabled={j.cancelRequested} onClick={() => void cancelJob(j.id)}>{j.cancelRequested ? "Cancelling…" : "Cancel"}</button>}

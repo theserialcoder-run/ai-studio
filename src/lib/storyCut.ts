@@ -123,6 +123,7 @@ export interface StoryJob {
   notes: string;
   createdAt: string;
   finishedAt: string | null;
+  activityLog?: { at: string; message: string }[];
   /** detect: the new scene list (replaces the cut's segments). */
   segments?: StoryCutSegment[];
   /** describe: segment id → description (also kept on failure, for partial results). */
@@ -143,7 +144,7 @@ export interface StoryJob {
   footageBy?: string;
 }
 
-export type StoryJobView = StoryJob & { progress: string | null };
+export type StoryJobView = StoryJob & { progress: string | null; activityLog: { at: string; message: string }[] };
 
 export interface StoryDraft {
   title: string;
