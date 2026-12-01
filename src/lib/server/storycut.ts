@@ -24,6 +24,7 @@ const MAX_SCENES = 400;
 const DESCRIBE_BATCH = 10;
 
 const active = processState("storyJobs", () => new Map<ID, string>()); // job id → progress message
+const activityLogs = processState("storyJobActivityLogs", () => new Map<ID, { at: string; message: string }[]>());
 const controllers = processState("storyJobControllers", () => new Map<ID, AbortController>());
 const queue = processState("storyQueue", () => ({ chain: Promise.resolve() as Promise<unknown> })); // one job at a time
 
@@ -77,7 +78,20 @@ export async function listStoryJobs(projectId: string): Promise<StoryJobView[]> 
     }));
     for (const j of stale) Object.assign(j, { status: "failed", cancelRequested: false, error: failure(j) });
   }
-  return list.map(j => ({ ...j, progress: active.get(j.id) ?? null }));
+  return list.map(j => ({
+    ...j,
+    progress: active.get(j.id) ?? null,
+    activityLog: activityLogs.get(j.id) ?? j.activityLog ?? [],
+  }));
+}
+
+function reportProgress(id: ID, message: string) {
+  if (!active.has(id) || active.get(id) === message) return;
+  active.set(id, message);
+  const log = activityLogs.get(id) ?? [];
+  log.push({ at: nowIso(), message });
+  if (log.length > 100) log.shift();
+  activityLogs.set(id, log);
 }
 
 export async function cancelStoryJob(projectId: string, id: string): Promise<StoryJob> {
@@ -88,7 +102,7 @@ export async function cancelStoryJob(projectId: string, id: string): Promise<Sto
   const controller = controllers.get(job!.id);
   if (!controller) return bad("This operation is no longer active. Refresh the activity list.", 409);
 
-  active.set(job!.id, "Cancelling…");
+  reportProgress(job!.id, "Cancelling…");
   await patch(projectId, job!.id, { cancelRequested: true });
   const latest = (await readSideFile<StoryJob[]>(projectId, "storycuts", [])).find(j => j.id === id);
   if (latest?.status === "running") controller.abort();
@@ -182,7 +196,9 @@ export async function startStoryJob(projectId: string, body: { kind?: unknown; c
     ...(kind === "kdenlive" ? { skipVoice, aiEdit, ...(aiEdit ? { analyzeAudio, editPrompt, musicChoice, ...(musicChoice === "selected" ? { musicCandidates } : {}) } : {}) } : {}),
   };
   await updateSideFile<StoryJob[]>(projectId, "storycuts", [], cur => [job, ...cur].slice(0, MAX_RECORDS));
-  active.set(job.id, "Waiting for the previous job to finish…");
+  active.set(job.id, "");
+  activityLogs.set(job.id, []);
+  reportProgress(job.id, "Waiting for the previous job to finish…");
   const controller = new AbortController();
   controllers.set(job.id, controller);
   const sensitivity = typeof body.sensitivity === "number" ? Math.min(0.6, Math.max(0.1, body.sensitivity)) : 0.3;
@@ -191,7 +207,7 @@ export async function startStoryJob(projectId: string, body: { kind?: unknown; c
   const resume = body.resume === true;
 
   queue.chain = queue.chain.then(async () => {
-    const progress = (m: string) => active.set(job.id, controller.signal.aborted ? "Cancelling…" : m);
+    const progress = (m: string) => reportProgress(job.id, controller.signal.aborted ? "Cancelling…" : m);
     try {
       throwIfAborted(controller.signal);
       const fresh = await loadCut(projectId, cut.id).catch(() => cut);
@@ -218,7 +234,13 @@ export async function startStoryJob(projectId: string, body: { kind?: unknown; c
       if (!cancelled && !(e instanceof ProviderError) && !(e instanceof StorageError)) console.error(e);
       await patch(projectId, job.id, { status: cancelled ? "cancelled" : "failed", error: cancelled ? null : message, finishedAt: nowIso() }).catch(() => {});
     } finally {
+      try {
+        await patch(projectId, job.id, { activityLog: activityLogs.get(job.id) ?? [] });
+      } catch (e) {
+        console.error("Could not save Story Cut activity log:", e);
+      }
       active.delete(job.id);
+      activityLogs.delete(job.id);
       controllers.delete(job.id);
     }
   });
