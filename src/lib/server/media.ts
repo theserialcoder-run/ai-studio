@@ -109,6 +109,75 @@ export async function probe(file: string, signal?: AbortSignal): Promise<Probe> 
   return { duration, hasAudio: !!j.streams?.some(s => s.codec_type === "audio"), width: video.width ?? 0, height: video.height ?? 0 };
 }
 
+export async function probeAudioDuration(file: string, signal?: AbortSignal): Promise<number> {
+  await requireTools();
+  const r = await run(ffprobeBin(), ["-v", "error", "-print_format", "json", "-show_format", "-show_streams", file], { timeoutMs: 60_000, signal });
+  if (r.code !== 0) throw ffError("Reading the audio file", r.stderrTail);
+  const j = JSON.parse(r.stdout) as { format?: { duration?: string }; streams?: { codec_type?: string; duration?: string }[] };
+  if (!j.streams?.some(s => s.codec_type === "audio")) throw new ProviderError("This file has no audio stream.", 400);
+  const duration = Number(j.format?.duration ?? j.streams.find(s => s.codec_type === "audio")?.duration ?? 0);
+  if (!(duration > 0) || !isFinite(duration)) throw new ProviderError("Could not read the audio file's duration.", 400);
+  return duration;
+}
+
+export async function extractAudioSamples(file: string, start: number, duration: number, signal?: AbortSignal): Promise<Float32Array> {
+  await requireTools();
+  if (!isFinite(start) || start < 0 || !isFinite(duration) || duration <= 0 || duration > 10) {
+    throw new ProviderError("Invalid audio sample range.", 400);
+  }
+  return new Promise((resolve, reject) => {
+    try { throwIfAborted(signal); } catch (e) { reject(e); return; }
+    let child;
+    try {
+      child = spawn(ffmpegBin(), [
+        "-hide_banner", "-loglevel", "error", "-nostdin", "-ss", String(start), "-i", file, "-t", String(duration),
+        "-vn", "-ac", "1", "-ar", "48000", "-f", "f32le", "pipe:1",
+      ], { stdio: ["ignore", "pipe", "pipe"] });
+    } catch (e) {
+      reject(e);
+      return;
+    }
+    const chunks: Buffer[] = [];
+    let size = 0, stderrTail = "", timedOut = false, tooLarge = false;
+    const timer = setTimeout(() => { timedOut = true; child.kill("SIGKILL"); }, 60_000);
+    let abortTimer: ReturnType<typeof setTimeout> | null = null;
+    const cleanup = () => {
+      clearTimeout(timer);
+      if (abortTimer) clearTimeout(abortTimer);
+      signal?.removeEventListener("abort", abort);
+    };
+    const abort = () => {
+      child.kill("SIGTERM");
+      abortTimer = setTimeout(() => child.kill("SIGKILL"), 3000);
+    };
+    signal?.addEventListener("abort", abort, { once: true });
+    if (signal?.aborted) abort();
+    child.stdout.on("data", (chunk: Buffer) => {
+      size += chunk.length;
+      if (size > 2_500_000) {
+        tooLarge = true;
+        child.kill("SIGKILL");
+        return;
+      }
+      chunks.push(Buffer.from(chunk));
+    });
+    child.stderr.on("data", (chunk: Buffer) => { stderrTail = (stderrTail + chunk.toString()).slice(-4000); });
+    child.on("error", error => { cleanup(); reject(signal?.aborted ? new ProviderError("Cancelled.", 499) : error); });
+    child.on("close", code => {
+      cleanup();
+      if (signal?.aborted) { reject(new ProviderError("Cancelled.", 499)); return; }
+      if (timedOut) { reject(new ProviderError("Extracting an audio sample took too long.", 504)); return; }
+      if (tooLarge) { reject(new ProviderError("The audio sample exceeded the supported size.", 413)); return; }
+      if (code !== 0) { reject(ffError("Extracting an audio sample", stderrTail)); return; }
+      const pcm = Buffer.concat(chunks, size);
+      if (!pcm.length || pcm.length % 4 !== 0) { reject(new ProviderError("Could not decode an audio sample.", 400)); return; }
+      const samples = new Float32Array(pcm.length / 4);
+      for (let i = 0; i < samples.length; i++) samples[i] = pcm.readFloatLE(i * 4);
+      resolve(samples);
+    });
+  });
+}
+
 const MIN_SCENE = 1.5;
 const MAX_SCENE = 12;
 
@@ -167,6 +236,15 @@ export async function extractFrame(file: string, time: number, outPath: string, 
   const r = await run(ffmpegBin(), ["-hide_banner", "-loglevel", "error", "-y", "-ss", String(Math.max(0, time)), "-i", file,
     "-frames:v", "1", "-vf", "scale=480:-2", "-q:v", "5", outPath], { timeoutMs: 120_000, signal });
   if (r.code !== 0) throw ffError("Extracting a frame", r.stderrTail);
+}
+
+/** A full-resolution last frame, used to hold a Kdenlive clip when its source ends before its slot. */
+export async function extractFreezeFrame(file: string, time: number, outPath: string, signal?: AbortSignal): Promise<void> {
+  await requireTools();
+  throwIfAborted(signal);
+  const r = await run(ffmpegBin(), ["-hide_banner", "-loglevel", "error", "-y", "-ss", String(Math.max(0, time)), "-i", file,
+    "-frames:v", "1", "-q:v", "2", outPath], { timeoutMs: 120_000, signal });
+  if (r.code !== 0) throw ffError("Extracting a freeze frame", r.stderrTail);
 }
 
 /**

@@ -404,6 +404,7 @@ nav { display: grid; gap: 4px; }
 }
 
 .button-row { display: flex; gap: 10px; flex-wrap: wrap; }
+.story-kdenlive-actions { margin-top: 14px; }
 .plain-list { padding-left: 18px; color: #b3b0a6; line-height: 1.8; font-size: var(--fs-sm); }
 
 /* Forms */

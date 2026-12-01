@@ -45,6 +45,7 @@ export function useStoryCuts(ws: Workspace) {
         : j.kind === "auto" ? (j.lines ? `Found clips for ${j.lines.length} script lines` : "Saved partial results")
         : j.kind === "stock" ? `Found stock clips for ${j.lines?.length ?? 0} script lines`
         : j.kind === "check" ? "Checked each clip and pinned its moment"
+        : j.kind === "kdenlive" && j.aiEdit ? "AI-selected clips for Kdenlive"
         : "Rendered a video";
       mutate(d => {
         const cut = d.storyCuts.find(c => c.id === j.cutId);
@@ -59,7 +60,7 @@ export function useStoryCuts(ws: Workspace) {
           }
           if (j.descriptions) for (const s of cut.segments) if (j.descriptions[s.id]) s.description = j.descriptions[s.id];
           if (j.cast?.length) cut.cast = j.cast;
-          if (j.lines && j.kind === "check") {
+          if (j.lines && (j.kind === "check" || (j.kind === "kdenlive" && j.aiEdit))) {
             // Only the clip choices change; keep any text edits made while it ran.
             for (const r of j.lines) {
               const l = cut.lines.find(x => x.id === r.id);
