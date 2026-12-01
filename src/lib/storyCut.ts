@@ -98,6 +98,12 @@ export interface KdenliveEditPlan {
   transition: "cut" | "dip-to-black";
 }
 
+export interface KdenliveBlueprintDraft {
+  key: string;
+  provider: string;
+  response: Record<string, unknown>;
+}
+
 export interface StoryJob {
   id: ID;
   kind: StoryJobKind;
@@ -119,6 +125,8 @@ export interface StoryJob {
   musicCandidates?: ID[];
   /** kdenlive: validated prompt-driven additions to the timeline. */
   editPlan?: KdenliveEditPlan;
+  /** kdenlive: validated Gemini blueprint, saved before local audio analysis for retries. */
+  blueprintDraft?: KdenliveBlueprintDraft;
   error: string | null;
   notes: string;
   createdAt: string;
