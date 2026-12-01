@@ -143,11 +143,11 @@ export function UploadButton({ label, accept, multiple = true, onFiles, classNam
 }
 
 /** Choose existing assets from the project library. */
-export function AssetPicker({ kinds = ["image"], exclude = [], onPick, onClose, title = "Choose from asset library" }: {
-  kinds?: AssetKind[]; exclude?: ID[]; onPick: (ids: ID[]) => void; onClose: () => void; title?: string;
+export function AssetPicker({ kinds = ["image"], exclude = [], selected = [], onPick, onClose, title = "Choose from asset library" }: {
+  kinds?: AssetKind[]; exclude?: ID[]; selected?: ID[]; onPick: (ids: ID[]) => void; onClose: () => void; title?: string;
 }) {
   const { project } = useStudio();
-  const [chosen, setChosen] = useState<ID[]>([]);
+  const [chosen, setChosen] = useState<ID[]>(selected);
   const options = project.assets.filter(a => kinds.includes(a.kind) && !exclude.includes(a.id));
   return (
     <Modal title={title} onClose={onClose} wide>

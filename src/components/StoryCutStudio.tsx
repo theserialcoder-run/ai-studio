@@ -9,7 +9,7 @@ import { STORY_STYLES, countWords, formatTime, linePiece, segmentLength, speakSe
 import { newId } from "@/lib/projectModel";
 import type { ID, StoryCut, StoryCutLine, StoryCutSegment } from "@/lib/types";
 import { Dropdown } from "./Dropdown";
-import { EmptyState, Modal, UploadButton, useStudio } from "./studio";
+import { AssetPicker, EmptyState, Modal, UploadButton, useStudio } from "./studio";
 import { LibraryPickButton } from "./VideoLibrary";
 import { VoicePreview } from "./VoicePreview";
 import { FootageFinder, useDownloadImports } from "./FootageFinder";
@@ -51,6 +51,11 @@ export function StoryCutStudio() {
   const [pickLineId, setPickLineId] = useState<ID | null>(null);
   const [rescan, setRescan] = useState(false);
   const [skipKdenliveVoice, setSkipKdenliveVoice] = useState(false);
+  const [kdenliveEditPrompt, setKdenliveEditPrompt] = useState("Keep the script order and narration timing. Automatically sound-design this as warm, sarcastic comedy: choose a light, playful instrumental from my uploaded audio and switch to a calm, warm track for the feel-good payoff if one fits. Infer a few subtle, non-startling sound effects from the strongest jokes or awkward moments in the script; use only my uploaded audio and keep effects under the narration. For a 2–3 minute video, use no more than 8 effects and do not add one to every line. Do not add text overlays unless I ask. Report anything with no suitable match.");
+  const [kdenliveMusicChoice, setKdenliveMusicChoice] = useState("auto");
+  const [kdenliveAnalyzeAudio, setKdenliveAnalyzeAudio] = useState(true);
+  const [kdenliveMusicCandidates, setKdenliveMusicCandidates] = useState<ID[]>([]);
+  const [pickMusicCandidates, setPickMusicCandidates] = useState(false);
   const [lineQuery, setLineQuery] = useState<Record<ID, string>>({});
   // Ticks once a second while a job runs, so elapsed times stay live.
   const [now, setNow] = useState(() => Date.now());
@@ -64,6 +69,8 @@ export function StoryCutStudio() {
   const cut = project.storyCuts.find(c => c.id === selectedId) ?? project.storyCuts[0] ?? null;
   const audioProviders = ai.providers?.audio ?? [];
   const videoAssets = project.assets.filter(a => a.kind === "video");
+  const audioAssets = project.assets.filter(a => a.kind === "audio");
+  const availableMusicCandidateIds = kdenliveMusicCandidates.filter(id => audioAssets.some(a => a.id === id));
   const cutJobs = cut ? jobs.filter(j => j.cutId === cut.id) : [];
   const running = new Set(cutJobs.filter(j => j.status === "running").map(j => j.kind));
   const [activeSection, setActiveSection] = useState("");
@@ -135,7 +142,7 @@ export function StoryCutStudio() {
     }
   }
 
-  async function start(kind: StoryJobView["kind"], extra: { overwrite?: boolean; sensitivity?: number; rescan?: boolean; resume?: boolean; youtube?: boolean; archive?: boolean; ccOnly?: boolean; skipVoice?: boolean } = {}) {
+  async function start(kind: StoryJobView["kind"], extra: { overwrite?: boolean; sensitivity?: number; rescan?: boolean; resume?: boolean; youtube?: boolean; archive?: boolean; ccOnly?: boolean; skipVoice?: boolean; aiEdit?: boolean; analyzeAudio?: boolean; editPrompt?: string; musicChoice?: string; musicCandidates?: ID[] } = {}) {
     if (!cut) return;
     setBusy(kind);
     try {
@@ -919,10 +926,39 @@ export function StoryCutStudio() {
             <input type="checkbox" checked={skipKdenliveVoice} onChange={e => setSkipKdenliveVoice(e.target.checked)} />
             <span>Skip voice generation — clips only; I’ll add audio in Kdenlive <small className="muted">(clip timing is estimated from the script; original footage sound still follows the slider above)</small></span>
           </label>
-          <div className="button-row">
+          {cut.mode === "script" && <div className="stack">
+            <label>EDIT BLUEPRINT
+              <textarea className="field" rows={7} maxLength={12000} value={kdenliveEditPrompt} onChange={e => setKdenliveEditPrompt(e.target.value)}
+                placeholder={"Paste narration cues here. Example:\nBGM: playful beat at -26 dB, then switch to calm music for the ending.\nSFX: soft clock tick during “thirty seconds of overthinking”; record scratch after “You too.”\nText: show “30 SECONDS OF OVERTHINKING” on that phrase."} />
+            </label>
+            <div className="button-row">
+              <Dropdown ariaLabel="Audio files AI can match" value={kdenliveMusicChoice} onChange={setKdenliveMusicChoice}
+                options={[
+                  { value: "auto", label: `AI match from all project audio (${audioAssets.length})` },
+                  { value: "selected", label: `AI match from selected audio (${availableMusicCandidateIds.length})` },
+                ]} />
+              {kdenliveMusicChoice === "selected" && <button type="button" className="button secondary" onClick={() => setPickMusicCandidates(true)}>Choose candidate tracks</button>}
+              <UploadButton label="Import audio" accept="audio/*"
+                onFiles={files => ws.uploadFiles(files, undefined, "Imported audio for Story Cuts editing")} />
+            </div>
+            <label className="check inline">
+              <input type="checkbox" checked={kdenliveAnalyzeAudio} onChange={e => setKdenliveAnalyzeAudio(e.target.checked)} />
+              <span>Analyze audio content locally to match the blueprint</span>
+            </label>
+            <small className="muted">{kdenliveAnalyzeAudio
+              ? "Compares up to three 10-second excerpts from each candidate track with your cue descriptions using a local CPU model. First use downloads about 160 MB; audio stays on this laptop. Up to 80 candidate files; large libraries can take several minutes, and you should review the matches."
+              : "Uses filenames, tags and notes only; audio itself is not analyzed."} The default blueprint infers music and a few subtle SFX from your script; add exact quoted phrases when you want to direct a cue. Import YouTube Audio Library downloads manually; Wonderboy doesn&apos;t download them. Cue timing is estimated from speech, so review in Kdenlive.</small>
+            {audioAssets.length === 0 && <small className="muted">No audio assets yet. Import your downloaded music and sound effects into this project first. You can still ask for text overlays.</small>}
+            {pickMusicCandidates && <AssetPicker kinds={["audio"]} selected={availableMusicCandidateIds} onPick={setKdenliveMusicCandidates} onClose={() => setPickMusicCandidates(false)} title="Choose audio tracks for AI matching" />}
+          </div>}
+          <div className={`button-row${cut.mode === "script" ? " story-kdenlive-actions" : ""}`}>
             <button className="button primary" disabled={!!busy || running.has("render") || !renderable || tools?.ok === false} onClick={() => void start("render")}>
               {running.has("render") ? "Rendering…" : "Render video"}
             </button>
+            {cut.mode === "script" && <button className="button primary" disabled={!!busy || running.has("kdenlive") || running.has("check") || running.has("auto") || !renderable || tools?.ok === false || (kdenliveMusicChoice === "selected" && !availableMusicCandidateIds.length)}
+              onClick={() => void start("kdenlive", { skipVoice: skipKdenliveVoice, aiEdit: true, analyzeAudio: kdenliveAnalyzeAudio, editPrompt: kdenliveEditPrompt, musicChoice: kdenliveMusicChoice, musicCandidates: availableMusicCandidateIds })}>
+              {running.has("kdenlive") ? "AI editing…" : "AI edit & open in Kdenlive"}
+            </button>}
             <button className="button secondary" disabled={!!busy || running.has("kdenlive") || !renderable || tools?.ok === false} onClick={() => void start("kdenlive", { skipVoice: skipKdenliveVoice })}
               title={skipKdenliveVoice ? "Builds a Kdenlive project without generating narration; clip timing is estimated from the script." : "Builds the same edit as the MP4 render and opens it in Kdenlive."}>
               {running.has("kdenlive") ? "Building the Kdenlive project…" : "Edit in Kdenlive"}

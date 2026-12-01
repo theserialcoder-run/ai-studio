@@ -71,6 +71,33 @@ export interface StoryFootageSearch {
   error: string | null;
 }
 
+export interface KdenliveEditPlan {
+  music: {
+    assetId: ID;
+    description: string;
+    startSec: number;
+    endSec: number;
+    volumeDb: number;
+    fadeInSec: number;
+    fadeOutSec: number;
+  }[];
+  soundEffects: {
+    assetId: ID;
+    description: string;
+    lineId: ID;
+    phrase: string;
+    volumeDb: number;
+  }[];
+  textCues: {
+    lineId: ID;
+    phrase: string;
+    text: string;
+    durationSec: number;
+  }[];
+  karaoke: boolean;
+  transition: "cut" | "dip-to-black";
+}
+
 export interface StoryJob {
   id: ID;
   kind: StoryJobKind;
@@ -80,6 +107,18 @@ export interface StoryJob {
   cancelRequested?: boolean;
   /** kdenlive: build a footage timeline without generating narration. */
   skipVoice?: boolean;
+  /** kdenlive: AI-review the suggested clips before building the timeline. */
+  aiEdit?: boolean;
+  /** kdenlive: creator direction for the AI clip review. */
+  editPrompt?: string;
+  /** kdenlive: compare actual audio samples to the blueprint using local CLAP. */
+  analyzeAudio?: boolean;
+  /** kdenlive: "auto", "selected", "none", or the project audio asset ID chosen by the user. */
+  musicChoice?: "auto" | "selected" | "none" | ID;
+  /** kdenlive: optional candidate IDs when musicChoice is "selected". */
+  musicCandidates?: ID[];
+  /** kdenlive: validated prompt-driven additions to the timeline. */
+  editPlan?: KdenliveEditPlan;
   error: string | null;
   notes: string;
   createdAt: string;
