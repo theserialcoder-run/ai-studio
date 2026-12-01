@@ -51,7 +51,12 @@ export function StoryCutStudio() {
   const [pickLineId, setPickLineId] = useState<ID | null>(null);
   const [rescan, setRescan] = useState(false);
   const [skipKdenliveVoice, setSkipKdenliveVoice] = useState(false);
-  const [kdenliveEditPrompt, setKdenliveEditPrompt] = useState("Keep the script order and narration timing. Automatically sound-design this as warm, sarcastic comedy: choose a light, playful instrumental from my uploaded audio and switch to a calm, warm track for the feel-good payoff if one fits. Infer a few subtle, non-startling sound effects from the strongest jokes or awkward moments in the script; use only my uploaded audio and keep effects under the narration. For a 2–3 minute video, use no more than 8 effects and do not add one to every line. Do not add text overlays unless I ask. Report anything with no suitable match.");
+  const [kdenliveEditPrompt, setKdenliveEditPrompt] = useState(`Keep the script order, existing clips, and narration timing. Do not rewrite the narration or download anything.
+
+Automatically sound-design this ~2:45 video as warm, sarcastic comedy about everyday overthinking ("brain glitch"):
+- MUSIC: Choose a light, playful lo-fi or funky instrumental from my uploaded audio for the opening hook and the three overthinking scenarios (the phone/DM panic, the hallway conversation replay, and the waiter "You too" glitch). Keep it continuous and subtle under the voice (around -26 dB), dipping or cutting briefly only if it sharpens a major punchline. At the final reframe ("your brain isn't trying to torture you—it's just an overprotective bodyguard"), crossfade to a calm, warm instrumental from my uploaded audio (around -24 dB) and fade out cleanly at the end.
+- SOUND EFFECTS: Use as many subtle, non-startling sound effects from my uploaded audio as naturally fit the pacing, scene transitions, and strongest comedic or awkward moments in the script (such as ticking during "thirty seconds of overthinking", digital/phone cues on the texting panic, a tape rewind on "hits replay", or a glitch/bloop on "You too"). Use only my uploaded audio, keep all effects balanced underneath the narration so they never startle or overpower the voice, and leave breathing room instead of forcing an effect onto every line.
+- TEXT & REPORTING: Do not add text overlays unless I ask. Report anything with no suitable match in my uploaded audio rather than forcing a bad match or inventing one.`);
   const [kdenliveMusicChoice, setKdenliveMusicChoice] = useState("auto");
   const [kdenliveAnalyzeAudio, setKdenliveAnalyzeAudio] = useState(true);
   const [kdenliveMusicCandidates, setKdenliveMusicCandidates] = useState<ID[]>([]);
@@ -142,7 +147,7 @@ export function StoryCutStudio() {
     }
   }
 
-  async function start(kind: StoryJobView["kind"], extra: { overwrite?: boolean; sensitivity?: number; rescan?: boolean; resume?: boolean; youtube?: boolean; archive?: boolean; ccOnly?: boolean; skipVoice?: boolean; aiEdit?: boolean; analyzeAudio?: boolean; editPrompt?: string; musicChoice?: string; musicCandidates?: ID[] } = {}) {
+  async function start(kind: StoryJobView["kind"], extra: { overwrite?: boolean; sensitivity?: number; rescan?: boolean; resume?: boolean; youtube?: boolean; archive?: boolean; ccOnly?: boolean; skipVoice?: boolean; aiEdit?: boolean; analyzeAudio?: boolean; editPrompt?: string; musicChoice?: string; musicCandidates?: ID[]; retrySourceJobId?: ID } = {}) {
     if (!cut) return;
     setBusy(kind);
     try {
@@ -172,9 +177,10 @@ export function StoryCutStudio() {
     setRescan(false);
   }
 
-  /** A failed job can be resumed when it's the latest of its kind for this story and nothing else is running on it. */
+  /** Failed steps can resume; AI Kdenlive edits can also retry after cancellation. */
   function canResume(j: StoryJobView): boolean {
-    return j.status === "failed" && j.kind !== "stock" && j.kind !== "footage-search" && cutJobs.find(x => x.kind === j.kind)?.id === j.id
+    const retryable = j.kind === "kdenlive" ? j.status === "failed" || (j.status === "cancelled" && j.aiEdit === true) : j.status === "failed";
+    return retryable && j.kind !== "stock" && j.kind !== "footage-search" && cutJobs.find(x => x.kind === j.kind)?.id === j.id
       && !cutJobs.some(x => x.status === "running" && x.kind !== "render");
   }
 
@@ -189,11 +195,24 @@ export function StoryCutStudio() {
     else if (j.kind === "describe") void start("describe", { overwrite: false });
     else if (j.kind === "detect") void start("detect", { sensitivity });
     else if (j.kind === "render") void start("render");
+    else if (j.kind === "kdenlive") void start("kdenlive", {
+      skipVoice: j.skipVoice,
+      aiEdit: j.aiEdit,
+      analyzeAudio: j.analyzeAudio,
+      editPrompt: j.editPrompt,
+      musicChoice: j.musicChoice,
+      musicCandidates: j.musicCandidates,
+      ...(j.aiEdit ? { retrySourceJobId: j.id } : {}),
+    });
   }
 
   function renderResume(j: StoryJobView) {
     if (!canResume(j)) return null;
-    return <button className="button secondary" disabled={!!busy} onClick={() => resume(j)} title="Continue where it stopped; finished work is kept">Resume</button>;
+    const retryKdenlive = j.kind === "kdenlive";
+    return <button className="button secondary" disabled={!!busy} onClick={() => resume(j)}
+      title={retryKdenlive ? "Retry with the same settings; reuse saved clip reviews and the AI blueprint when still valid" : "Continue where it stopped; finished work is kept"}>
+      {retryKdenlive ? "Retry edit" : "Resume"}
+    </button>;
   }
 
   function detect() {

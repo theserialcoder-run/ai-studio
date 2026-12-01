@@ -5,7 +5,7 @@ import { createHash, randomUUID } from "node:crypto";
 import { existsSync, promises as fs } from "node:fs";
 import path from "node:path";
 import { nowIso } from "../projectModel";
-import { linePiece, segmentLength, speakSeconds, styleById, wordBudget, type KdenliveEditPlan, type StoryDraft, type StoryFootageSearch, type StoryJob, type StoryJobKind, type StoryJobView } from "../storyCut";
+import { linePiece, segmentLength, speakSeconds, styleById, wordBudget, type KdenliveBlueprintDraft, type KdenliveEditPlan, type StoryDraft, type StoryFootageSearch, type StoryJob, type StoryJobKind, type StoryJobView } from "../storyCut";
 import type { ID, StoryCut, StoryCutLine, StoryCutSegment } from "../types";
 import { audioProvider, parseWav } from "./ai/audio";
 import { matchAudioContent } from "./audioAnalysis";
@@ -117,7 +117,7 @@ async function loadCut(projectId: string, cutId: string): Promise<StoryCut> {
 }
 
 /** Validates and queues a background job. */
-export async function startStoryJob(projectId: string, body: { kind?: unknown; cutId?: unknown; overwrite?: unknown; sensitivity?: unknown; rescan?: unknown; resume?: unknown; youtube?: unknown; archive?: unknown; ccOnly?: unknown; skipVoice?: unknown; aiEdit?: unknown; analyzeAudio?: unknown; editPrompt?: unknown; musicChoice?: unknown; musicCandidates?: unknown }): Promise<StoryJob> {
+export async function startStoryJob(projectId: string, body: { kind?: unknown; cutId?: unknown; overwrite?: unknown; sensitivity?: unknown; rescan?: unknown; resume?: unknown; youtube?: unknown; archive?: unknown; ccOnly?: unknown; skipVoice?: unknown; aiEdit?: unknown; analyzeAudio?: unknown; editPrompt?: unknown; musicChoice?: unknown; musicCandidates?: unknown; retrySourceJobId?: unknown }): Promise<StoryJob> {
   const kind = body.kind as StoryJobKind;
   if (!["detect", "describe", "render", "auto", "stock", "check", "kdenlive", "footage-search"].includes(kind)) bad("kind must be detect, describe, render, auto, stock, check, kdenlive or footage-search.");
   const cut = await loadCut(projectId, String(body.cutId ?? ""));
@@ -145,6 +145,22 @@ export async function startStoryJob(projectId: string, body: { kind?: unknown; c
   const aiEdit = kind === "kdenlive" && body.aiEdit === true;
   const analyzeAudio = aiEdit && body.analyzeAudio === true;
   const editPrompt = typeof body.editPrompt === "string" ? body.editPrompt.trim() : "";
+  let retrySource: StoryJob | undefined;
+  let reusedReview: { lines: StoryCutLine[]; notes: string } | undefined;
+  if (body.retrySourceJobId !== undefined) {
+    if (kind !== "kdenlive" || !aiEdit || typeof body.retrySourceJobId !== "string" || !isValidId(body.retrySourceJobId)) {
+      bad("A previous AI Kdenlive job can only be reused for an AI Kdenlive retry.");
+    }
+    const previous = (await readSideFile<StoryJob[]>(projectId, "storycuts", []))
+      .find(candidate => candidate.id === body.retrySourceJobId);
+    if (!previous) throw new ProviderError("The previous AI Kdenlive job is no longer available. Start the edit again.", 400);
+    if (!["failed", "cancelled"].includes(previous.status) || previous.kind !== "kdenlive" || previous.cutId !== cut.id || !previous.aiEdit) {
+      bad("The previous AI Kdenlive job is no longer available. Start the edit again.");
+    }
+    retrySource = previous;
+    // Which saved lines are still valid is decided per line when the job runs, against the latest saved cut.
+    if (previous.lines?.length) reusedReview = { lines: previous.lines, notes: previous.notes };
+  }
   if (aiEdit && editPrompt.length > 12_000) bad("Edit instructions and cues must be 12,000 characters or fewer.");
   const musicChoice = typeof body.musicChoice === "string" && body.musicChoice ? body.musicChoice : "auto";
   let musicCandidates: ID[] = [];
@@ -194,6 +210,7 @@ export async function startStoryJob(projectId: string, body: { kind?: unknown; c
   const job: StoryJob = {
     id: randomUUID(), kind, cutId: cut.id, cutTitle: cut.title, status: "running", error: null, notes: "", createdAt: nowIso(), finishedAt: null,
     ...(kind === "kdenlive" ? { skipVoice, aiEdit, ...(aiEdit ? { analyzeAudio, editPrompt, musicChoice, ...(musicChoice === "selected" ? { musicCandidates } : {}) } : {}) } : {}),
+    ...(retrySource?.blueprintDraft ? { blueprintDraft: retrySource.blueprintDraft } : {}),
   };
   await updateSideFile<StoryJob[]>(projectId, "storycuts", [], cur => [job, ...cur].slice(0, MAX_RECORDS));
   active.set(job.id, "");
@@ -214,7 +231,7 @@ export async function startStoryJob(projectId: string, body: { kind?: unknown; c
       if (kind === "detect") await runDetect(projectId, fresh, job, sensitivity, progress, controller.signal);
       if (kind === "describe") await runDescribe(projectId, fresh, job, overwrite, progress, controller.signal);
       if (kind === "render") await runRender(projectId, fresh, job, progress, controller.signal);
-      if (kind === "kdenlive") await runKdenlive(projectId, fresh, job, progress, controller.signal, skipVoice);
+      if (kind === "kdenlive") await runKdenlive(projectId, fresh, job, progress, controller.signal, skipVoice, reusedReview);
       if (kind === "check") await runCheck(projectId, fresh, job, resume, progress, controller.signal);
       if (kind === "auto") await runAuto(projectId, fresh, job, sensitivity, rescan, progress, controller.signal);
       if (kind === "footage-search") {
@@ -1061,9 +1078,10 @@ export function kdenliveDir(projectId: string, cutId: string): string {
 
 const KDENLIVE_PLAN_SYSTEM = `You are an assistant editor converting a creator's edit blueprint into a simple Kdenlive timeline.
 Keep the script line order, clip lengths and narration timing unchanged. Do not fetch or invent audio. Select audio only from the provided asset IDs; you are text-only and must never claim to have heard a file. If local audio-content analysis is enabled, a separate local model will compare actual audio samples against your descriptions and may replace your provisional asset choices. In that case, do not report a cue missing just because filenames, tags or notes do not identify it. Otherwise, use names, tags and notes to select audio, and if no asset fits a requested sound, leave that cue out and report it in "missing".
-When the blueprint asks for automatic sound design, infer useful music and a few SFX directly from the script; do not require the creator to list every cue. Keep comedy warm and subtle, avoid startling or ominous effects, and do not add an SFX to every line. Turn music instructions into one or more non-overlapping or crossfading timeline ranges in seconds. For every music cue, give a concise description of the wanted sound (e.g. "playful lo-fi funk instrumental beat") in "description". Use the requested dB level (music is commonly -26 to -16 dB). Music start/end times are approximate against the supplied line timing.
+When the blueprint asks for automatic sound design, infer useful music and the sound effects that naturally fit the script and pacing; do not require the creator to list every cue. Keep comedy warm and subtle, avoid startling or ominous effects, and do not add an SFX to every line. Turn music instructions into one or more non-overlapping or crossfading timeline ranges in seconds. For every music cue, give a concise description of the wanted sound (e.g. "playful lo-fi funk instrumental beat") in "description". Use the requested dB level (music is commonly -26 to -16 dB). Music start/end times are approximate against the supplied line timing.
 For every SFX cue, give a concise description of the audible event (e.g. "subtle clock ticking") in "description". Place SFX at the start of the exact spoken phrase in the supplied line. Use its exact lineId and a short exact phrase from that line. Place text cues at their spoken phrase too; keep each title short.
 Karaoke highlights one word at a time with approximate timing, not speech alignment. Transitions are only clean cuts or a brief dip-to-black.
+Every music cue must fit within durationSec: 0 <= startSec < endSec <= durationSec, volumeDb from -48 to 0, and fadeInSec/fadeOutSec from 0 to 8.
 Return JSON only: {"music":[{"assetId":"id","description":"playful lo-fi funk instrumental beat","startSec":0,"endSec":20,"volumeDb":-26,"fadeInSec":1,"fadeOutSec":1}],"soundEffects":[{"assetId":"id","description":"subtle clock ticking","lineId":"line-id","phrase":"thirty seconds","volumeDb":-18}],"textCues":[{"lineId":"line-id","phrase":"overthinking","text":"30 SECONDS OF OVERTHINKING","durationSec":2}],"karaoke":false,"transition":"cut","missing":[{"description":"No matching clock-tick sound was in the library."}]}. All cue lists must be arrays; use missing objects with a short description.`;
 
 function phraseWordIndex(text: string, phrase: string): number {
@@ -1084,7 +1102,7 @@ async function createKdenliveEditPlan(
   parts: PreparedPart[],
   progress: (message: string) => void,
   signal: AbortSignal,
-): Promise<{ plan: KdenliveEditPlan; music: KdenliveAudioCue[]; effects: KdenliveAudioCue[]; text: KdenliveOverlayCue[]; provider: string; missing: string[]; analyzedAudioCount: number }> {
+): Promise<{ plan: KdenliveEditPlan; music: KdenliveAudioCue[]; effects: KdenliveAudioCue[]; text: KdenliveOverlayCue[]; provider: string; missing: string[]; adjustments: string[]; analyzedAudioCount: number }> {
   const project = await readProject(projectId);
   const choice = job.musicChoice ?? "auto";
   const requested = new Set(job.musicCandidates ?? []);
@@ -1129,29 +1147,40 @@ async function createKdenliveEditPlan(
     });
     total += part.duration;
   }
-  progress("Planning the blueprint and matching your audio library…");
-  const response = await chat({
-    system: KDENLIVE_PLAN_SYSTEM,
-    json: true,
-    maxTokens: 3000,
-    onRetry: progress,
-    signal,
-    messages: [{
-      role: "user",
-      content: JSON.stringify({
-        blueprint: job.editPrompt ?? "",
-        durationSec: Number(total.toFixed(2)),
-        lines: timeline,
-        audioCandidates: available.map(item => item.description),
-        localAudioContentAnalysis: job.analyzeAudio === true,
-        musicSelection: choice === "none" ? "No background music; SFX may still be selected."
-          : choice === "selected" ? "Choose music and SFX only from the user-selected audio files."
-            : allowedMusic.size === 1 ? `Use ${choice} for music where suitable; SFX may use any listed audio file.`
-              : "Choose the best matching music and sound effects from the listed files.",
-      }),
-    }],
-  });
-  const data = parseJsonObject(response.text);
+  const prompt = {
+    blueprint: job.editPrompt ?? "",
+    durationSec: Number(total.toFixed(2)),
+    lines: timeline,
+    audioCandidates: available.map(item => item.description),
+    localAudioContentAnalysis: job.analyzeAudio === true,
+    musicSelection: choice === "none" ? "No background music; SFX may still be selected."
+      : choice === "selected" ? "Choose music and SFX only from the user-selected audio files."
+        : allowedMusic.size === 1 ? `Use ${choice} for music where suitable; SFX may use any listed audio file.`
+          : "Choose the best matching music and sound effects from the listed files.",
+  };
+  const blueprintKey = createHash("sha256").update(`${KDENLIVE_PLAN_SYSTEM}\0${JSON.stringify(prompt)}`).digest("hex");
+  let data: Record<string, unknown>;
+  let provider: string;
+  const savedDraft = job.blueprintDraft;
+  if (savedDraft?.key === blueprintKey && typeof savedDraft.provider === "string"
+    && savedDraft.response && typeof savedDraft.response === "object" && !Array.isArray(savedDraft.response)) {
+    progress("Reusing the saved AI blueprint…");
+    data = savedDraft.response;
+    provider = savedDraft.provider;
+  } else {
+    progress("Planning the blueprint and matching your audio library…");
+    const response = await chat({
+      system: KDENLIVE_PLAN_SYSTEM,
+      json: true,
+      maxTokens: 3000,
+      onRetry: progress,
+      signal,
+      messages: [{ role: "user", content: JSON.stringify(prompt) }],
+    });
+    data = parseJsonObject(response.text);
+    provider = response.provider;
+  }
+  progress("Validating edit cues before local audio analysis…");
   const asArray = (value: unknown, name: string, max: number): Record<string, unknown>[] => {
     if (!Array.isArray(value) || value.length > max || value.some(item => !item || typeof item !== "object" || Array.isArray(item))) {
       bad(`The AI edit plan returned an invalid ${name} list. Try again.`, 502);
@@ -1193,18 +1222,72 @@ async function createKdenliveEditPlan(
     return value;
   };
   const missing = missingRows.map(row => stringValue(row.description, "missing-audio note", 120));
+  const adjustments: string[] = [];
   const durationCache = new Map<ID, number>();
   const getDuration = async (id: ID) => {
     if (!durationCache.has(id)) durationCache.set(id, await probeAudioDuration(await getPath(id), signal));
     return durationCache.get(id)!;
   };
-  const musicDescriptions = musicRows.map(row => stringValue(row.description, "music sound description", 160));
-  const effectDescriptions = effectRows.map(row => stringValue(row.description, "sound-effect description", 160));
+  const musicSettings = musicRows.map((row, index) => {
+    const description = stringValue(row.description, "music sound description", 160);
+    const assetId = stringValue(row.assetId, "music asset ID", 100);
+    if (!job.analyzeAudio && (!byId.has(assetId) || !allowedMusic.has(assetId))) {
+      throw new ProviderError(`Music cue ${index + 1} selected an audio file that isn't allowed for this edit. Try again.`, 502);
+    }
+    const rawStart = numeric(row.startSec, "music start time");
+    const rawEnd = numeric(row.endSec, "music end time");
+    const rawVolume = numeric(row.volumeDb, "music volume");
+    const rawFadeIn = numeric(row.fadeInSec, "music fade-in");
+    const rawFadeOut = numeric(row.fadeOutSec, "music fade-out");
+    const startSec = Math.max(0, Math.min(total, rawStart));
+    const endSec = Math.max(0, Math.min(total, rawEnd));
+    const volumeDb = Math.max(-48, Math.min(0, rawVolume));
+    const fadeInSec = Math.max(0, Math.min(8, rawFadeIn));
+    const fadeOutSec = Math.max(0, Math.min(8, rawFadeOut));
+    const changed: string[] = [];
+    if (startSec !== rawStart || endSec !== rawEnd) changed.push("timing clipped to the edit duration");
+    if (volumeDb !== rawVolume) changed.push("volume limited to -48–0 dB");
+    if (fadeInSec !== rawFadeIn || fadeOutSec !== rawFadeOut) changed.push("fade limited to 0–8 seconds");
+    if (changed.length) adjustments.push(`Music cue ${index + 1}: ${changed.join(", ")}.`);
+    if (endSec <= startSec) {
+      throw new ProviderError(`Music cue ${index + 1} (“${description}”) does not overlap the ${Math.round(total)}-second edit. Try again.`, 502);
+    }
+    return { assetId, description, startSec, endSec, volumeDb, fadeInSec, fadeOutSec };
+  });
+  const musicDescriptions = musicSettings.map(row => row.description);
+  const effectSettings = effectRows.map((row, index) => {
+    const description = stringValue(row.description, "sound-effect description", 160);
+    const assetId = stringValue(row.assetId, "sound-effect asset ID", 100);
+    if (!job.analyzeAudio && !byId.has(assetId)) {
+      throw new ProviderError(`Sound-effect cue ${index + 1} selected a file that isn't in the project library. Try again.`, 502);
+    }
+    const volumeDb = numeric(row.volumeDb, "sound-effect volume");
+    if (volumeDb < -36 || volumeDb > 0) {
+      throw new ProviderError(`Sound-effect cue ${index + 1} has an unsupported volume (${volumeDb} dB; allowed -36 to 0 dB).`, 502);
+    }
+    const phrase = stringValue(row.phrase, "sound-effect phrase", 120);
+    const { line, start } = resolvePhrase(row.lineId, phrase, "sound-effect");
+    return { assetId, description, volumeDb, phrase, line, start };
+  });
+  const textSettings = textRows.map(row => {
+    const phrase = stringValue(row.phrase, "text cue phrase", 120);
+    const { line, start } = resolvePhrase(row.lineId, phrase, "text");
+    const durationSec = numeric(row.durationSec, "text duration");
+    const textValue = stringValue(row.text, "on-screen text", 120);
+    if (durationSec < 0.6 || durationSec > 8) {
+      bad("The AI returned an invalid on-screen text cue.", 502);
+    }
+    return { line, start, phrase, durationSec, textValue };
+  });
+  const effectDescriptions = effectSettings.map(row => row.description);
   const audioTargets = [
-    ...musicRows.map((_, index) => ({ key: `music-${index}`, description: musicDescriptions[index], kind: "music" as const, candidateIds: [...allowedMusic] })),
-    ...effectRows.map((_, index) => ({ key: `effect-${index}`, description: effectDescriptions[index], kind: "sound effect" as const, candidateIds: available.map(({ asset }) => asset.id) })),
+    ...musicSettings.map((_, index) => ({ key: `music-${index}`, description: musicDescriptions[index], kind: "music" as const, candidateIds: [...allowedMusic] })),
+    ...effectSettings.map((_, index) => ({ key: `effect-${index}`, description: effectDescriptions[index], kind: "sound effect" as const, candidateIds: available.map(({ asset }) => asset.id) })),
   ];
   const analysisCandidateIds = [...new Set(audioTargets.flatMap(target => target.candidateIds))];
+  const blueprintDraft: KdenliveBlueprintDraft = { key: blueprintKey, provider, response: data };
+  job.blueprintDraft = blueprintDraft;
+  await patch(projectId, job.id, { blueprintDraft: job.blueprintDraft });
   const audioMatches = job.analyzeAudio
     ? await matchAudioContent(
       await Promise.all(analysisCandidateIds.map(async id => ({
@@ -1221,59 +1304,39 @@ async function createKdenliveEditPlan(
 
   const planMusic: KdenliveEditPlan["music"] = [];
   const music: KdenliveAudioCue[] = [];
-  for (const [index, row] of musicRows.entries()) {
-    const assetId = stringValue(audioMatches.get(`music-${index}`) ?? row.assetId, "music asset ID", 100);
+  for (const [index, row] of musicSettings.entries()) {
+    const assetId = audioMatches.get(`music-${index}`) ?? row.assetId;
     if (!byId.has(assetId) || !allowedMusic.has(assetId)) throw new ProviderError("The AI selected a music file that isn't allowed for this edit.", 502);
-    const startSec = numeric(row.startSec, "music start time");
-    const endSec = numeric(row.endSec, "music end time");
-    const volumeDb = numeric(row.volumeDb, "music volume");
-    const fadeInSec = numeric(row.fadeInSec, "music fade-in");
-    const fadeOutSec = numeric(row.fadeOutSec, "music fade-out");
-    if (startSec < 0 || endSec > total || endSec <= startSec
-      || volumeDb < -48 || volumeDb > 0 || fadeInSec < 0 || fadeInSec > 8 || fadeOutSec < 0 || fadeOutSec > 8) {
-      bad("The AI returned music settings outside the supported range. Try again.", 502);
-    }
     const file = await getPath(assetId);
     await getDuration(assetId);
-    planMusic.push({ assetId, description: musicDescriptions[index], startSec, endSec, volumeDb, fadeInSec, fadeOutSec });
+    planMusic.push({ assetId, description: row.description, startSec: row.startSec, endSec: row.endSec, volumeDb: row.volumeDb, fadeInSec: row.fadeInSec, fadeOutSec: row.fadeOutSec });
     music.push({
-      file, start: startSec, duration: endSec - startSec,
-      volumeDb, fadeInSec, fadeOutSec, loop: true,
+      file, start: row.startSec, duration: row.endSec - row.startSec,
+      volumeDb: row.volumeDb, fadeInSec: row.fadeInSec, fadeOutSec: row.fadeOutSec, loop: true,
     });
   }
   const planEffects: KdenliveEditPlan["soundEffects"] = [];
   const effects: KdenliveAudioCue[] = [];
-  for (const [index, row] of effectRows.entries()) {
-    const assetId = stringValue(audioMatches.get(`effect-${index}`) ?? row.assetId, "sound-effect asset ID", 100);
+  for (const [index, row] of effectSettings.entries()) {
+    const assetId = audioMatches.get(`effect-${index}`) ?? row.assetId;
     if (!byId.has(assetId)) throw new ProviderError("The AI selected a sound effect that isn't in the project library.", 502);
-    const volumeDb = numeric(row.volumeDb, "sound-effect volume");
-    if (volumeDb < -36 || volumeDb > 0) throw new ProviderError("The AI returned an invalid sound-effect volume.", 502);
-    const phrase = stringValue(row.phrase, "sound-effect phrase", 120);
-    const { line, start } = resolvePhrase(row.lineId, phrase, "sound-effect");
     const file = await getPath(assetId);
     const sourceDuration = await getDuration(assetId);
-    const duration = Math.min(sourceDuration, 8, Math.max(0.25, total - start));
-    planEffects.push({ assetId, description: effectDescriptions[index], lineId: line.lineId, phrase, volumeDb });
-    effects.push({ file, start, duration, volumeDb, fadeInSec: 0.02, fadeOutSec: 0.04 });
+    const duration = Math.min(sourceDuration, 8, Math.max(0.25, total - row.start));
+    planEffects.push({ assetId, description: row.description, lineId: row.line.lineId, phrase: row.phrase, volumeDb: row.volumeDb });
+    effects.push({ file, start: row.start, duration, volumeDb: row.volumeDb, fadeInSec: 0.02, fadeOutSec: 0.04 });
   }
   const planText: KdenliveEditPlan["textCues"] = [];
   const text: KdenliveOverlayCue[] = [];
-  for (const row of textRows) {
-    const phrase = stringValue(row.phrase, "text cue phrase", 120);
-    const { line, start } = resolvePhrase(row.lineId, phrase, "text");
-    const durationSec = numeric(row.durationSec, "text duration");
-    const textValue = stringValue(row.text, "on-screen text", 120);
-    if (durationSec < 0.6 || durationSec > 8) {
-      bad("The AI returned an invalid on-screen text cue.", 502);
-    }
-    planText.push({ lineId: line.lineId, phrase, text: textValue, durationSec });
-    text.push({ file: "", start, duration: Math.min(durationSec, Math.max(0.6, total - start)), fadeInSec: 0.15, fadeOutSec: 0.15 });
+  for (const row of textSettings) {
+    planText.push({ lineId: row.line.lineId, phrase: row.phrase, text: row.textValue, durationSec: row.durationSec });
+    text.push({ file: "", start: row.start, duration: Math.min(row.durationSec, Math.max(0.6, total - row.start)), fadeInSec: 0.15, fadeOutSec: 0.15 });
   }
   if (typeof job.editPrompt === "string" && job.editPrompt.length && !missing.length && !music.length && !effects.length && !text.length) {
     missing.push("No music, sound-effect, or text cues could be matched from this blueprint.");
   }
   const plan: KdenliveEditPlan = { music: planMusic, soundEffects: planEffects, textCues: planText, karaoke, transition };
-  return { plan, music, effects, text, provider: response.provider, missing, analyzedAudioCount };
+  return { plan, music, effects, text, provider, missing, adjustments, analyzedAudioCount };
 }
 
 function xmlText(value: string): string {
@@ -1305,7 +1368,7 @@ function blueprintTextSvg(text: string): string {
 }
 
 /** Writes the cut's edit as a Kdenlive project (+ captions); the voice lines are linked next to it so the project doesn't depend on the cache. */
-async function runKdenlive(projectId: string, cut: StoryCut, job: StoryJob, progress: (m: string) => void, signal: AbortSignal, skipVoice: boolean) {
+async function runKdenlive(projectId: string, cut: StoryCut, job: StoryJob, progress: (m: string) => void, signal: AbortSignal, skipVoice: boolean, reusedReview?: { lines: StoryCutLine[]; notes: string }) {
   let exportCut = cut;
   let aiNotes = "";
   let editPlan: KdenliveEditPlan | null = null;
@@ -1313,13 +1376,37 @@ async function runKdenlive(projectId: string, cut: StoryCut, job: StoryJob, prog
   let soundEffects: KdenliveAudioCue[] = [];
   let textCues: KdenliveOverlayCue[] = [];
   if (job.aiEdit) {
-    progress("AI is reviewing each line's clip options…");
-    const reviewInput = cut.lines.map(l => ({ ...l, fit: "" as const }));
-    const review = await checkClips(
-      projectId, cut, reviewInput, progress,
-      lines => patch(projectId, job.id, { lines }),
-      false, signal, job.editPrompt ?? "", true,
-    );
+    let review: { lines: StoryCutLine[]; notes: string };
+    const segmentIds = new Set(cut.segments.map(segment => segment.id));
+    const savedById = new Map(reusedReview?.lines.map(line => [line.id, line]) ?? []);
+    // A line's earlier review is reused only while the cut still shows that result: same text, same scene and
+    // same fit (the client imported it after the failed attempt; picking another scene clears the fit). The
+    // current line is kept, so offset nudges made since then survive. Everything else is reviewed again.
+    const reviewInput = cut.lines.map(line => {
+      const saved = savedById.get(line.id);
+      const reusable = !!saved && !!saved.fit && saved.text === line.text && !!line.sceneId
+        && saved.sceneId === line.sceneId && saved.fit === line.fit && segmentIds.has(line.sceneId);
+      return reusable ? { ...line, options: line.options.filter(id => segmentIds.has(id)) } : { ...line, fit: "" as const };
+    });
+    const reusedCount = reviewInput.filter(line => !!line.fit).length;
+    const reviewTodo = reviewInput.filter(line => line.sceneId && segmentIds.has(line.sceneId) && line.text.trim() && !line.fit);
+    if (reusedCount && !reviewTodo.length) {
+      progress("Reusing the completed clip review from the previous attempt…");
+      review = { lines: reviewInput, notes: reusedReview?.notes ?? "" };
+    } else {
+      if (reusedCount) {
+        progress(`Reusing ${reusedCount} checked line${reusedCount === 1 ? "" : "s"}; reviewing only the ${reviewTodo.length} unchecked…`);
+        // Saved now so a retry that fails again before its first batch still carries them forward.
+        await patch(projectId, job.id, { lines: reviewInput.filter(line => !!line.fit) });
+      } else if (reusedReview) progress("The script or clips changed since the last attempt; reviewing the current clip choices…");
+      progress("AI is reviewing each line's clip options…");
+      review = await checkClips(
+        projectId, cut, reviewInput, progress,
+        lines => patch(projectId, job.id, { lines }),
+        true, signal, job.editPrompt ?? "", true,
+      );
+      if (reusedCount) review.notes = `Reused ${reusedCount} clip review${reusedCount === 1 ? "" : "s"} from the previous attempt. ${review.notes}`;
+    }
     const unchecked = review.lines.filter(l => l.sceneId && l.text.trim() && !l.fit).length;
     await patch(projectId, job.id, { lines: review.lines, notes: review.notes });
     if (unchecked) bad(`AI clip review was incomplete (${unchecked} line${unchecked === 1 ? "" : "s"} unchecked). Review the saved choices and try again.`);
@@ -1346,7 +1433,8 @@ async function runKdenlive(projectId: string, cut: StoryCut, job: StoryJob, prog
       await fs.writeFile(cue.file, blueprintTextSvg(planned.plan.textCues[i].text));
     }
     const missing = planned.missing.length ? ` Missing requested assets/cues: ${planned.missing.join("; ")}.` : "";
-    aiNotes += ` Edit plan: ${musicCues.length} music section${musicCues.length === 1 ? "" : "s"}, ${soundEffects.length} sound effect${soundEffects.length === 1 ? "" : "s"}, ${textCues.length} text cue${textCues.length === 1 ? "" : "s"}; ${planned.plan.karaoke ? "karaoke highlights" : "no karaoke"}; ${planned.plan.transition === "cut" ? "clean cuts" : "brief dips to black"} (planned with ${planned.provider}).${planned.analyzedAudioCount ? ` Compared audio content locally across ${planned.analyzedAudioCount} track${planned.analyzedAudioCount === 1 ? "" : "s"}.` : ""}${missing}`;
+    const adjustments = planned.adjustments.length ? ` Adjusted AI settings: ${planned.adjustments.join("; ")}` : "";
+    aiNotes += ` Edit plan: ${musicCues.length} music section${musicCues.length === 1 ? "" : "s"}, ${soundEffects.length} sound effect${soundEffects.length === 1 ? "" : "s"}, ${textCues.length} text cue${textCues.length === 1 ? "" : "s"}; ${planned.plan.karaoke ? "karaoke highlights" : "no karaoke"}; ${planned.plan.transition === "cut" ? "clean cuts" : "brief dips to black"} (planned with ${planned.provider}).${planned.analyzedAudioCount ? ` Compared audio content locally across ${planned.analyzedAudioCount} track${planned.analyzedAudioCount === 1 ? "" : "s"}.` : ""}${adjustments}${missing}`;
   }
   progress("Writing the Kdenlive project…");
   const dir = kdenliveDir(projectId, exportCut.id);
