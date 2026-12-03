@@ -5,7 +5,7 @@ import { createHash, randomUUID } from "node:crypto";
 import { existsSync, promises as fs } from "node:fs";
 import path from "node:path";
 import { nowIso } from "../projectModel";
-import { linePiece, segmentLength, speakSeconds, styleById, wordBudget, type KdenliveBlueprintDraft, type KdenliveEditPlan, type StoryDraft, type StoryFootageSearch, type StoryJob, type StoryJobKind, type StoryJobView } from "../storyCut";
+import { linePiece, segmentLength, speakSeconds, styleById, wordBudget, CAMERA_MOVES, MOTION_STRENGTHS, TRANSITION_STYLES, type CameraMove, type KdenliveBlueprintDraft, type KdenliveEditPlan, type MotionStrength, type TransitionStyle, type StoryDraft, type StoryFootageSearch, type StoryJob, type StoryJobKind, type StoryJobView } from "../storyCut";
 import type { ID, StoryCut, StoryCutLine, StoryCutSegment } from "../types";
 import { audioProvider, parseWav, trimWavSilence } from "./ai/audio";
 import { matchAudioContent, type AudioMatch, type AudioMatchTarget } from "./audioAnalysis";
@@ -16,7 +16,7 @@ import { planSearches, searchFootage } from "./footage";
 import { fetchStock, restockLines, runStockSearch, searchStock, secondsFor, stockConfigured } from "./stock";
 import { detectScenes, extractFrame, extractFreezeFrame, extractFramesEvery, mediaTools, probe, probeAudioDuration, renderParts, type Probe, type RenderPart } from "./media";
 import { processState } from "./processState";
-import { buildKdenlive, buildSrt, FPS, openInKdenlive, type KdenliveAudioCue, type KdenliveClip, type KdenliveOverlayCue } from "./kdenlive";
+import { buildKdenlive, buildSrt, FPS, kdenliveLumaDir, openInKdenlive, type KdenliveAudioCue, type KdenliveClip, type KdenliveOverlayCue } from "./kdenlive";
 import { cachedScan, copyLibraryFrame, storeDescriptions, storeScan } from "./library";
 import { findFile, isValidId, projectCacheDir, readProject, readSideFile, saveGeneratedFileFromPath, StorageError, updateSideFile } from "./storage";
 
@@ -1114,9 +1114,21 @@ const KDENLIVE_PLAN_SYSTEM = `You are an assistant editor converting a creator's
 Keep the script line order, clip lengths and narration timing unchanged. Do not fetch or invent audio. Select audio only from the provided asset IDs; you are text-only and must never claim to have heard a file. If local audio-content analysis is enabled, a separate local model will compare actual audio samples against your descriptions and may replace your provisional asset choices. In that case, do not report a cue missing just because filenames, tags or notes do not identify it. Otherwise, use names, tags and notes to select audio, and if no asset fits a requested sound, leave that cue out and report it in "missing". Each audio candidate has a "kind" ("music" for full tracks, "sound effect" for short files) and its length in "durationSec": pick music only from music files and effects only from sound-effect files.
 When the blueprint asks for automatic sound design, infer useful music and the sound effects that naturally fit the script and pacing; do not require the creator to list every cue. Keep comedy warm and subtle, avoid startling or ominous effects, and do not add an SFX to every line. Turn music instructions into one or more non-overlapping or crossfading timeline ranges in seconds. For every music cue, give a concise description of the wanted sound (e.g. "playful lo-fi funk instrumental beat") in "description". Use the requested dB level (music is commonly -26 to -16 dB). Music start/end times are approximate against the supplied line timing.
 For every SFX cue, give a concise description of the audible event (e.g. "subtle clock ticking") in "description". Place SFX at the start of the exact spoken phrase in the supplied line. Use its exact lineId and a short exact phrase from that line. Place text cues at their spoken phrase too; keep each title short.
-Karaoke highlights one word at a time with approximate timing, not speech alignment. Transitions apply to every cut: "crossfade" (a short 0.4 s dissolve; use it unless the blueprint asks otherwise), "cut" (hard cuts) or "dip-to-black". If the blueprint asks for the same sound in several places, give each cue its own description words only if it should sound different; repeated cues get different files when the library has more than one fitting file.
+Karaoke highlights one word at a time with approximate timing, not speech alignment.
+Transitions: "transition" is the default at every cut: "crossfade" (0.4 s dissolve; use it unless the blueprint asks otherwise), "cut" (hard cut), "dip-to-black", "wipe-left", "wipe-right", "wipe-up", "wipe-down", "circle" (iris) or "clock" (0.6 s wipes). Override single cuts in "shots" with "transitionIn" (the transition into that line's clip). Use wipes sparingly, for section or topic changes; cuts for fast punchy beats; dip-to-black for a big time jump. The video always ends with a short fade to black unless the default transition is "cut".
+Motion: "motion" "auto" gives every clip a slow camera move in a varied rotation (zooms and pans), "none" keeps clips still. Use "auto" unless the blueprint asks for static shots. "motionStrength": "subtle" (6%, default), "medium" (12%) or "strong" (20%). Override single clips in "shots" with "move": "zoom-in" (pushes in: emphasis, tension, a reveal), "zoom-out" (pulls back: context, endings), "pan-left", "pan-right", "pan-up", "pan-down" (travel across wide scenes, landscapes, groups) or "none". Only list lines in "shots" that need an override; leave it empty when the defaults fit.
+If the blueprint asks for the same sound in several places, give each cue its own description words only if it should sound different; repeated cues get different files when the library has more than one fitting file.
 Every music cue must fit within durationSec: 0 <= startSec < endSec <= durationSec, volumeDb from -48 to 0, and fadeInSec/fadeOutSec from 0 to 8.
-Return JSON only: {"music":[{"assetId":"id","description":"playful lo-fi funk instrumental beat","startSec":0,"endSec":20,"volumeDb":-26,"fadeInSec":1,"fadeOutSec":1}],"soundEffects":[{"assetId":"id","description":"subtle clock ticking","lineId":"line-id","phrase":"thirty seconds","volumeDb":-18}],"textCues":[{"lineId":"line-id","phrase":"overthinking","text":"30 SECONDS OF OVERTHINKING","durationSec":2}],"karaoke":false,"transition":"crossfade","missing":[{"description":"No matching clock-tick sound was in the library."}]}. All cue lists must be arrays; use missing objects with a short description.`;
+Return JSON only: {"music":[{"assetId":"id","description":"playful lo-fi funk instrumental beat","startSec":0,"endSec":20,"volumeDb":-26,"fadeInSec":1,"fadeOutSec":1}],"soundEffects":[{"assetId":"id","description":"subtle clock ticking","lineId":"line-id","phrase":"thirty seconds","volumeDb":-18}],"textCues":[{"lineId":"line-id","phrase":"overthinking","text":"30 SECONDS OF OVERTHINKING","durationSec":2}],"karaoke":false,"transition":"crossfade","motion":"auto","motionStrength":"subtle","shots":[{"lineId":"line-id","transitionIn":"wipe-left","move":"zoom-in"}],"missing":[{"description":"No matching clock-tick sound was in the library."}]}. All cue lists must be arrays; use missing objects with a short description.`;
+
+/** One phrase for the job notes: default transition, motion and how many single shots differ. */
+function describeLook(plan: KdenliveEditPlan): string {
+  const t = plan.transition;
+  const transition = t === "crossfade" ? "0.4 s crossfades" : t === "cut" ? "clean cuts" : t === "dip-to-black" ? "dips to black" : `${t} wipes`;
+  const motion = plan.motion === "auto" ? `${plan.motionStrength ?? "subtle"} camera moves on every clip` : "no camera moves";
+  const overrides = plan.shots?.length ?? 0;
+  return `${transition} between clips, ${motion}${overrides ? `, ${overrides} shot${overrides === 1 ? "" : "s"} styled individually` : ""}`;
+}
 
 function phraseWordIndex(text: string, phrase: string): number {
   const words = (value: string) => value.toLocaleLowerCase().match(/[\p{L}\p{N}]+(?:['’][\p{L}\p{N}]+)*/gu) ?? [];
@@ -1252,10 +1264,30 @@ async function createKdenliveEditPlan(
   const textRows = asArray(data.textCues, "textCues", 40);
   const missingRows = asArray(data.missing, "missing", 30);
   const karaoke = typeof data.karaoke === "boolean" ? data.karaoke : null;
-  const transition: KdenliveEditPlan["transition"] | null = data.transition === "crossfade" || data.transition === "cut" || data.transition === "dip-to-black"
-    ? data.transition : null;
   if (karaoke === null) throw new ProviderError("The AI edit plan returned an invalid karaoke setting. Try again.", 502);
-  if (transition === null) throw new ProviderError("The AI edit plan returned an unsupported transition. Try again.", 502);
+  // Style choices are forgiving: an unknown value falls back to the default (and is noted) instead of failing the job.
+  const styleNotes: string[] = [];
+  const pick = <T extends string>(list: readonly T[], value: unknown, fallback: T, label: string): T => {
+    if (value === undefined || value === null || value === "") return fallback;
+    if (typeof value === "string" && (list as readonly string[]).includes(value)) return value as T;
+    styleNotes.push(`unknown ${label} “${String(value).slice(0, 30)}” replaced with ${fallback}`);
+    return fallback;
+  };
+  const transition = pick<TransitionStyle>(TRANSITION_STYLES, data.transition, "crossfade", "transition");
+  const motion = pick<"auto" | "none">(["auto", "none"], data.motion, "auto", "motion");
+  const motionStrength = pick<MotionStrength>(MOTION_STRENGTHS, data.motionStrength, "subtle", "motion strength");
+  const shotRows = Array.isArray(data.shots)
+    ? data.shots.filter((row): row is Record<string, unknown> => !!row && typeof row === "object" && !Array.isArray(row)).slice(0, 200)
+    : [];
+  const shots: NonNullable<KdenliveEditPlan["shots"]> = [];
+  const lineIds = new Set(parts.map(part => part.key));
+  for (const row of shotRows) {
+    if (typeof row.lineId !== "string" || !lineIds.has(row.lineId) || shots.some(shot => shot.lineId === row.lineId)) continue;
+    const shot: (typeof shots)[number] = { lineId: row.lineId };
+    if (row.transitionIn !== undefined) shot.transitionIn = pick<TransitionStyle>(TRANSITION_STYLES, row.transitionIn, transition, "transition");
+    if (row.move !== undefined) shot.move = pick<CameraMove>(CAMERA_MOVES, row.move, "none", "camera move");
+    if (shot.transitionIn || shot.move) shots.push(shot);
+  }
 
   const resolvePhrase = (lineValue: unknown, phraseValue: unknown, kind: string) => {
     if (typeof lineValue !== "string" || typeof phraseValue !== "string" || !phraseValue.trim() || phraseValue.length > 120) {
@@ -1282,7 +1314,7 @@ async function createKdenliveEditPlan(
     return value;
   };
   const missing = missingRows.map(row => stringValue(row.description, "missing-audio note", 120));
-  const adjustments: string[] = [];
+  const adjustments: string[] = [...styleNotes];
   // The AI's file pick is only a provisional, name-based guess; with local analysis on, the sound decides.
   const providedId = (value: unknown) => (typeof value === "string" ? value.trim().slice(0, 100) : "");
   const musicSettings = musicRows.map((row, index) => {
@@ -1408,7 +1440,7 @@ async function createKdenliveEditPlan(
   if (typeof job.editPrompt === "string" && job.editPrompt.length && !missing.length && !music.length && !effects.length && !text.length) {
     missing.push("No music, sound-effect, or text cues could be matched from this blueprint.");
   }
-  const plan: KdenliveEditPlan = { music: planMusic, soundEffects: planEffects, textCues: planText, karaoke, transition };
+  const plan: KdenliveEditPlan = { music: planMusic, soundEffects: planEffects, textCues: planText, karaoke, transition, motion, motionStrength, shots };
   return { plan, music, effects, text, provider, missing, adjustments, picks, analyzedAudioCount };
 }
 
@@ -1514,7 +1546,7 @@ async function runKdenlive(projectId: string, cut: StoryCut, job: StoryJob, prog
     const missing = planned.missing.length ? ` Missing requested assets/cues: ${planned.missing.join("; ")}.` : "";
     const adjustments = planned.adjustments.length ? ` Adjusted AI settings: ${planned.adjustments.join("; ")}` : "";
     const picks = planned.picks.length ? ` Audio used: ${planned.picks.join("; ")}.` : "";
-    aiNotes += ` Edit plan: ${musicCues.length} music section${musicCues.length === 1 ? "" : "s"}, ${soundEffects.length} sound effect${soundEffects.length === 1 ? "" : "s"}, ${textCues.length} text cue${textCues.length === 1 ? "" : "s"}; ${planned.plan.karaoke ? "karaoke highlights" : "no karaoke"}; ${planned.plan.transition === "crossfade" ? "0.4 s crossfades between clips" : planned.plan.transition === "cut" ? "clean cuts" : "brief dips to black"} (planned with ${planned.provider}).${planned.analyzedAudioCount ? ` Compared audio content locally across ${planned.analyzedAudioCount} track${planned.analyzedAudioCount === 1 ? "" : "s"}.` : ""}${picks}${adjustments}${missing}`;
+    aiNotes += ` Edit plan: ${musicCues.length} music section${musicCues.length === 1 ? "" : "s"}, ${soundEffects.length} sound effect${soundEffects.length === 1 ? "" : "s"}, ${textCues.length} text cue${textCues.length === 1 ? "" : "s"}; ${planned.plan.karaoke ? "karaoke highlights" : "no karaoke"}; ${describeLook(planned.plan)} (planned with ${planned.provider}).${planned.analyzedAudioCount ? ` Compared audio content locally across ${planned.analyzedAudioCount} track${planned.analyzedAudioCount === 1 ? "" : "s"}.` : ""}${picks}${adjustments}${missing}`;
   }
   progress("Writing the Kdenlive project…");
   const dir = kdenliveDir(projectId, exportCut.id);
@@ -1554,9 +1586,11 @@ async function runKdenlive(projectId: string, cut: StoryCut, job: StoryJob, prog
         captions.push({ file, duration: (each + (wordIndex < remainder ? 1 : 0)) / FPS });
       }
     }
+    const shot = editPlan?.shots?.find(item => item.lineId === p.key);
     clips.push({
       file: p.file, sourceDuration: p.sourceDuration, hasAudio: p.hasAudio, still: !!p.still, start: p.start, duration: p.duration,
       voiceFile, voiceSeconds: p.voiceSeconds, label: p.narration, tailStillFile, captions,
+      transitionIn: shot?.transitionIn, move: shot?.move,
     });
   }
   const name = (exportCut.title.trim() || "Story cut").replace(/[^\p{L}\p{N} _-]+/gu, "").trim().slice(0, 60) || "Story cut";
@@ -1571,6 +1605,9 @@ async function runKdenlive(projectId: string, cut: StoryCut, job: StoryJob, prog
     soundEffects,
     textCues,
     transition: editPlan?.transition,
+    motion: editPlan?.motion,
+    motionStrength: editPlan?.motionStrength,
+    lumaDir: await kdenliveLumaDir(),
   }));
   const srt = buildSrt(clips);
   if (srt) await fs.writeFile(path.join(dir, `${name}.srt`), srt);

@@ -11,6 +11,7 @@ import { spawn } from "node:child_process";
 import { randomUUID } from "node:crypto";
 import { existsSync } from "node:fs";
 import { ProviderError } from "./ai/http";
+import type { CameraMove, MotionStrength, TransitionStyle } from "../storyCut";
 
 export const FPS = 30;
 
@@ -26,6 +27,10 @@ export interface KdenliveClip {
   label: string; // narration (guide text)
   tailStillFile?: string | null; // still frame to fill the slot if the footage ends early
   captions?: { file: string; duration: number }[];
+  /** Transition into this clip (from the previous one); the export's default when absent. */
+  transitionIn?: TransitionStyle;
+  /** Camera move on this clip; with `motion: "auto"` an absent move is chosen in rotation. */
+  move?: CameraMove;
 }
 
 export interface KdenliveAudioCue {
@@ -52,6 +57,43 @@ const prop = (name: string, value: string | number) => `  <property name="${name
 const VOICE_DELAY = 0.15; // the render starts each voice 150 ms into its clip
 /** Length of a crossfade between two clips (0.4 s), centred on the cut. */
 export const CROSSFADE_FRAMES = 12;
+/** Wipes are slower than dissolves, or they read as a glitch (0.6 s). */
+export const WIPE_FRAMES = 18;
+const W = 1920, H = 1080;
+
+/** Luma pattern per wipe (Kdenlive's lumas/HD folder) and whether it runs inverted. */
+const WIPES: Partial<Record<TransitionStyle, { file: string; invert: boolean }>> = {
+  "wipe-right": { file: "linear_x.pgm", invert: false },
+  "wipe-left": { file: "linear_x.pgm", invert: true },
+  "wipe-down": { file: "linear_y.pgm", invert: false },
+  "wipe-up": { file: "linear_y.pgm", invert: true },
+  "circle": { file: "radial.pgm", invert: false },
+  "clock": { file: "clock.pgm", invert: false },
+};
+const mixFramesFor = (style: TransitionStyle) => style === "crossfade" ? CROSSFADE_FRAMES : WIPES[style] ? WIPE_FRAMES : 0;
+
+/** How much bigger than the frame a moving clip gets (zoom end / pan size). */
+const MOTION_SCALE: Record<MotionStrength, number> = { subtle: 0.06, medium: 0.12, strong: 0.2 };
+/** Rotation used for `motion: "auto"`: varied, never the same move twice in a row. */
+const AUTO_MOVES: CameraMove[] = ["zoom-in", "pan-right", "zoom-out", "pan-left", "zoom-in", "pan-up", "zoom-out", "pan-down"];
+
+/** Keyframes of Kdenlive's Transform effect (qtblend "rect": x y w h opacity) for a move over `len` frames. */
+export function moveRect(move: CameraMove, len: number, strength: MotionStrength): string | null {
+  if (move === "none" || len < 2) return null;
+  const s = MOTION_SCALE[strength];
+  const bw = Math.round(W * (1 + s)), bh = Math.round(H * (1 + s));
+  const cx = -Math.round((bw - W) / 2), cy = -Math.round((bh - H) / 2);
+  const full = `0 0 ${W} ${H} 1`, big = `${cx} ${cy} ${bw} ${bh} 1`;
+  const [from, to] =
+    move === "zoom-in" ? [full, big]
+      : move === "zoom-out" ? [big, full]
+        // The view travels right = the enlarged picture slides left.
+        : move === "pan-right" ? [`0 ${cy} ${bw} ${bh} 1`, `${W - bw} ${cy} ${bw} ${bh} 1`]
+          : move === "pan-left" ? [`${W - bw} ${cy} ${bw} ${bh} 1`, `0 ${cy} ${bw} ${bh} 1`]
+            : move === "pan-down" ? [`${cx} 0 ${bw} ${bh} 1`, `${cx} ${H - bh} ${bw} ${bh} 1`]
+              : [`${cx} ${H - bh} ${bw} ${bh} 1`, `${cx} 0 ${bw} ${bh} 1`];
+  return `0=${from};${len - 1}=${to}`;
+}
 
 function timelineLanes<T extends { start: number; duration: number }>(cues: T[]): T[][] {
   const lanes: T[][] = [];
@@ -74,7 +116,13 @@ export function buildKdenlive(clips: KdenliveClip[], opts: {
   musicCues?: KdenliveAudioCue[];
   soundEffects?: KdenliveAudioCue[];
   textCues?: KdenliveOverlayCue[];
-  transition?: "cut" | "dip-to-black" | "crossfade";
+  /** Default transition at every cut. */
+  transition?: TransitionStyle;
+  /** "auto" gives every clip without its own move a slow zoom or pan. */
+  motion?: "auto" | "none";
+  motionStrength?: MotionStrength;
+  /** Folder of Kdenlive's HD luma patterns; without it wipes become dissolves. */
+  lumaDir?: string | null;
 }): string {
   const uuid = `{${randomUUID()}}`;
   const out: string[] = [];
@@ -132,19 +180,25 @@ export function buildKdenlive(clips: KdenliveClip[], opts: {
   const video: string[] = [], film: string[] = [], voice: string[] = [], captions: string[] = [];
   let filmPos = 0, voicePos = 0, captionsPos = 0;
   let nextFilterId = 0;
-  const fadeFrames = opts.transition === "dip-to-black" ? Math.max(1, Math.round(FPS * 0.15)) : 0;
-  const fadeFilter = (direction: "in" | "out", start: number, length: number, alpha = false) => [
-    `   <filter id="filter_fade_${nextFilterId++}" in="0" out="${Math.max(0, length - 1)}">`,
-    `    <property name="mlt_service">avfilter.fade</property>`,
-    `    <property name="kdenlive_id">avfilter.fade</property>`,
-    `    <property name="av.type">${direction}</property>`,
-    `    <property name="av.start_frame">${start}</property>`,
-    `    <property name="av.nb_frames">${length}</property>`,
-    `    <property name="av.color">black</property>`,
-    ...(alpha ? [`    <property name="av.alpha">1</property>`] : []),
-    `    <property name="position">filter</property>`,
-    `   </filter>`,
-  ].join("\n");
+  const fadeFrames = Math.max(1, Math.round(FPS * 0.15));
+  const strength = opts.motionStrength ?? "subtle";
+  const styleOf = (style: TransitionStyle | undefined): TransitionStyle => {
+    const s = style ?? opts.transition ?? "cut";
+    return WIPES[s] && !opts.lumaDir ? "crossfade" : s;
+  };
+  // Kdenlive's own "Fade in"/"Fade out" effects (brightness). A filter on a timeline clip spans source frames
+  // (`from` = the source frame where the fade starts), and "-1" is its last frame. Overlays fade their alpha instead.
+  const fadeFilter = (direction: "in" | "out", from: number, length: number, alpha = false) => {
+    const ramp = direction === "in" ? "0=0;-1=1" : "0=1;-1=0";
+    return [
+      `   <filter id="filter_fade_${nextFilterId++}" in="${from}" out="${from + Math.max(1, length) - 1}">`,
+      `    <property name="mlt_service">brightness</property>`,
+      `    <property name="kdenlive_id">${direction === "in" ? "fade_from_black" : "fade_to_black"}</property>`,
+      `    <property name="level">${alpha ? 1 : ramp}</property>`,
+      `    <property name="alpha">${alpha ? ramp : 1}</property>`,
+      `   </filter>`,
+    ].join("\n");
+  };
   const audioFadeFilter = (direction: "in" | "out", duration: number, fadeSeconds: number) => [
     `   <filter id="filter_audiofade_${nextFilterId++}" in="0" out="${Math.max(0, frames(duration) - 1)}">`,
     `    <property name="mlt_service">avfilter.afade</property>`,
@@ -156,15 +210,32 @@ export function buildKdenlive(clips: KdenliveClip[], opts: {
     `    <property name="position">filter</property>`,
     `   </filter>`,
   ].join("\n");
-  const videoEntry = (bin: ReturnType<typeof binClip>, inF: number, length: number, fadeIn: boolean, fadeOut: boolean) => {
-    const fades = [
-      ...(fadeIn && fadeFrames ? [fadeFilter("in", 0, Math.min(fadeFrames, length))] : []),
-      ...(fadeOut && fadeFrames ? [fadeFilter("out", Math.max(0, length - fadeFrames), Math.min(fadeFrames, length))] : []),
+  // Kdenlive's Transform effect. Filters on a timeline clip span the clip's source range (in/out), and their
+  // keyframes count from the clip's first frame.
+  const transformFilter = (rect: string, inF: number, length: number) => [
+    `   <filter id="filter_transform_${nextFilterId++}" in="${inF}" out="${inF + length - 1}">`,
+    `    <property name="rotate_center">1</property>`,
+    `    <property name="mlt_service">qtblend</property>`,
+    `    <property name="kdenlive_id">qtblend</property>`,
+    `    <property name="rect">${rect}</property>`,
+    `    <property name="rotation">0</property>`,
+    `    <property name="compositing">0</property>`,
+    `    <property name="distort">0</property>`,
+    `    <property name="kdenlive:collapsed">0</property>`,
+    `   </filter>`,
+  ].join("\n");
+  const videoEntry = (p: VideoPiece) => {
+    const { bin, inF, len: length, fadeIn, fadeOut } = p;
+    const rect = p.move ? moveRect(p.move, length, strength) : null;
+    const filters = [
+      ...(rect ? [transformFilter(rect, inF, length)] : []),
+      ...(fadeIn ? [fadeFilter("in", inF, Math.min(fadeFrames, length))] : []),
+      ...(fadeOut ? [fadeFilter("out", inF + Math.max(0, length - fadeFrames), Math.min(fadeFrames, length))] : []),
     ];
     return [
       `  <entry producer="${instance(bin, "v")}" in="${inF}" out="${inF + length - 1}">`,
       `   <property name="kdenlive:id">${bin.id}</property>`,
-      ...fades,
+      ...filters,
       `  </entry>`,
     ].join("\n");
   };
@@ -173,11 +244,11 @@ export function buildKdenlive(clips: KdenliveClip[], opts: {
   // previous clip runs half a crossfade past it; a luma transition inside the track blends the two. A clip
   // goes back to the first playlist when it isn't mixed. Cuts stay where they were, so voice timing is unchanged.
   // No crossfade where the footage can't run on (source end / frozen tail) or a clip is shorter than the mix.
-  interface VideoPiece { bin: ReturnType<typeof binClip>; inF: number; at: number; len: number; lane: 0 | 1; fadeIn: boolean; fadeOut: boolean; spare: number }
+  // Wipes are the same mix with a luma pattern. Dips to black are fades on both sides of the cut.
+  interface VideoPiece { bin: ReturnType<typeof binClip>; inF: number; at: number; len: number; lane: 0 | 1; fadeIn: boolean; fadeOut: boolean; spare: number; move: CameraMove | null }
   const pieces: VideoPiece[] = [];
-  const mixes: { at: number; len: number; reverse: boolean }[] = [];
-  const mixFrames = opts.transition === "crossfade" ? CROSSFADE_FRAMES : 0;
-  const half = Math.floor(mixFrames / 2);
+  const mixes: { at: number; len: number; reverse: boolean; style: TransitionStyle }[] = [];
+  let autoMove = 0;
   const guides: { comment: string; pos: number; type: number }[] = [];
   let t = 0; // seconds
   for (const [i, c] of clips.entries()) {
@@ -189,8 +260,13 @@ export function buildKdenlive(clips: KdenliveClip[], opts: {
     const used = Math.min(slot, avail);
     // Video: laid out first, written per lane after the loop (crossfades move clips onto the second lane).
     const hasTail = !!c.tailStillFile && used < slot;
-    const piece: VideoPiece = { bin, inF, at, len: used, lane: 0, fadeIn: true, fadeOut: !hasTail, spare: c.still ? Infinity : avail - used };
+    const style = styleOf(c.transitionIn);
+    const move = c.move ?? (opts.motion === "auto" ? AUTO_MOVES[autoMove++ % AUTO_MOVES.length] : null);
+    const piece: VideoPiece = { bin, inF, at, len: used, lane: 0, fadeIn: style === "dip-to-black", fadeOut: false, spare: c.still ? Infinity : avail - used, move: move === "none" ? null : move };
     const prev = pieces[pieces.length - 1];
+    if (prev && style === "dip-to-black") prev.fadeOut = true;
+    const mixFrames = mixFramesFor(style);
+    const half = Math.floor(mixFrames / 2);
     if (half && prev && prev.at + prev.len === at && prev.spare >= half && (c.still || inF >= half)
       && used >= mixFrames && prev.len >= mixFrames) {
       prev.len += half;
@@ -199,12 +275,12 @@ export function buildKdenlive(clips: KdenliveClip[], opts: {
       if (!c.still) piece.inF -= half;
       piece.len += half;
       piece.lane = prev.lane === 0 ? 1 : 0;
-      mixes.push({ at: piece.at, len: 2 * half, reverse: piece.lane === 0 });
+      mixes.push({ at: piece.at, len: 2 * half, reverse: piece.lane === 0, style });
     }
     pieces.push(piece);
     if (hasTail) {
       const tail = binClip(c.tailStillFile!, 0, "image", false);
-      pieces.push({ bin: tail, inF: 0, at: at + used, len: slot - used, lane: piece.lane, fadeIn: false, fadeOut: true, spare: 0 });
+      pieces.push({ bin: tail, inF: 0, at: at + used, len: slot - used, lane: piece.lane, fadeIn: false, fadeOut: false, spare: 0, move: null });
     }
     // Film sound under it
     if (c.hasAudio && !c.still) {
@@ -239,23 +315,31 @@ export function buildKdenlive(clips: KdenliveClip[], opts: {
     t += c.duration;
   }
   const total = Math.max(1, frames(t));
+  // The film ends with a fade to black, unless the edit is all hard cuts.
+  if (pieces.length && styleOf(undefined) !== "cut") pieces[pieces.length - 1].fadeOut = true;
   const videoB: string[] = [];
   for (const lane of [0, 1] as const) {
     const target = lane === 0 ? video : videoB;
     let pos = 0;
     for (const p of pieces.filter(piece => piece.lane === lane).sort((a, b) => a.at - b.at)) {
       if (p.at > pos) target.push(`  <blank length="${p.at - pos}"/>`);
-      target.push(videoEntry(p.bin, p.inF, p.len, p.fadeIn, p.fadeOut));
+      target.push(videoEntry(p));
       pos = p.at + p.len;
     }
   }
-  const crossfades = mixes.map((m, n) => [
-    `  <transition id="transition_crossfade_${n}" in="${m.at}" out="${m.at + m.len - 1}">`,
-    prop("a_track", 0), prop("b_track", 1), prop("factory", "loader"), `  <property name="resource"/>`,
-    prop("mlt_service", "luma"), prop("kdenlive_id", "luma"), prop("kdenlive:mixcut", Math.floor(m.len / 2)),
-    prop("reverse", m.reverse ? 1 : 0), prop("softness", 0), prop("alpha_over", 1), prop("invert", 0),
-    `  </transition>`,
-  ].join("\n")).join("\n");
+  const crossfades = mixes.map((m, n) => {
+    const wipe = WIPES[m.style];
+    return [
+      `  <transition id="transition_mix_${n}" in="${m.at}" out="${m.at + m.len - 1}">`,
+      prop("a_track", 0), prop("b_track", 1), prop("factory", "loader"),
+      wipe && opts.lumaDir ? prop("resource", `${opts.lumaDir.replace(/\/$/, "")}/${wipe.file}`) : `  <property name="resource"/>`,
+      prop("mlt_service", "luma"), prop("kdenlive_id", wipe ? "wipe" : "luma"), prop("kdenlive:mixcut", Math.floor(m.len / 2)),
+      prop("reverse", m.reverse ? 1 : 0), prop("softness", wipe ? 0.2 : 0), prop("alpha_over", 1),
+      // With the incoming clip on the first playlist (reverse), the pattern runs backwards: invert keeps the direction.
+      prop("invert", wipe && wipe.invert !== m.reverse ? 1 : 0),
+      `  </transition>`,
+    ].join("\n");
+  }).join("\n");
   if (captionsPos > 0 && total > captionsPos) captions.push(`  <blank length="${total - captionsPos}"/>`);
   const musicLanes = timelineLanes((opts.musicCues ?? []).filter(c => c.duration > 0 && c.start < total / FPS));
   const effectLanes = timelineLanes((opts.soundEffects ?? []).filter(c => c.duration > 0 && c.start < total / FPS));
@@ -492,6 +576,20 @@ export async function kdenliveLauncher(): Promise<{ cmd: string; args: string[] 
   else if (await runQuiet("kdenlive", ["--version"], 20_000) === 0) launcher = { cmd: "kdenlive", args: [] };
   else if (await runQuiet("flatpak", ["info", "org.kde.kdenlive"], 20_000) === 0) launcher = { cmd: "flatpak", args: ["run", "org.kde.kdenlive"] };
   return launcher;
+}
+
+/**
+ * Where Kdenlive's HD wipe patterns are, as Kdenlive itself sees the path: inside the Flatpak sandbox they're
+ * under /app; a normal install has them under /usr(/local)/share. null = unknown (wipes become dissolves).
+ */
+export async function kdenliveLumaDir(): Promise<string | null> {
+  const l = await kdenliveLauncher();
+  if (!l) return null;
+  if (l.cmd === "flatpak") return "/app/share/kdenlive/lumas/HD";
+  for (const dir of ["/usr/share/kdenlive/lumas/HD", "/usr/local/share/kdenlive/lumas/HD"]) {
+    if (existsSync(`${dir}/linear_x.pgm`)) return dir;
+  }
+  return null;
 }
 
 /** Starts Kdenlive with the project (detached: closing Wonderboy doesn't close Kdenlive). */

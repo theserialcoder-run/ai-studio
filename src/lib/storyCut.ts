@@ -95,8 +95,23 @@ export interface KdenliveEditPlan {
     durationSec: number;
   }[];
   karaoke: boolean;
-  transition: "crossfade" | "cut" | "dip-to-black";
+  /** Default transition at every cut (a shot's `transitionIn` overrides it). */
+  transition: TransitionStyle;
+  /** "auto": every clip gets a slow camera move (varied: zooms and pans); "none": still frames unless a shot asks. Absent in plans made before motion existed. */
+  motion?: "auto" | "none";
+  motionStrength?: MotionStrength;
+  /** Per-line overrides: the transition into the line's clip and its camera move. */
+  shots?: { lineId: ID; transitionIn?: TransitionStyle; move?: CameraMove }[];
 }
+
+/** Transitions the Kdenlive export can build. Wipes use Kdenlive's luma patterns (dissolve if they aren't installed). */
+export const TRANSITION_STYLES = ["crossfade", "cut", "dip-to-black", "wipe-left", "wipe-right", "wipe-up", "wipe-down", "circle", "clock"] as const;
+export type TransitionStyle = typeof TRANSITION_STYLES[number];
+/** Slow camera moves on a clip (Kdenlive Transform effect, keyframed). "pan-left" = the view travels left. */
+export const CAMERA_MOVES = ["zoom-in", "zoom-out", "pan-left", "pan-right", "pan-up", "pan-down", "none"] as const;
+export type CameraMove = typeof CAMERA_MOVES[number];
+export const MOTION_STRENGTHS = ["subtle", "medium", "strong"] as const;
+export type MotionStrength = typeof MOTION_STRENGTHS[number];
 
 export interface KdenliveBlueprintDraft {
   key: string;

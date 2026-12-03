@@ -76,7 +76,11 @@ export function useStoryCuts(ws: Workspace) {
               const l = cut.lines.find(x => x.id === r.id);
               if (l && r.sceneId && cut.segments.some(s => s.id === r.sceneId)) Object.assign(l, { sceneId: r.sceneId, options: r.options, offset: r.offset, fit: r.fit });
             }
-          } else if (j.lines) { cut.lines = j.lines; cut.mode = "script"; }
+          } else if (j.lines && j.kind !== "restock") {
+            // Jobs that build the whole script (auto, stock). Restock returns only the lines it changed (handled above):
+            // letting it through here replaced the full script with those few lines.
+            cut.lines = j.lines; cut.mode = "script";
+          }
           if (j.output) {
             if (!d.assets.some(a => a.id === j.output!.id)) d.assets.push(j.output);
             if (!cut.outputAssetIds.includes(j.output.id)) cut.outputAssetIds.push(j.output.id);

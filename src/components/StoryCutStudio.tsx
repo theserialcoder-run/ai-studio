@@ -52,7 +52,12 @@ export function StoryCutStudio() {
   const [rescan, setRescan] = useState(false);
   const [restockLoose, setRestockLoose] = useState(false);
   const [skipKdenliveVoice, setSkipKdenliveVoice] = useState(false);
-  const [kdenliveEditPrompt, setKdenliveEditPrompt] = useState(`Keep the script order and narration timing. Do not rewrite the narration or download anything. Use short crossfades between clips.
+  const [kdenliveEditPrompt, setKdenliveEditPrompt] = useState(`Keep the script order and narration timing. Do not rewrite the narration or download anything.
+
+LOOK
+- Short crossfades between most clips; a wipe at "Your brain isn't broken" (the topic turns), and a dip to black at the very end.
+- A slow, subtle camera move on every clip, varied so two neighbours never move the same way.
+- Push in (zoom in) on the punchlines and the most awkward moments; pull back (zoom out) on the calm ending.
 
 Sound-design this as warm, sarcastic comedy about everyday overthinking.
 
