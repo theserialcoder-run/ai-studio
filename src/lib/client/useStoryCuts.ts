@@ -45,13 +45,23 @@ export function useStoryCuts(ws: Workspace) {
         : j.kind === "auto" ? (j.lines ? `Found clips for ${j.lines.length} script lines` : "Saved partial results")
         : j.kind === "stock" ? `Found stock clips for ${j.lines?.length ?? 0} script lines`
         : j.kind === "check" ? "Checked each clip and pinned its moment"
+        : j.kind === "restock" ? `Added stock clips for ${j.lines?.length ?? 0} weak lines`
         : j.kind === "kdenlive" && j.aiEdit ? "AI-selected clips for Kdenlive"
         : "Rendered a video";
       mutate(d => {
         const cut = d.storyCuts.find(c => c.id === j.cutId);
         if (cut) {
           if (j.assets) for (const a of j.assets) if (!d.assets.some(x => x.id === a.id)) d.assets.push(a);
-          if (j.segments) {
+          if (j.kind === "restock") {
+            // New stock scenes are added (never replacing the film's scenes), then only the weak lines change.
+            for (const s of j.segments ?? []) if (!cut.segments.some(x => x.id === s.id)) cut.segments.push(s);
+            for (const r of j.lines ?? []) {
+              const l = cut.lines.find(x => x.id === r.id);
+              if (l && r.sceneId && cut.segments.some(s => s.id === r.sceneId)) {
+                Object.assign(l, { sceneId: r.sceneId, options: r.options.filter(id => cut.segments.some(s => s.id === id)), offset: r.offset, fit: r.fit, query: r.query, stock: r.stock });
+              }
+            }
+          } else if (j.segments) {
             const previous = cut.segments;
             cut.segments = j.segments;
             // Script lines keep their text; their scene picks pointed at the old scenes.

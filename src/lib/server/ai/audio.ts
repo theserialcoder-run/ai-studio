@@ -44,6 +44,30 @@ function encodeWav(pcm: Pcm): Buffer {
   return Buffer.concat([h, pcm.data]);
 }
 
+/**
+ * Cuts the near-silence that speech engines leave at both ends (Kokoro: ~0.23 s before, 0.6–1 s after each
+ * line), keeping a short natural margin. The edit then controls the pause between lines.
+ */
+export function trimWavSilence(buf: Buffer, keepBefore = 0.03, keepAfter = 0.06, thresholdDb = -45): Buffer {
+  const pcm = parseWav(buf);
+  const frameBytes = pcm.channels * 2;
+  const frames = Math.floor(pcm.data.length / frameBytes);
+  const limit = 32768 * Math.pow(10, thresholdDb / 20);
+  const loud = (frame: number) => {
+    for (let c = 0; c < pcm.channels; c++) if (Math.abs(pcm.data.readInt16LE(frame * frameBytes + c * 2)) > limit) return true;
+    return false;
+  };
+  let first = 0;
+  while (first < frames && !loud(first)) first++;
+  if (first >= frames) return buf; // all silent: leave it alone
+  let last = frames - 1;
+  while (last > first && !loud(last)) last--;
+  const from = Math.max(0, first - Math.round(keepBefore * pcm.sampleRate));
+  const to = Math.min(frames, last + 1 + Math.round(keepAfter * pcm.sampleRate));
+  if (from === 0 && to === frames) return buf;
+  return encodeWav({ ...pcm, data: pcm.data.subarray(from * frameBytes, to * frameBytes) });
+}
+
 function floatToPcm16(samples: Float32Array): Buffer {
   const out = Buffer.alloc(samples.length * 2);
   for (let i = 0; i < samples.length; i++) {

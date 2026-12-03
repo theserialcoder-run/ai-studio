@@ -61,7 +61,7 @@ export function linePiece(offset: number, sceneLength: number, text: string, spe
 /* ---------------------------------------------------------------- jobs */
 
 /** "auto" = script mode in one go: detect (if needed) → describe → cast (if empty) → match → check. "check" = the AI looks at each chosen clip's frames and pins the moment. */
-export type StoryJobKind = "detect" | "describe" | "render" | "auto" | "stock" | "check" | "kdenlive" | "footage-search";
+export type StoryJobKind = "detect" | "describe" | "render" | "auto" | "stock" | "check" | "kdenlive" | "footage-search" | "restock";
 
 export interface StoryFootageSearch {
   query: string;
@@ -95,7 +95,7 @@ export interface KdenliveEditPlan {
     durationSec: number;
   }[];
   karaoke: boolean;
-  transition: "cut" | "dip-to-black";
+  transition: "crossfade" | "cut" | "dip-to-black";
 }
 
 export interface KdenliveBlueprintDraft {
@@ -127,6 +127,10 @@ export interface StoryJob {
   editPlan?: KdenliveEditPlan;
   /** kdenlive: validated Gemini blueprint, saved before local audio analysis for retries. */
   blueprintDraft?: KdenliveBlueprintDraft;
+  /** kdenlive AI edit: review every line's clip again instead of keeping lines already checked. */
+  recheckClips?: boolean;
+  /** restock: also replace lines rated loose (not only poor). */
+  includeLoose?: boolean;
   error: string | null;
   notes: string;
   createdAt: string;
