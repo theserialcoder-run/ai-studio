@@ -1,6 +1,7 @@
 // Text model providers for the AI companion and script assistant. Server-only.
 import type { LlmProviderInfo } from "../../ai/types";
 import { env, errorDetail, explainHttpError, fetchOrThrow, ProviderError } from "./http";
+import { processState } from "../processState";
 
 /** `images` (base64 JPEG/PNG) are sent with the message to vision-capable models. */
 export interface LlmMessage { role: "user" | "assistant"; content: string; images?: { mimeType: string; data: string }[] }
@@ -52,6 +53,7 @@ const gemini: LlmProvider = {
     const data = await res.json();
     const cand = data?.candidates?.[0];
     const text = (cand?.content?.parts ?? []).filter((p: { thought?: boolean }) => !p.thought).map((p: { text?: string }) => p.text ?? "").join("");
+    if (json && cand?.finishReason === "MAX_TOKENS") throw new ProviderError(`Gemini's answer was cut off (it hit the length limit of ${maxTokens ?? 8192} tokens).`, 500);
     if (!text) {
       const reason = cand?.finishReason || data?.promptFeedback?.blockReason;
       throw new ProviderError(`Gemini returned no text${reason ? ` (reason: ${reason})` : ""}.`, 502);
@@ -163,23 +165,64 @@ export async function chat(req: LlmRequest): Promise<{ text: string; provider: s
   throw lastError;
 }
 
-/** Judging on Gemini: the main model, then other full Flash models, round after round (never "lite"). */
+/** Gemini models whose free quota ran out (model → time it should be back), shared by all jobs in this server. */
+const usedUp = processState("geminiQuotaUsedUp", () => new Map<string, number>());
+
+/** Gemini's free daily quotas reset at midnight Pacific time: 08:00 UTC (07:00 in summer; the later one is safe). */
+function nextQuotaReset(now = Date.now()): number {
+  const d = new Date(now);
+  const reset = Date.UTC(d.getUTCFullYear(), d.getUTCMonth(), d.getUTCDate(), 8);
+  return reset > now ? reset : reset + 24 * 3600_000;
+}
+
+/** When a 429 means a quota is used up: daily → until the reset; unnamed quota → 15 min; per-minute → null (just wait). */
+function quotaBackAt(e: unknown): number | null {
+  if (!(e instanceof ProviderError) || e.status !== 429) return null;
+  if (/PerDay/i.test(e.message)) return nextQuotaReset();
+  if (/PerMinute/i.test(e.message)) return null;
+  return /quota/i.test(e.message) ? Date.now() + 15 * 60_000 : null;
+}
+
+const clock = (ms: number) => new Date(ms).toLocaleTimeString([], { hour: "2-digit", minute: "2-digit" });
+
+function allUsedUp(models: string[], lastError: unknown): ProviderError {
+  const back = Math.min(...models.map(m => usedUp.get(m) ?? Date.now()));
+  return new ProviderError(`Gemini's free limit is used up on every model Wonderboy may use for judging (${models.join(", ")}). `
+    + `It is back around ${clock(back)} (daily limits reset at midnight Pacific time). Press Resume then: finished work is kept. `
+    + `To remove the limit, enable billing for your Gemini API key in AI Studio (Flash is cheap; set a budget cap).`
+    + `${lastError instanceof Error ? ` Last answer: ${lastError.message.slice(0, 300)}` : ""}`, 429);
+}
+
+/**
+ * Judging on Gemini: the main model, then other full Flash models, round after round (never "lite").
+ * A model whose free quota is used up is skipped (until its reset) instead of being retried.
+ */
 async function judgeChat(p: LlmProvider, req: LlmRequest): Promise<{ text: string; provider: string }> {
   const info = p.info();
   const models = judgeModels(info.model);
+  const available = () => models.filter(m => (usedUp.get(m) ?? 0) <= Date.now());
   let lastError: unknown;
   for (let round = 0; round <= JUDGE_ROUND_WAITS_S.length; round++) {
-    for (const [k, model] of models.entries()) {
+    const list = available();
+    if (!list.length) throw allUsedUp(models, lastError);
+    for (const [k, model] of list.entries()) {
       try {
         const text = await p.chat(req, model === info.model ? undefined : model);
         return { text, provider: `${info.label} · ${model}${model === info.model ? "" : " (main model busy)"}` };
       } catch (e) {
         if (req.signal?.aborted) throw cancelled();
         lastError = e;
+        const back = quotaBackAt(e);
+        if (back) {
+          usedUp.set(model, back);
+          req.onRetry?.(`${model}: free limit used up (back around ${clock(back)}); skipping it${k < list.length - 1 ? `, trying ${list[k + 1]}` : ""}…`);
+          continue;
+        }
         if (!isTransient(e)) throw e;
-        if (k < models.length - 1) req.onRetry?.(`${model} is busy; trying ${models[k + 1]}…`);
+        if (k < list.length - 1) req.onRetry?.(`${model} is busy; trying ${list[k + 1]}…`);
       }
     }
+    if (!available().length) throw allUsedUp(models, lastError);
     if (round === JUDGE_ROUND_WAITS_S.length) break;
     const wait = JUDGE_ROUND_WAITS_S[round];
     req.onRetry?.(`All ${models.length} Gemini models are busy; trying again in ${wait} s (round ${round + 2} of ${JUDGE_ROUND_WAITS_S.length + 1})…`);

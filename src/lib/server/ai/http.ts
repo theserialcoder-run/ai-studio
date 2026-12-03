@@ -77,7 +77,13 @@ export async function fetchOrThrow(provider: string, url: string, init: RequestI
   } catch (e) {
     throw new ProviderError(`Could not reach ${provider}: ${e instanceof Error ? e.message : String(e)}`, 502);
   }
-  if (!res.ok) throw explainHttpError(provider, res.status, errorDetail(await res.text().catch(() => "")));
+  if (!res.ok) {
+    const body = await res.text().catch(() => "");
+    // Gemini's 429 names the exhausted quota (e.g. "GenerateRequestsPerDayPerProjectPerModel-FreeTier") only in
+    // its details: put it first so callers can tell a daily limit from a per-minute one.
+    const quotas = res.status === 429 ? [...new Set([...body.matchAll(/"quotaId"\s*:\s*"([A-Za-z0-9_-]{1,120})"/g)].map(m => m[1]))] : [];
+    throw explainHttpError(provider, res.status, `${quotas.length ? `[quota: ${quotas.join(", ")}] ` : ""}${errorDetail(body)}`);
+  }
   return res;
 }
 

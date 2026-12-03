@@ -158,6 +158,8 @@ export interface StoryJob {
   recheckClips?: boolean;
   /** check: ids of the lines this check (and the interrupted checks it resumed) rated, so Resume skips only those. */
   checkedIds?: ID[];
+  /** check: true = every line; false = only lines without a rating (absent on older jobs, which checked every line). */
+  recheckAll?: boolean;
   /** restock / imagine: also replace lines rated loose (not only poor). */
   includeLoose?: boolean;
   /** imagine: the image provider and the look every picture shares. */
