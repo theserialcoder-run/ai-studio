@@ -113,8 +113,14 @@ export function activeLlm(): LlmProvider | null {
 // Busy or rate-limited providers (Gemini's free tier often answers 503 "high demand") are
 // retried a few times. Text calls are free-tier/cheap; paid image/video jobs are never retried.
 const RETRY_WAITS_S = [5, 15, 40];
-/** Judging calls wait up to ~6 minutes for the main model rather than use the fallback. */
-const JUDGE_WAITS_S = [5, 15, 40, 90, 180];
+/**
+ * Judging calls never use the "lite" fallback (it rated every clip "good"). When the main model is busy they
+ * rotate through other full Flash models (busy spells usually hit one model at a time), in rounds with
+ * growing pauses: ~5 minutes in all before giving up.
+ */
+const JUDGE_ROUND_WAITS_S = [10, 30, 60, 120];
+const judgeModels = (main: string) => [main, ...(env("GEMINI_JUDGE_MODELS") || "gemini-3.7-flash,gemini-3.6-flash,gemini-3.5-flash")
+  .split(",").map(m => m.trim()).filter(m => /^[a-z0-9.-]+$/.test(m) && m !== main && !/lite/.test(m))];
 const isTransient = (e: unknown) => e instanceof ProviderError && (e.status === 502 || e.status === 429);
 const cancelled = () => new ProviderError("Cancelled.", 499);
 const sleep = (ms: number, signal?: AbortSignal) => new Promise<void>((resolve, reject) => {
@@ -128,8 +134,9 @@ export async function chat(req: LlmRequest): Promise<{ text: string; provider: s
   const p = activeLlm();
   if (!p) throw new ProviderError("No text AI provider is configured. Add GEMINI_API_KEY (free tier) to .env.local and restart — see docs/PROVIDERS.md.", 400);
   const info = p.info();
+  if (req.judge && info.id === "gemini") return judgeChat(p, req);
   let lastError: unknown;
-  const waits = req.judge ? JUDGE_WAITS_S : RETRY_WAITS_S;
+  const waits = RETRY_WAITS_S;
   for (let attempt = 0; attempt <= waits.length; attempt++) {
     try {
       return { text: await p.chat(req), provider: `${info.label} · ${info.model}` };
@@ -138,7 +145,7 @@ export async function chat(req: LlmRequest): Promise<{ text: string; provider: s
       lastError = e;
       if (!isTransient(e) || attempt === waits.length) break;
       const wait = waits[attempt];
-      req.onRetry?.(`${info.label} is busy; trying again in ${wait} s (attempt ${attempt + 2} of ${waits.length + 1})${req.judge ? "; clip judging waits for the main model" : ""}…`);
+      req.onRetry?.(`${info.label} is busy; trying again in ${wait} s (attempt ${attempt + 2} of ${waits.length + 1})…`);
       await sleep(wait * 1000, req.signal);
     }
   }
@@ -151,7 +158,32 @@ export async function chat(req: LlmRequest): Promise<{ text: string; provider: s
     } catch { if (req.signal?.aborted) throw cancelled(); /* else report the original error */ }
   }
   if (isTransient(lastError)) {
-    throw new ProviderError(`${(lastError as Error).message} Wonderboy retried ${waits.length} times${req.judge ? " (clip judging never uses the lighter fallback model, it rates everything as good)" : ""}. Wait a few minutes and press the button again: finished work is kept.`, (lastError as ProviderError).status);
+    throw new ProviderError(`${(lastError as Error).message} Wonderboy retried ${waits.length} times. Wait a few minutes and press the button again: finished work is kept.`, (lastError as ProviderError).status);
   }
   throw lastError;
+}
+
+/** Judging on Gemini: the main model, then other full Flash models, round after round (never "lite"). */
+async function judgeChat(p: LlmProvider, req: LlmRequest): Promise<{ text: string; provider: string }> {
+  const info = p.info();
+  const models = judgeModels(info.model);
+  let lastError: unknown;
+  for (let round = 0; round <= JUDGE_ROUND_WAITS_S.length; round++) {
+    for (const [k, model] of models.entries()) {
+      try {
+        const text = await p.chat(req, model === info.model ? undefined : model);
+        return { text, provider: `${info.label} · ${model}${model === info.model ? "" : " (main model busy)"}` };
+      } catch (e) {
+        if (req.signal?.aborted) throw cancelled();
+        lastError = e;
+        if (!isTransient(e)) throw e;
+        if (k < models.length - 1) req.onRetry?.(`${model} is busy; trying ${models[k + 1]}…`);
+      }
+    }
+    if (round === JUDGE_ROUND_WAITS_S.length) break;
+    const wait = JUDGE_ROUND_WAITS_S[round];
+    req.onRetry?.(`All ${models.length} Gemini models are busy; trying again in ${wait} s (round ${round + 2} of ${JUDGE_ROUND_WAITS_S.length + 1})…`);
+    await sleep(wait * 1000, req.signal);
+  }
+  throw new ProviderError(`${(lastError as Error).message} Wonderboy tried ${models.join(", ")} for about 5 minutes (judging never uses the "lite" models: they rate everything as good). Wait a while and press Resume: finished work is kept.`, (lastError as ProviderError).status);
 }
