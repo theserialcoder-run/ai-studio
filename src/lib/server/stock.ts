@@ -445,11 +445,12 @@ For each numbered line write "query": 3–6 plain English words to search a stoc
 - Show the line's subject: e.g. a line about texting → "young man anxiously texting on phone"; about a waiter → "waiter serving food in restaurant".
 - Lines addressed to "you" show an ordinary young adult in an everyday place; keep that person type consistent across lines.
 - Abstract lines (thoughts, the brain, emotions) → a concrete visual that stock sites have: "man overthinking at night in bed", "brain illustration animation", "person facepalm embarrassed".
+- Read idioms by their meaning, never word by word: "drop a slightly too honest joke in the group chat" → "young man laughing while texting group chat", not anything about dropping; "regret being born" → "man cringing embarrassed at phone".
 - No brands, celebrities, films or TV shows. Vary neighbouring queries.
 Return JSON only: {"lines":[{"line":<number>,"query":"…"}]}`;
 
 const RESTOCK_PICK_SYSTEM = `You choose stock footage for lines of a narrated video. For each LINE you see thumbnails of candidate clips lettered A, B, C, D.
-Pick the candidate whose picture best shows what the line is about (its subject, action or situation). Avoid text overlays, logos, and anything that contradicts the line.
+Pick the candidate whose picture best shows what the line is about (its subject, action or situation). Read idioms by meaning ("drop a joke" = tell a joke), and never pick a clip that matches a word literally but shows a different activity. Avoid text overlays, logos, and anything that contradicts the line.
 Return JSON only: {"lines":[{"line":<number>,"pick":"A"}]}`;
 
 export interface RestockResult { lines: StoryCutLine[]; segments: StoryCutSegment[]; assets: Asset[]; notes: string }
@@ -474,7 +475,7 @@ export async function restockLines(projectId: string, cut: StoryCut, lineIds: st
     progress(`Writing stock searches for ${targets.length} line${targets.length === 1 ? "" : "s"}…`);
     try {
       const r = await chat({
-        system: RESTOCK_QUERY_SYSTEM, json: true, maxTokens: 2048, onRetry: progress, signal,
+        system: RESTOCK_QUERY_SYSTEM, json: true, maxTokens: 2048, onRetry: progress, signal, judge: true,
         messages: [{ role: "user", content: `SCRIPT:\n${cut.script.trim().slice(0, 15000)}\n\nLINES THAT NEED STOCK FOOTAGE:\n${targets.map((l, i) => `${i + 1}. ${l.text.trim()}`).join("\n")}` }],
       });
       const rows = parseJsonObject(r.text).lines;
@@ -505,7 +506,7 @@ export async function restockLines(projectId: string, cut: StoryCut, lineIds: st
         const images: { mimeType: string; data: string }[] = [];
         for (const o of options) images.push({ mimeType: "image/jpeg", data: (await fs.readFile(path.join(framesDir(projectId), o.thumb))).toString("base64") });
         const r = await chat({
-          system: RESTOCK_PICK_SYSTEM, json: true, maxTokens: 256, onRetry: progress, signal,
+          system: RESTOCK_PICK_SYSTEM, json: true, maxTokens: 256, onRetry: progress, signal, judge: true,
           messages: [{ role: "user", content: `The images below are in order: ${options.map((_, k) => `image ${k + 1} = ${String.fromCharCode(65 + k)}`).join(", ")}.\nLINE 1: "${line.text.trim()}"`, images }],
         });
         const rows = parseJsonObject(r.text).lines;

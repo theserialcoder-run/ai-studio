@@ -13,6 +13,8 @@ import { fileKind, type AudioCueKind } from "../audioMatch";
 import { ProviderError, throwIfAborted } from "./ai/http";
 import { activeLlm, chat } from "./ai/llm";
 import { planSearches, searchFootage } from "./footage";
+import { imagineLines, requireStoryImageProvider } from "./imagine";
+import { youtubeClipsForLines } from "./youtubeClips";
 import { fetchStock, restockLines, runStockSearch, searchStock, secondsFor, stockConfigured } from "./stock";
 import { detectScenes, extractFrame, extractFreezeFrame, extractFramesEvery, mediaTools, probe, probeAudioDuration, renderParts, type Probe, type RenderPart } from "./media";
 import { processState } from "./processState";
@@ -118,9 +120,9 @@ async function loadCut(projectId: string, cutId: string): Promise<StoryCut> {
 }
 
 /** Validates and queues a background job. */
-export async function startStoryJob(projectId: string, body: { kind?: unknown; cutId?: unknown; overwrite?: unknown; sensitivity?: unknown; rescan?: unknown; resume?: unknown; youtube?: unknown; archive?: unknown; ccOnly?: unknown; skipVoice?: unknown; aiEdit?: unknown; analyzeAudio?: unknown; editPrompt?: unknown; musicChoice?: unknown; musicCandidates?: unknown; retrySourceJobId?: unknown; recheckClips?: unknown; lineIds?: unknown; includeLoose?: unknown }): Promise<StoryJob> {
+export async function startStoryJob(projectId: string, body: { kind?: unknown; cutId?: unknown; overwrite?: unknown; sensitivity?: unknown; rescan?: unknown; resume?: unknown; youtube?: unknown; archive?: unknown; ccOnly?: unknown; skipVoice?: unknown; aiEdit?: unknown; analyzeAudio?: unknown; editPrompt?: unknown; musicChoice?: unknown; musicCandidates?: unknown; retrySourceJobId?: unknown; recheckClips?: unknown; lineIds?: unknown; includeLoose?: unknown; imageProvider?: unknown; imageStyle?: unknown; approvedPaid?: unknown }): Promise<StoryJob> {
   const kind = body.kind as StoryJobKind;
-  if (!["detect", "describe", "render", "auto", "stock", "check", "kdenlive", "footage-search", "restock"].includes(kind)) bad("kind must be detect, describe, render, auto, stock, check, kdenlive, footage-search or restock.");
+  if (!["detect", "describe", "render", "auto", "stock", "check", "kdenlive", "footage-search", "restock", "imagine", "ytclips"].includes(kind)) bad("kind must be detect, describe, render, auto, stock, check, kdenlive, footage-search, restock, imagine or ytclips.");
   const cut = await loadCut(projectId, String(body.cutId ?? ""));
   if (kind !== "describe" && kind !== "stock" && kind !== "footage-search" && kind !== "restock") { const t = await mediaTools(); if (!t.ok) bad(t.error!); }
   if (kind === "footage-search" && body.youtube === false && body.archive !== true) bad("Choose YouTube and/or the Internet Archive.");
@@ -138,12 +140,21 @@ export async function startStoryJob(projectId: string, body: { kind?: unknown; c
     if (!cut.lines.some(l => l.sceneId && l.text.trim())) bad("No line has a clip to check yet. Find clips for your script first.");
     if (!activeLlm()) bad("Checking clips needs the AI. Set GEMINI_API_KEY in .env.local (free at aistudio.google.com), then restart Wonderboy.");
   }
-  // restock: lines rated poor (and loose if asked), or the lines the user chose.
-  const includeLoose = kind === "restock" && body.includeLoose === true;
+  // restock / imagine: lines rated poor (and loose if asked), or the lines the user chose.
+  const weakLineJob = kind === "restock" || kind === "imagine" || kind === "ytclips";
+  const includeLoose = weakLineJob && body.includeLoose === true;
   let restockIds: ID[] = [];
-  if (kind === "restock") {
-    if (cut.mode !== "script") bad("Stock clips for weak lines work in script mode.");
-    if (!stockConfigured()) bad("Stock clips need a free Pixabay API key: sign up at pixabay.com, copy your key from pixabay.com/api/docs, add PIXABAY_API_KEY=… to .env.local, then restart Wonderboy.");
+  const imageProviderId = kind === "imagine" && typeof body.imageProvider === "string" ? body.imageProvider : "";
+  const imageStyle = kind === "imagine" && typeof body.imageStyle === "string" ? body.imageStyle.trim().slice(0, 500) : "";
+  if (kind === "imagine") {
+    if (cut.mode !== "script") bad("AI pictures for weak lines work in script mode.");
+    const { info } = requireStoryImageProvider(imageProviderId);
+    // Paid models only start after the user saw the price and confirmed.
+    if (info.billing === "paid" && body.approvedPaid !== true) bad(`${info.label} is paid (${info.costNote}). Confirm the price to continue.`);
+  }
+  if (weakLineJob) {
+    if (cut.mode !== "script") bad("Replacing weak clips works in script mode.");
+    if (kind === "restock" && !stockConfigured()) bad("Stock clips need a free Pixabay API key: sign up at pixabay.com, copy your key from pixabay.com/api/docs, add PIXABAY_API_KEY=… to .env.local, then restart Wonderboy.");
     const chosen = Array.isArray(body.lineIds) ? new Set(body.lineIds.filter((x): x is string => typeof x === "string")) : null;
     restockIds = cut.lines.filter(l => l.text.trim() && (chosen ? chosen.has(l.id) : l.fit === "poor" || (includeLoose && l.fit === "loose"))).map(l => l.id);
     if (!restockIds.length) bad(chosen ? "Choose at least one line." : `No line is rated poor${includeLoose ? " or loose" : ""}. Run “Check clips with AI” first (ratings are strict now).`);
@@ -163,7 +174,15 @@ export async function startStoryJob(projectId: string, body: { kind?: unknown; c
       .filter(j => j.kind === "kdenlive" && j.cutId === cut.id && j.blueprintDraft).map(j => j.blueprintDraft!).slice(0, 20)
     : [];
   let reusedReview: { lines: StoryCutLine[]; notes: string } | undefined;
-  if (body.retrySourceJobId !== undefined) {
+  // Resuming a check: the line ids the interrupted check (and the checks it resumed) finished.
+  let resumeDone: ID[] | undefined;
+  if (kind === "check" && body.retrySourceJobId !== undefined) {
+    const previous = typeof body.retrySourceJobId === "string"
+      ? (await readSideFile<StoryJob[]>(projectId, "storycuts", [])).find(j => j.id === body.retrySourceJobId && j.kind === "check" && j.cutId === cut.id)
+      : undefined;
+    if (!previous) bad("The interrupted check is no longer available. Press “Check clips with AI” to check every clip again.");
+    resumeDone = previous!.checkedIds ?? [];
+  } else if (body.retrySourceJobId !== undefined) {
     if (kind !== "kdenlive" || !aiEdit || typeof body.retrySourceJobId !== "string" || !isValidId(body.retrySourceJobId)) {
       bad("A previous AI Kdenlive job can only be reused for an AI Kdenlive retry.");
     }
@@ -227,6 +246,8 @@ export async function startStoryJob(projectId: string, body: { kind?: unknown; c
     ...(kind === "kdenlive" ? { skipVoice, aiEdit, ...(aiEdit ? { analyzeAudio, editPrompt, musicChoice, ...(musicChoice === "selected" ? { musicCandidates } : {}) } : {}) } : {}),
     ...(kind === "kdenlive" && aiEdit && body.recheckClips === true ? { recheckClips: true } : {}),
     ...(includeLoose ? { includeLoose } : {}),
+    ...(kind === "imagine" ? { imageProvider: imageProviderId, imageStyle } : {}),
+    ...(kind === "ytclips" ? { ccOnly: body.ccOnly === true } : {}),
   };
   await updateSideFile<StoryJob[]>(projectId, "storycuts", [], cur => [job, ...cur].slice(0, MAX_RECORDS));
   active.set(job.id, "");
@@ -248,7 +269,7 @@ export async function startStoryJob(projectId: string, body: { kind?: unknown; c
       if (kind === "describe") await runDescribe(projectId, fresh, job, overwrite, progress, controller.signal);
       if (kind === "render") await runRender(projectId, fresh, job, progress, controller.signal);
       if (kind === "kdenlive") await runKdenlive(projectId, fresh, job, progress, controller.signal, skipVoice, reusedReview, savedDrafts);
-      if (kind === "check") await runCheck(projectId, fresh, job, resume, progress, controller.signal);
+      if (kind === "check") await runCheck(projectId, fresh, job, resume, resumeDone, progress, controller.signal);
       if (kind === "auto") await runAuto(projectId, fresh, job, sensitivity, rescan, progress, controller.signal);
       if (kind === "footage-search") {
         await runFootageSearch(projectId, fresh, job, {
@@ -259,6 +280,16 @@ export async function startStoryJob(projectId: string, body: { kind?: unknown; c
       }
       if (kind === "restock") {
         const r = await restockLines(projectId, fresh, restockIds, progress, part => patch(projectId, job.id, { lines: part.lines, segments: part.segments, assets: part.assets, notes: part.notes }), controller.signal);
+        throwIfAborted(controller.signal);
+        await patch(projectId, job.id, { status: "succeeded", lines: r.lines, segments: r.segments, assets: r.assets, notes: r.notes, finishedAt: nowIso() });
+      }
+      if (kind === "ytclips") {
+        const r = await youtubeClipsForLines(projectId, fresh, restockIds, body.ccOnly === true, progress, part => patch(projectId, job.id, { lines: part.lines, segments: part.segments, assets: part.assets, notes: part.notes }), controller.signal);
+        throwIfAborted(controller.signal);
+        await patch(projectId, job.id, { status: "succeeded", lines: r.lines, segments: r.segments, assets: r.assets, notes: r.notes, finishedAt: nowIso() });
+      }
+      if (kind === "imagine") {
+        const r = await imagineLines(projectId, fresh, restockIds, imageProviderId, imageStyle, progress, part => patch(projectId, job.id, { lines: part.lines, segments: part.segments, assets: part.assets, notes: part.notes }), controller.signal);
         throwIfAborted(controller.signal);
         await patch(projectId, job.id, { status: "succeeded", lines: r.lines, segments: r.segments, assets: r.assets, notes: r.notes, finishedAt: nowIso() });
       }
@@ -763,34 +794,40 @@ const CHECK_MAX_FRAMES = 6;
 const CHECK_SYSTEM = `You are a film editor choosing the exact shot for each line of a narrated video.
 For each LINE you see still frames from up to ${CHECK_CANDIDATES} candidate clips, lettered A, B, C. Each frame is labelled with its time in seconds from the clip's start.
 For each line:
-- "pick": the candidate whose pictures best show what the line says or feels (the action, reaction, emotion, setting or mood). A literal match is best; a clear emotional match is fine.
+- "subject": first, in 3–8 words, what the line is about and what a viewer should see. Read idioms and figures of speech by their meaning, never word by word: "drop a joke" = telling a joke (in a chat), "your brain attacks you" = anxious overthinking, "regret being born" = intense embarrassment.
+- "shows": then, in 5–12 words, what the picked candidate's frames visibly show (people, action, objects, place). Describe the pictures, not the line.
+- "pick": the candidate whose pictures best show the subject (the action, reaction, emotion, setting or mood). A literal match is best; a clear emotional match is fine.
 - "rank": all shown candidate letters from best to worst, so a candidate already assigned elsewhere can be skipped without losing the next-best choice.
 - "start": the time in seconds where the best moment begins. The narrator needs the stated number of seconds, so the piece shown runs from start to start + that length.
 - "fit", rated strictly against the line's subject (what or who the line is about, e.g. a phone, a waiter, a person lying in bed, a brain):
   "good" = that subject or action is clearly visible;
   "loose" = the subject isn't shown, but the setting, action or emotion clearly matches (e.g. a worried face for a line about worrying);
   "poor" = the subject isn't shown and the pictures are unrelated, generic or contradict the line (e.g. random people laughing, talking or posing for a line about texting). Being the best of weak candidates does not make a clip good.
+  A different activity with a shared word is "poor", not a match: reading a book or a passport for "reading messages", taking clothes off for "dropping a joke", police for "walking down the street". Compare "subject" with "shows": if they describe different things, the fit is "poor".
   Viewers notice when pictures don't match the words, so don't round up: if unsure between two ratings, give the lower one.
 Judge only what is visible. Never identify real people, actors or films.
-Return JSON only: {"lines":[{"line":<number>,"pick":"A","rank":["A","B","C"],"start":<seconds>,"fit":"good"}]}`;
+Return JSON only, with the fields in this order: {"lines":[{"line":<number>,"subject":"…","shows":"…","pick":"A","rank":["A","B","C"],"start":<seconds>,"fit":"poor"}]}`;
 
 /**
  * Looks at real frames of each line's chosen scene and its alternatives (same video when mixing, so the
  * spread stays even), lets the AI pick the best one and the second where the moment starts, and rates the fit.
  * Keeps what was checked if the AI stops part-way.
  */
-async function checkClips(projectId: string, cut: StoryCut, input: StoryCutLine[], progress: (m: string) => void, onBatch?: (lines: StoryCutLine[]) => Promise<void>, onlyUnchecked = false, signal?: AbortSignal, editPrompt = "", includeAllOptions = false): Promise<{ lines: StoryCutLine[]; notes: string }> {
+/** `skip`: true = lines that have a rating; a set = those line ids (already done by an interrupted check). */
+async function checkClips(projectId: string, cut: StoryCut, input: StoryCutLine[], progress: (m: string) => void, onBatch?: (lines: StoryCutLine[], checkedIds: ID[]) => Promise<void>, skip: boolean | Set<ID> = false, signal?: AbortSignal, editPrompt = "", includeAllOptions = false): Promise<{ lines: StoryCutLine[]; notes: string; checkedIds: ID[] }> {
   const lines = input.map(l => ({ ...l, options: [...l.options] }));
   const segById = new Map(cut.segments.map(s => [s.id, s]));
-  const todo = lines.filter(l => l.sceneId && segById.has(l.sceneId) && l.text.trim() && (!onlyUnchecked || !l.fit));
+  const skipped = (l: StoryCutLine) => skip === true ? !!l.fit : skip instanceof Set && skip.has(l.id);
+  const todo = lines.filter(l => l.sceneId && segById.has(l.sceneId) && l.text.trim() && !skipped(l));
+  const checkedIds: ID[] = skip instanceof Set ? [...skip] : [];
   if (!todo.length) bad("No line has a clip to check yet. Find clips for your script first.");
   const mix = mixing(cut);
-  const files = new Map<ID, string>();
+  const files = new Map<ID, { path: string; still: boolean }>();
   const fileFor = async (assetId: ID) => {
     if (!files.has(assetId)) {
       const f = await findFile(projectId, assetId);
       if (!f) bad("A footage file is missing from the project.");
-      files.set(assetId, f!.filePath);
+      files.set(assetId, { path: f!.filePath, still: f!.mimeType.startsWith("image/") });
     }
     return files.get(assetId)!;
   };
@@ -817,7 +854,12 @@ async function checkClips(projectId: string, cut: StoryCut, input: StoryCutLine[
           throwIfAborted(signal);
           const len = segmentLength(s);
           const count = Math.min(CHECK_MAX_FRAMES, Math.max(2, Math.round(len / CHECK_STEP)));
-          const frames = await extractFramesEvery(await fileFor(s.assetId), s.start, len, count, dir, `${b}-${k}-${c}`, signal);
+          const src = await fileFor(s.assetId);
+          // A picture (AI or stock photo) is one frame: its thumbnail.
+          const thumb = src.still && s.frames[0] ? framePath(projectId, s.frames[0]) : null;
+          const frames = src.still
+            ? (thumb && existsSync(thumb) ? [{ path: thumb, time: 0 }] : [])
+            : await extractFramesEvery(src.path, s.start, len, count, dir, `${b}-${k}-${c}`, signal);
           const first = images.length + 1;
           for (const fr of frames) images.push({ mimeType: "image/jpeg", data: (await fs.readFile(fr.path)).toString("base64") });
           text.push(`  ${String.fromCharCode(65 + c)} (clip ${len.toFixed(1)} s long): ${frames.map((fr, i) => `image ${first + i} at ${fr.time.toFixed(1)} s`).join(", ") || "no frames"}`);
@@ -825,11 +867,11 @@ async function checkClips(projectId: string, cut: StoryCut, input: StoryCutLine[
       }
       const direction = editPrompt.trim() ? `\nEDITOR'S DIRECTION (use this to guide the visual choice, while still selecting only among the shown clips):\n${editPrompt.trim()}\n` : "";
       const r = await chat({
-        system: CHECK_SYSTEM, json: true, maxTokens: 1024, onRetry: progress, signal,
+        system: CHECK_SYSTEM, json: true, maxTokens: 2048, onRetry: progress, signal, judge: true,
         messages: [{ role: "user", content: `The images below are in order.${direction}\n${text.join("\n")}\n\nAnswer for lines 1–${batch.length}.`, images }],
       });
       const data = parseJsonObject(r.text);
-      const answers = Array.isArray(data.lines) ? data.lines as { line?: unknown; pick?: unknown; rank?: unknown; start?: unknown; fit?: unknown }[] : [];
+      const answers = Array.isArray(data.lines) ? data.lines as { line?: unknown; pick?: unknown; rank?: unknown; start?: unknown; fit?: unknown; subject?: unknown; shows?: unknown }[] : [];
       const answeredIds = new Set(answers.flatMap(a => {
         const line = batch[sceneNumber(a.line) - 1];
         return line ? [line.id] : [];
@@ -855,10 +897,17 @@ async function checkClips(projectId: string, cut: StoryCut, input: StoryCutLine[
         }
         l.offset = linePiece(isFinite(start) ? start : 0, segmentLength(s), l.text, cut.voice.speed).from;
         l.fit = a.fit === "good" || a.fit === "loose" || a.fit === "poor" ? a.fit : "";
+        const subject = typeof a.subject === "string" ? a.subject.trim().slice(0, 120) : "";
+        const shows = typeof a.shows === "string" ? a.shows.trim().slice(0, 160) : "";
+        // A "good" without saying what the clip shows wasn't really looked at: count it as loose.
+        if (l.fit === "good" && !shows) l.fit = "loose";
+        if (l.fit && (subject || shows)) l.fitNote = `Line: ${subject || "?"} · Clip: ${shows || "?"}`;
+        else delete l.fitNote;
         if (l.fit) fits[l.fit]++;
         checked++;
+        checkedIds.push(l.id);
       }
-      await onBatch?.(lines);
+      await onBatch?.(lines, checkedIds);
     }
   } catch (e) {
     if (signal?.aborted) throw e;
@@ -869,21 +918,27 @@ async function checkClips(projectId: string, cut: StoryCut, input: StoryCutLine[
   }
   return {
     lines,
+    checkedIds,
     notes: `Looked at the frames of ${checked} clips: ${fits.good} fit well, ${fits.loose} loosely, ${fits.poor} poorly${fits.poor ? " (marked “poor fit”: choose another scene for those)" : ""}.`
       + `${switched ? ` Switched ${switched} to a better suggestion.` : ""} Each clip now starts at its best moment.${stopped}`,
   };
 }
 
-/** `resume`: only the lines not checked yet (after an interrupted run). */
-async function runCheck(projectId: string, cut: StoryCut, job: StoryJob, resume: boolean, progress: (m: string) => void, signal: AbortSignal) {
+/**
+ * `resume`: continue an interrupted check. With `done` (the line ids the interrupted check finished) only the
+ * others are checked again, even if they carry older ratings; without it, only lines that have no rating.
+ */
+async function runCheck(projectId: string, cut: StoryCut, job: StoryJob, resume: boolean, done: ID[] | undefined, progress: (m: string) => void, signal: AbortSignal) {
   throwIfAborted(signal);
-  if (resume && cut.lines.every(l => l.fit || !l.sceneId || !l.text.trim())) {
+  const skip: boolean | Set<ID> = resume ? (done ? new Set(done) : true) : false;
+  const open = cut.lines.filter(l => l.sceneId && l.text.trim() && !(skip === true ? l.fit : skip instanceof Set && skip.has(l.id)));
+  if (resume && !open.length) {
     await patch(projectId, job.id, { status: "succeeded", notes: "Every clip was already checked.", finishedAt: nowIso() });
     return;
   }
-  const r = await checkClips(projectId, cut, cut.lines, progress, l => patch(projectId, job.id, { lines: l }), resume, signal);
+  const r = await checkClips(projectId, cut, cut.lines, progress, (l, ids) => patch(projectId, job.id, { lines: l, checkedIds: ids }), skip, signal);
   throwIfAborted(signal);
-  await patch(projectId, job.id, { status: "succeeded", lines: r.lines, notes: r.notes, finishedAt: nowIso() });
+  await patch(projectId, job.id, { status: "succeeded", lines: r.lines, checkedIds: r.checkedIds, notes: r.notes, finishedAt: nowIso() });
 }
 
 /* ----------------------------------------------------------- stock mode */
@@ -922,8 +977,8 @@ export async function stockSearchLine(projectId: string, body: { cutId?: unknown
 async function scanPlan(projectId: string, cut: StoryCut, rescan: boolean, signal?: AbortSignal): Promise<{ all: boolean; missing: StoryCut["sources"]; dropped: StoryCutSegment[] }> {
   if (rescan || !cut.segments.length) return { all: true, missing: [], dropped: [] };
   const sourceIds = new Set(cut.sources.map(s => s.assetId));
-  // Scenes of removed source videos are dropped; stock clips added for weak lines stay.
-  const stockIds = new Set((await readProject(projectId)).assets.filter(a => a.tags.includes("stock")).map(a => a.id));
+  // Scenes of removed source videos are dropped; stock clips, AI pictures and YouTube clips added for weak lines stay.
+  const stockIds = new Set((await readProject(projectId)).assets.filter(a => ["stock", "ai-image", "online-clip"].some(t => a.tags.includes(t))).map(a => a.id));
   const dropped = cut.segments.filter(s => !sourceIds.has(s.assetId) && !stockIds.has(s.assetId));
   const keyOf = async (src: StoryCut["sources"][number]) => {
     const f = await findFile(projectId, src.assetId);

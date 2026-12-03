@@ -350,3 +350,83 @@ export async function downloadArchive(identifier: string, maxHeight: number, out
     duration: Number(file.length) || 0, license: /publicdomain/i.test(lic) ? "public domain" : /creativecommons/i.test(lic) ? "creative commons" : "",
   };
 }
+
+/* ------------------------------------------- storyboards + short sections */
+
+export interface Storyboard {
+  /** Sheets in time order; each holds rows × columns thumbnails, one every 1/fps seconds. */
+  sheets: string[];
+  width: number; // one thumbnail
+  height: number;
+  rows: number;
+  columns: number;
+  fps: number;
+}
+
+export interface VideoInfo {
+  id: string;
+  url: string;
+  title: string;
+  author: string;
+  duration: number;
+  license: string; // "" = YouTube's standard licence
+  storyboard: Storyboard | null;
+}
+
+/** Metadata + the storyboard (YouTube's seek-bar thumbnails), so a video can be judged without downloading it. */
+export async function videoInfo(url: string, signal?: AbortSignal): Promise<VideoInfo> {
+  if (!/^https:\/\/www\.youtube\.com\/watch\?v=[A-Za-z0-9_-]{6,20}$/.test(url)) throw new ProviderError("Only YouTube video links are supported here.", 400);
+  const r = await run([...await baseArgs(), "--no-playlist", "-J", "--", url], { timeoutMs: 120_000, signal });
+  if (r.code !== 0) throw explain(r.stderrTail, "Reading the YouTube video");
+  let d: Record<string, unknown>;
+  try { d = JSON.parse(r.stdout) as Record<string, unknown>; } catch { throw new ProviderError("yt-dlp returned something unreadable for the video.", 502); }
+  const formats = Array.isArray(d.formats) ? d.formats as Record<string, unknown>[] : [];
+  // The largest storyboard (sb0 = 160×90 thumbnails on most videos).
+  const sb = formats
+    .filter(f => typeof f.format_id === "string" && /^sb\d+$/.test(f.format_id) && Array.isArray(f.fragments) && Number(f.fps) > 0 && Number(f.rows) > 0 && Number(f.columns) > 0)
+    .sort((a, b) => Number(b.width ?? 0) - Number(a.width ?? 0))[0];
+  const sheets = sb ? (sb.fragments as { url?: unknown }[]).map(f => String(f.url ?? "")).filter(u => /^https:\/\/i\.ytimg\.com\//.test(u)) : [];
+  return {
+    id: String(d.id ?? ""), url: String(d.webpage_url ?? url).slice(0, 2000), title: String(d.title ?? "").slice(0, 300),
+    author: String(d.channel ?? d.uploader ?? "").slice(0, 200), duration: typeof d.duration === "number" ? d.duration : 0,
+    license: typeof d.license === "string" ? d.license : "",
+    storyboard: sb && sheets.length ? { sheets, width: Number(sb.width), height: Number(sb.height), rows: Number(sb.rows), columns: Number(sb.columns), fps: Number(sb.fps) } : null,
+  };
+}
+
+/** Downloads one storyboard sheet (a JPEG from i.ytimg.com). */
+export async function downloadSheet(url: string, dest: string, signal?: AbortSignal): Promise<void> {
+  if (!/^https:\/\/i\.ytimg\.com\//.test(url)) throw new ProviderError("Unexpected storyboard link.", 502);
+  const res = await fetch(url, { signal: signal ? AbortSignal.any([signal, AbortSignal.timeout(30_000)]) : AbortSignal.timeout(30_000) })
+    .catch(() => { throwIfAborted(signal); throw new ProviderError("Could not load YouTube's preview thumbnails.", 502); });
+  if (!res.ok) throw new ProviderError(`YouTube's preview thumbnails answered ${res.status}.`, 502);
+  const buf = Buffer.from(await res.arrayBuffer());
+  if (buf.length > 5_000_000) throw new ProviderError("Storyboard image too large.", 502);
+  await fs.writeFile(dest, buf);
+}
+
+/**
+ * Downloads only `from`–`to` seconds of a video (up to `maxHeight`, H.264/AAC preferred, MP4). Without
+ * re-encoding the piece starts at the keyframe before `from`, so it can begin a second or two early.
+ */
+export async function downloadSection(url: string, from: number, to: number, maxHeight: number, outDir: string, signal?: AbortSignal): Promise<string> {
+  if (!/^https:\/\/www\.youtube\.com\/watch\?v=[A-Za-z0-9_-]{6,20}$/.test(url)) throw new ProviderError("Only YouTube video links are supported here.", 400);
+  await fs.mkdir(outDir, { recursive: true });
+  const marker = "WBDONE ";
+  const h = Math.round(maxHeight);
+  const args = [...await baseArgs(),
+    "--no-playlist", "--no-part", "--no-mtime",
+    "-f", `bv*[height<=${h}][vcodec^=avc1]+ba[ext=m4a]/b[height<=${h}][ext=mp4]/bv*[height<=${h}]+ba/b`, "--merge-output-format", "mp4",
+    "--download-sections", `*${Math.max(0, from).toFixed(1)}-${Math.max(from + 1, to).toFixed(1)}`,
+    "-o", path.join(outDir, "%(id)s-section.%(ext)s"),
+    "--print", `after_move:${marker}%(filepath)j`,
+    "--", url];
+  let filePath = "";
+  const r = await run(args, {
+    timeoutMs: 10 * 60_000, signal,
+    onLine: line => { if (line.startsWith(marker)) { try { filePath = String(JSON.parse(line.slice(marker.length))); } catch { /* ignore */ } } },
+  });
+  if (r.code !== 0 || !filePath) throw explain(r.stderrTail, "Downloading the clip");
+  if (!existsSync(filePath)) throw new ProviderError("yt-dlp finished but the clip wasn't found.", 500);
+  return filePath;
+}

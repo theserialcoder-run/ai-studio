@@ -171,6 +171,7 @@ export interface StoryCutLine {
   options: ID[]; // script mode: AI-suggested alternative scenes, best first
   offset: number; // script mode: seconds into the chosen scene where the clip starts
   fit: "" | "good" | "loose" | "poor"; // script mode: the AI's check of the clip's frames ("" = not checked)
+  fitNote?: string; // script mode: the judge's reason, "line: … · clip: …" (absent for older checks)
   query: string; // stock mode: what to search for
   stock: StockOption[]; // stock mode: found clips, best first
 }
