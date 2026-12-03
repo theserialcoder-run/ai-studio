@@ -436,3 +436,100 @@ export function secondsFor(text: string, speed: number) {
   return countWords(text) / (2.4 * speed) + 0.5;
 }
 
+
+/* ------------------------------------- stock clips for weak lines (script mode) */
+
+const RESTOCK_QUERY_SYSTEM = `You find free stock footage for some lines of a narrated YouTube video whose own footage doesn't show them.
+You get the whole script (for its topic and tone) and the numbered lines that need a clip.
+For each numbered line write "query": 3–6 plain English words to search a stock-footage site (Pixabay), describing what should be literally visible while the line is spoken.
+- Show the line's subject: e.g. a line about texting → "young man anxiously texting on phone"; about a waiter → "waiter serving food in restaurant".
+- Lines addressed to "you" show an ordinary young adult in an everyday place; keep that person type consistent across lines.
+- Abstract lines (thoughts, the brain, emotions) → a concrete visual that stock sites have: "man overthinking at night in bed", "brain illustration animation", "person facepalm embarrassed".
+- No brands, celebrities, films or TV shows. Vary neighbouring queries.
+Return JSON only: {"lines":[{"line":<number>,"query":"…"}]}`;
+
+const RESTOCK_PICK_SYSTEM = `You choose stock footage for lines of a narrated video. For each LINE you see thumbnails of candidate clips lettered A, B, C, D.
+Pick the candidate whose picture best shows what the line is about (its subject, action or situation). Avoid text overlays, logos, and anything that contradicts the line.
+Return JSON only: {"lines":[{"line":<number>,"pick":"A"}]}`;
+
+export interface RestockResult { lines: StoryCutLine[]; segments: StoryCutSegment[]; assets: Asset[]; notes: string }
+
+/**
+ * Script mode: gives weak lines a free stock clip. For each line the AI writes a search that fits the whole
+ * script, the stock site returns up to 4 options, the vision model picks the thumbnail that shows the line best
+ * (first result without an AI), and only that clip is downloaded. The line's old scene stays as an alternative
+ * and its fit is cleared, so the next clip check compares both. `save` keeps partial results.
+ */
+export async function restockLines(projectId: string, cut: StoryCut, lineIds: string[], progress: (m: string) => void, save: (r: RestockResult) => Promise<void>, signal?: AbortSignal): Promise<RestockResult> {
+  requireProvider();
+  const targets = cut.lines.filter(l => lineIds.includes(l.id) && l.text.trim());
+  const result: RestockResult = { lines: [], segments: [], assets: [], notes: "" };
+  if (!targets.length) return result;
+  const useAi = !!activeLlm();
+
+  // 1. Search words, written for all lines at once so they share one look.
+  const queries = new Map<string, string>(targets.map(l => [l.id, keywords(l.text)]));
+  let queriesBy = "keywords from each line";
+  if (useAi) {
+    progress(`Writing stock searches for ${targets.length} line${targets.length === 1 ? "" : "s"}…`);
+    try {
+      const r = await chat({
+        system: RESTOCK_QUERY_SYSTEM, json: true, maxTokens: 2048, onRetry: progress, signal,
+        messages: [{ role: "user", content: `SCRIPT:\n${cut.script.trim().slice(0, 15000)}\n\nLINES THAT NEED STOCK FOOTAGE:\n${targets.map((l, i) => `${i + 1}. ${l.text.trim()}`).join("\n")}` }],
+      });
+      const rows = parseJsonObject(r.text).lines;
+      for (const row of Array.isArray(rows) ? rows as { line?: unknown; query?: unknown }[] : []) {
+        const target = targets[Number(row.line) - 1];
+        const q = typeof row.query === "string" ? row.query.replace(/[^\p{L}\p{N}\s'-]/gu, " ").replace(/\s+/g, " ").trim().slice(0, 80) : "";
+        if (target && q) queries.set(target.id, q);
+      }
+      queriesBy = r.provider;
+    } catch (e) {
+      if (signal?.aborted) throw e;
+      progress("The AI couldn't write searches; using words from each line instead…");
+    }
+  }
+
+  // 2. Search, let the vision model choose, download.
+  const used = new Set(cut.lines.flatMap(l => l.stock.map(o => o.id)));
+  let missing = 0, aiPicks = 0;
+  for (const [i, line] of targets.entries()) {
+    throwIfAborted(signal);
+    const query = queries.get(line.id) || keywords(line.text);
+    progress(`Line ${i + 1} of ${targets.length}: searching ${stockProviderName()} for “${query}”…`);
+    const options = await searchStock(projectId, query, "video", secondsFor(line.text, cut.voice.speed), used, signal);
+    if (!options.length) { missing++; continue; }
+    let choice = 0;
+    if (useAi && options.length > 1) {
+      try {
+        const images: { mimeType: string; data: string }[] = [];
+        for (const o of options) images.push({ mimeType: "image/jpeg", data: (await fs.readFile(path.join(framesDir(projectId), o.thumb))).toString("base64") });
+        const r = await chat({
+          system: RESTOCK_PICK_SYSTEM, json: true, maxTokens: 256, onRetry: progress, signal,
+          messages: [{ role: "user", content: `The images below are in order: ${options.map((_, k) => `image ${k + 1} = ${String.fromCharCode(65 + k)}`).join(", ")}.\nLINE 1: "${line.text.trim()}"`, images }],
+        });
+        const rows = parseJsonObject(r.text).lines;
+        const pick = Array.isArray(rows) ? (rows[0] as { pick?: unknown } | undefined)?.pick : undefined;
+        const k = typeof pick === "string" ? pick.trim().toUpperCase().charCodeAt(0) - 65 : -1;
+        if (k >= 0 && k < options.length) { choice = k; aiPicks++; }
+      } catch (e) {
+        if (signal?.aborted) throw e; // otherwise keep the site's first result
+      }
+    }
+    progress(`Line ${i + 1} of ${targets.length}: downloading the clip…`);
+    const { asset, segment } = await fetchStock(projectId, options[choice], signal);
+    used.add(options[choice].id);
+    result.assets.push(asset);
+    result.segments.push(segment);
+    result.lines.push({
+      ...line, sceneId: segment.id, offset: 0, fit: "", query,
+      options: [segment.id, ...(line.sceneId ? [line.sceneId] : []), ...line.options.filter(o => o !== line.sceneId)].slice(0, 5),
+      stock: [options[choice], ...options.filter((_, k) => k !== choice)],
+    });
+    result.notes = `${result.lines.length} of ${targets.length} lines done.`;
+    await save(result);
+  }
+  result.notes = `Replaced ${result.lines.length} weak clip${result.lines.length === 1 ? "" : "s"} with free ${stockProviderName()} footage (searches by ${queriesBy}${aiPicks ? `; the AI chose among the thumbnails for ${aiPicks}` : ""}).`
+    + `${missing ? ` ${missing} line${missing === 1 ? "" : "s"} found nothing.` : ""} The old scene stays as an alternative; run “Check clips with AI” to compare them. Stock licence: free for commercial use (credits in each clip's notes).`;
+  return result;
+}

@@ -20,7 +20,7 @@ const SENSITIVITY = [
   { value: 0.3, label: "Normal" },
   { value: 0.45, label: "More scenes" },
 ];
-const KIND_LABEL: Record<StoryJobView["kind"], string> = { detect: "Scene detection", describe: "Scene descriptions", render: "Render", auto: "Analyze footage & match script", stock: "Find stock footage", check: "Check clip matches", kdenlive: "Kdenlive project", "footage-search": "Find online footage" };
+const KIND_LABEL: Record<StoryJobView["kind"], string> = { detect: "Scene detection", describe: "Scene descriptions", render: "Render", auto: "Analyze footage & match script", stock: "Find stock footage", check: "Check clip matches", kdenlive: "Kdenlive project", "footage-search": "Find online footage", restock: "Stock clips for weak lines" };
 
 /** "83", "1:23" or "1:02:03" → seconds; "" → null. */
 function parseTime(text: string): number | null {
@@ -50,15 +50,40 @@ export function StoryCutStudio() {
   const [addId, setAddId] = useState("");
   const [pickLineId, setPickLineId] = useState<ID | null>(null);
   const [rescan, setRescan] = useState(false);
+  const [restockLoose, setRestockLoose] = useState(false);
   const [skipKdenliveVoice, setSkipKdenliveVoice] = useState(false);
-  const [kdenliveEditPrompt, setKdenliveEditPrompt] = useState(`Keep the script order, existing clips, and narration timing. Do not rewrite the narration or download anything.
+  const [kdenliveEditPrompt, setKdenliveEditPrompt] = useState(`Keep the script order and narration timing. Do not rewrite the narration or download anything. Use short crossfades between clips.
 
-Automatically sound-design this ~2:45 video as warm, sarcastic comedy about everyday overthinking ("brain glitch"):
-- MUSIC: Choose a light, playful lo-fi or funky instrumental from my uploaded audio for the opening hook and the three overthinking scenarios (the phone/DM panic, the hallway conversation replay, and the waiter "You too" glitch). Keep it continuous and subtle under the voice (around -26 dB), dipping or cutting briefly only if it sharpens a major punchline. At the final reframe ("your brain isn't trying to torture you—it's just an overprotective bodyguard"), crossfade to a calm, warm instrumental from my uploaded audio (around -24 dB) and fade out cleanly at the end.
-- SOUND EFFECTS: Use as many subtle, non-startling sound effects from my uploaded audio as naturally fit the pacing, scene transitions, and strongest comedic or awkward moments in the script (such as ticking during "thirty seconds of overthinking", digital/phone cues on the texting panic, a tape rewind on "hits replay", or a glitch/bloop on "You too"). Use only my uploaded audio, keep all effects balanced underneath the narration so they never startle or overpower the voice, and leave breathing room instead of forcing an effect onto every line.
-- TEXT & REPORTING: Do not add text overlays unless I ask. Report anything with no suitable match in my uploaded audio rather than forcing a bad match or inventing one.`);
+Sound-design this as warm, sarcastic comedy about everyday overthinking.
+
+MUSIC
+- From the start until "Your brain isn't broken": a light, playful lo-fi or funky instrumental beat, around -26 dB, continuous under the voice.
+- From "Your brain isn't broken" to the end: a calm, warm, soft instrumental, around -24 dB. Crossfade the two tracks over about 3 seconds and fade the calm track out over the last 4 seconds.
+- Use two different tracks.
+
+SOUND EFFECTS (around -20 dB, never louder than the voice; skip any that have no matching file)
+- "thirty seconds of overthinking": clock ticking
+- "on your phone": phone vibration
+- "You hit send": message sent swoosh
+- "regret being born": record scratch
+- "Delivered": message notification
+- "No reply": crickets chirping
+- "And it doesn't stop": whoosh
+- "replays the entire conversation": tape rewind
+- "your brain just attacks you": whoosh
+- "You too": error beep
+- "trip on a flat floor": thud
+- "Nobody cared": crickets chirping
+- "hits play on that moment": tape rewind
+- "Here is the funny truth": shine or magic sparkle
+- "So take a breath": deep breath sigh
+Add a few more only where a joke clearly needs one, and leave breathing room.
+
+TEXT & REPORTING
+Do not add text overlays. Report any sound with no suitable file instead of forcing a bad match.`);
   const [kdenliveMusicChoice, setKdenliveMusicChoice] = useState("auto");
   const [kdenliveAnalyzeAudio, setKdenliveAnalyzeAudio] = useState(true);
+  const [kdenliveRecheckClips, setKdenliveRecheckClips] = useState(false);
   const [kdenliveMusicCandidates, setKdenliveMusicCandidates] = useState<ID[]>([]);
   const [pickMusicCandidates, setPickMusicCandidates] = useState(false);
   const [lineQuery, setLineQuery] = useState<Record<ID, string>>({});
@@ -147,7 +172,7 @@ Automatically sound-design this ~2:45 video as warm, sarcastic comedy about ever
     }
   }
 
-  async function start(kind: StoryJobView["kind"], extra: { overwrite?: boolean; sensitivity?: number; rescan?: boolean; resume?: boolean; youtube?: boolean; archive?: boolean; ccOnly?: boolean; skipVoice?: boolean; aiEdit?: boolean; analyzeAudio?: boolean; editPrompt?: string; musicChoice?: string; musicCandidates?: ID[]; retrySourceJobId?: ID } = {}) {
+  async function start(kind: StoryJobView["kind"], extra: { overwrite?: boolean; sensitivity?: number; rescan?: boolean; resume?: boolean; youtube?: boolean; archive?: boolean; ccOnly?: boolean; skipVoice?: boolean; aiEdit?: boolean; analyzeAudio?: boolean; editPrompt?: string; musicChoice?: string; musicCandidates?: ID[]; retrySourceJobId?: ID; recheckClips?: boolean; lineIds?: ID[]; includeLoose?: boolean } = {}) {
     if (!cut) return;
     setBusy(kind);
     try {
@@ -192,6 +217,7 @@ Automatically sound-design this ~2:45 video as warm, sarcastic comedy about ever
   function resume(j: StoryJobView) {
     if (j.kind === "auto") void (j.lines?.length ? start("check", { resume: true }) : start("auto", { sensitivity }));
     else if (j.kind === "check") void start("check", { resume: true });
+    else if (j.kind === "restock") void start("restock", { includeLoose: j.includeLoose });
     else if (j.kind === "describe") void start("describe", { overwrite: false });
     else if (j.kind === "detect") void start("detect", { sensitivity });
     else if (j.kind === "render") void start("render");
@@ -202,6 +228,7 @@ Automatically sound-design this ~2:45 video as warm, sarcastic comedy about ever
       editPrompt: j.editPrompt,
       musicChoice: j.musicChoice,
       musicCandidates: j.musicCandidates,
+      recheckClips: j.recheckClips,
       ...(j.aiEdit ? { retrySourceJobId: j.id } : {}),
     });
   }
@@ -444,7 +471,7 @@ Automatically sound-design this ~2:45 video as warm, sarcastic comedy about ever
         <div className="scene-cut-text">
           <label>
             <span className="label-row">LINE {i + 1}<span className={`budget${fit}`} title="Speaking time vs. scene length. The video follows the voice; a line longer than its scene runs on past the scene's cut.">{speak.toFixed(1)} s{seg ? ` / ${len.toFixed(1)} s scene` : ""}</span></span>
-            <textarea className="field textarea-small" value={l.text} onChange={e => editLine(l.id, x => { x.text = e.target.value; })} />
+            <textarea className="field textarea-small" value={l.text} onChange={e => editLine(l.id, x => { x.text = e.target.value; x.fit = ""; })} />
           </label>
           <div className="row-actions">
             <button className="tiny-button" disabled={i === 0} onClick={() => moveLine(i, -1)} aria-label="Move up">↑</button>
@@ -502,7 +529,7 @@ Automatically sound-design this ~2:45 video as warm, sarcastic comedy about ever
         <div className="scene-cut-text">
           <label>
             <span className="label-row">LINE {i + 1}<span className={`budget${fit}`} title="Speaking time vs. clip length. A long line holds the clip's last frame.">{speak.toFixed(1)} s{seg && !isPhoto ? ` / ${len.toFixed(1)} s clip` : ""}</span></span>
-            <textarea className="field textarea-small" value={l.text} onChange={e => editLine(l.id, x => { x.text = e.target.value; })} />
+            <textarea className="field textarea-small" value={l.text} onChange={e => editLine(l.id, x => { x.text = e.target.value; x.fit = ""; })} />
           </label>
           <div className="row-actions">
             <button className="tiny-button" disabled={i === 0} onClick={() => moveLine(i, -1)} aria-label="Move up">↑</button>
@@ -628,6 +655,9 @@ Automatically sound-design this ~2:45 video as warm, sarcastic comedy about ever
   const lineMode = scriptMode || stockMode;
   const used = cut.segments.filter(s => !s.skip);
   const linesWithScene = cut.lines.filter(l => l.sceneId && cut.segments.some(s => s.id === l.sceneId));
+  const poorCount = cut.lines.filter(l => l.fit === "poor" && l.text.trim()).length;
+  const looseCount = cut.lines.filter(l => l.fit === "loose" && l.text.trim()).length;
+  const weakCount = poorCount + (restockLoose ? looseCount : 0);
   const narrationWords = lineMode
     ? linesWithScene.reduce((n, l) => n + countWords(l.text), 0)
     : used.reduce((n, s) => n + countWords(s.narration), 0);
@@ -831,7 +861,21 @@ Automatically sound-design this ~2:45 video as warm, sarcastic comedy about ever
                 </button>
               </div>
               {renderLive(cutJobs.find(j => j.kind === "check"))}
-              {!running.has("check") && <small className="muted">The AI looks at frames from each line&apos;s clip and its alternatives, keeps the one that shows the line best, starts it at the right moment and marks weak matches. About 1–3 minutes for 30 lines.</small>}
+              {!running.has("check") && <small className="muted">The AI looks at frames from each line&apos;s clip and its alternatives, keeps the one that shows the line best, starts it at the right moment and rates the fit strictly: “poor” means the pictures don&apos;t show what the line is about. About 1–3 minutes for 30 lines.</small>}
+              <div className="button-row">
+                <button className="button secondary" disabled={!!busy || running.has("restock") || running.has("check") || running.has("auto") || !weakCount || (!!tools && !tools.stock)}
+                  onClick={() => void start("restock", { includeLoose: restockLoose })}>
+                  {running.has("restock") ? "Finding stock clips…" : `Replace ${weakCount} weak clip${weakCount === 1 ? "" : "s"} with stock footage`}
+                </button>
+                <label className="check inline">
+                  <input type="checkbox" checked={restockLoose} onChange={e => setRestockLoose(e.target.checked)} />
+                  <span>Also replace loose fits ({looseCount})</span>
+                </label>
+              </div>
+              {renderLive(cutJobs.find(j => j.kind === "restock"))}
+              {!running.has("restock") && <small className="muted">{tools && !tools.stock
+                ? "Needs a free Pixabay API key (PIXABAY_API_KEY in .env.local)."
+                : `For lines rated poor${restockLoose ? " or loose" : ""} (${poorCount} poor, ${looseCount} loose), the AI writes a stock search that fits your script, looks at the ${tools?.stock ?? "stock"} results and downloads the best one (free for commercial use; credits are in each clip's notes). Your old scene stays as an alternative. Run “Check clips with AI” first: earlier ratings were too generous.`}</small>}
             </div>}
             {cut.lines.length > 0 && <div className="scene-cut-list">{cut.lines.map((l, i) => renderLine(l, i, cut))}</div>}
             {cut.mode === "script" && cut.segments.length > 0 && <details className="scene-library" id="story-nav-scenes">
@@ -974,8 +1018,15 @@ Automatically sound-design this ~2:45 video as warm, sarcastic comedy about ever
               <input type="checkbox" checked={kdenliveAnalyzeAudio} onChange={e => setKdenliveAnalyzeAudio(e.target.checked)} />
               <span>Analyze audio content locally to match the blueprint</span>
             </label>
+            <label className="check inline">
+              <input type="checkbox" checked={kdenliveRecheckClips} onChange={e => setKdenliveRecheckClips(e.target.checked)} />
+              <span>Review all clips again</span>
+            </label>
+            <small className="muted">{kdenliveRecheckClips
+              ? "The AI looks at the frames of every line's clip options again, using this blueprint (slow: a few minutes per 10 lines)."
+              : "Clips already checked are kept; the AI only reviews new lines and lines whose scene or text you changed."}</small>
             <small className="muted">{kdenliveAnalyzeAudio
-              ? "Compares up to three 10-second excerpts from each candidate track with your cue descriptions using a local CPU model. First use downloads about 160 MB; audio stays on this laptop. Up to 80 candidate files; large libraries can take several minutes, and you should review the matches."
+              ? "A local CPU model listens to each file once (saved for next time) and matches cues by how they sound and by their file names and tags. Files of 25 s or longer count as music, shorter ones as sound effects (tag a file “music” or “sfx” to override); voices made in Wonderboy are skipped. A cue with no convincing match is left out and listed as missing instead of using a wrong sound, so descriptive file names help. First use downloads about 160 MB; audio stays on this laptop; up to 80 files."
               : "Uses filenames, tags and notes only; audio itself is not analyzed."} The default blueprint infers music and a few subtle SFX from your script; add exact quoted phrases when you want to direct a cue. Import YouTube Audio Library downloads manually; Wonderboy doesn&apos;t download them. Cue timing is estimated from speech, so review in Kdenlive.</small>
             {audioAssets.length === 0 && <small className="muted">No audio assets yet. Import your downloaded music and sound effects into this project first. You can still ask for text overlays.</small>}
             {pickMusicCandidates && <AssetPicker kinds={["audio"]} selected={availableMusicCandidateIds} onPick={setKdenliveMusicCandidates} onClose={() => setPickMusicCandidates(false)} title="Choose audio tracks for AI matching" />}
@@ -985,7 +1036,7 @@ Automatically sound-design this ~2:45 video as warm, sarcastic comedy about ever
               {running.has("render") ? "Rendering…" : "Render video"}
             </button>
             {cut.mode === "script" && <button className="button primary" disabled={!!busy || running.has("kdenlive") || running.has("check") || running.has("auto") || !renderable || tools?.ok === false || (kdenliveMusicChoice === "selected" && !availableMusicCandidateIds.length)}
-              onClick={() => void start("kdenlive", { skipVoice: skipKdenliveVoice, aiEdit: true, analyzeAudio: kdenliveAnalyzeAudio, editPrompt: kdenliveEditPrompt, musicChoice: kdenliveMusicChoice, musicCandidates: availableMusicCandidateIds })}>
+              onClick={() => void start("kdenlive", { skipVoice: skipKdenliveVoice, aiEdit: true, analyzeAudio: kdenliveAnalyzeAudio, editPrompt: kdenliveEditPrompt, musicChoice: kdenliveMusicChoice, musicCandidates: availableMusicCandidateIds, recheckClips: kdenliveRecheckClips })}>
               {running.has("kdenlive") ? "AI editing…" : "AI edit & open in Kdenlive"}
             </button>}
             <button className="button secondary" disabled={!!busy || running.has("kdenlive") || !renderable || tools?.ok === false} onClick={() => void start("kdenlive", { skipVoice: skipKdenliveVoice })}

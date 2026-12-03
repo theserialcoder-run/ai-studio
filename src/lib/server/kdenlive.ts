@@ -50,6 +50,8 @@ const esc = (s: string) => s.replace(/&/g, "&amp;").replace(/</g, "&lt;").replac
 const frames = (sec: number) => Math.max(0, Math.round(sec * FPS));
 const prop = (name: string, value: string | number) => `  <property name="${name}">${esc(String(value))}</property>`;
 const VOICE_DELAY = 0.15; // the render starts each voice 150 ms into its clip
+/** Length of a crossfade between two clips (0.4 s), centred on the cut. */
+export const CROSSFADE_FRAMES = 12;
 
 function timelineLanes<T extends { start: number; duration: number }>(cues: T[]): T[][] {
   const lanes: T[][] = [];
@@ -72,7 +74,7 @@ export function buildKdenlive(clips: KdenliveClip[], opts: {
   musicCues?: KdenliveAudioCue[];
   soundEffects?: KdenliveAudioCue[];
   textCues?: KdenliveOverlayCue[];
-  transition?: "cut" | "dip-to-black";
+  transition?: "cut" | "dip-to-black" | "crossfade";
 }): string {
   const uuid = `{${randomUUID()}}`;
   const out: string[] = [];
@@ -128,7 +130,7 @@ export function buildKdenlive(clips: KdenliveClip[], opts: {
 
   // Lay the clips out in time.
   const video: string[] = [], film: string[] = [], voice: string[] = [], captions: string[] = [];
-  let videoPos = 0, filmPos = 0, voicePos = 0, captionsPos = 0;
+  let filmPos = 0, voicePos = 0, captionsPos = 0;
   let nextFilterId = 0;
   const fadeFrames = opts.transition === "dip-to-black" ? Math.max(1, Math.round(FPS * 0.15)) : 0;
   const fadeFilter = (direction: "in" | "out", start: number, length: number, alpha = false) => [
@@ -166,6 +168,16 @@ export function buildKdenlive(clips: KdenliveClip[], opts: {
       `  </entry>`,
     ].join("\n");
   };
+  // Crossfades use Kdenlive's same-track mix (layout as in Kdenlive's tests/dataset/test-mix.kdenlive): the
+  // incoming clip sits on the track's second playlist, starting half a crossfade before the cut, while the
+  // previous clip runs half a crossfade past it; a luma transition inside the track blends the two. A clip
+  // goes back to the first playlist when it isn't mixed. Cuts stay where they were, so voice timing is unchanged.
+  // No crossfade where the footage can't run on (source end / frozen tail) or a clip is shorter than the mix.
+  interface VideoPiece { bin: ReturnType<typeof binClip>; inF: number; at: number; len: number; lane: 0 | 1; fadeIn: boolean; fadeOut: boolean; spare: number }
+  const pieces: VideoPiece[] = [];
+  const mixes: { at: number; len: number; reverse: boolean }[] = [];
+  const mixFrames = opts.transition === "crossfade" ? CROSSFADE_FRAMES : 0;
+  const half = Math.floor(mixFrames / 2);
   const guides: { comment: string; pos: number; type: number }[] = [];
   let t = 0; // seconds
   for (const [i, c] of clips.entries()) {
@@ -175,15 +187,24 @@ export function buildKdenlive(clips: KdenliveClip[], opts: {
     const inF = c.still ? 0 : Math.min(frames(c.start), Math.max(0, bin.len - 1));
     const avail = c.still ? slot : Math.max(1, bin.len - inF); // the footage may end before the slot does
     const used = Math.min(slot, avail);
-    // Video
-    if (at > videoPos) video.push(`  <blank length="${at - videoPos}"/>`);
+    // Video: laid out first, written per lane after the loop (crossfades move clips onto the second lane).
     const hasTail = !!c.tailStillFile && used < slot;
-    video.push(videoEntry(bin, inF, used, true, !hasTail));
-    videoPos = at + used;
+    const piece: VideoPiece = { bin, inF, at, len: used, lane: 0, fadeIn: true, fadeOut: !hasTail, spare: c.still ? Infinity : avail - used };
+    const prev = pieces[pieces.length - 1];
+    if (half && prev && prev.at + prev.len === at && prev.spare >= half && (c.still || inF >= half)
+      && used >= mixFrames && prev.len >= mixFrames) {
+      prev.len += half;
+      prev.spare -= half;
+      piece.at -= half;
+      if (!c.still) piece.inF -= half;
+      piece.len += half;
+      piece.lane = prev.lane === 0 ? 1 : 0;
+      mixes.push({ at: piece.at, len: 2 * half, reverse: piece.lane === 0 });
+    }
+    pieces.push(piece);
     if (hasTail) {
       const tail = binClip(c.tailStillFile!, 0, "image", false);
-      video.push(videoEntry(tail, 0, slot - used, false, true));
-      videoPos = at + slot;
+      pieces.push({ bin: tail, inF: 0, at: at + used, len: slot - used, lane: piece.lane, fadeIn: false, fadeOut: true, spare: 0 });
     }
     // Film sound under it
     if (c.hasAudio && !c.still) {
@@ -218,6 +239,23 @@ export function buildKdenlive(clips: KdenliveClip[], opts: {
     t += c.duration;
   }
   const total = Math.max(1, frames(t));
+  const videoB: string[] = [];
+  for (const lane of [0, 1] as const) {
+    const target = lane === 0 ? video : videoB;
+    let pos = 0;
+    for (const p of pieces.filter(piece => piece.lane === lane).sort((a, b) => a.at - b.at)) {
+      if (p.at > pos) target.push(`  <blank length="${p.at - pos}"/>`);
+      target.push(videoEntry(p.bin, p.inF, p.len, p.fadeIn, p.fadeOut));
+      pos = p.at + p.len;
+    }
+  }
+  const crossfades = mixes.map((m, n) => [
+    `  <transition id="transition_crossfade_${n}" in="${m.at}" out="${m.at + m.len - 1}">`,
+    prop("a_track", 0), prop("b_track", 1), prop("factory", "loader"), `  <property name="resource"/>`,
+    prop("mlt_service", "luma"), prop("kdenlive_id", "luma"), prop("kdenlive:mixcut", Math.floor(m.len / 2)),
+    prop("reverse", m.reverse ? 1 : 0), prop("softness", 0), prop("alpha_over", 1), prop("invert", 0),
+    `  </transition>`,
+  ].join("\n")).join("\n");
   if (captionsPos > 0 && total > captionsPos) captions.push(`  <blank length="${total - captionsPos}"/>`);
   const musicLanes = timelineLanes((opts.musicCues ?? []).filter(c => c.duration > 0 && c.start < total / FPS));
   const effectLanes = timelineLanes((opts.soundEffects ?? []).filter(c => c.duration > 0 && c.start < total / FPS));
@@ -341,7 +379,7 @@ export function buildKdenlive(clips: KdenliveClip[], opts: {
   effectEntries.forEach((entries, i) => {
     out.push(playlist(`playlist_sfx_${i}`, entries, true), playlist(`playlist_sfx_${i}_b`, [], true));
   });
-  out.push(playlist("playlist_video", video, false), playlist("playlist_video_b", [], false));
+  out.push(playlist("playlist_video", video, false), playlist("playlist_video_b", videoB, false));
   if (captions.length) out.push(playlist("playlist_captions", captions, false), playlist("playlist_captions_b", [], false));
   textEntries.forEach((entries, i) => {
     out.push(playlist(`playlist_text_${i}`, entries, false), playlist(`playlist_text_${i}_b`, [], false));
@@ -353,7 +391,7 @@ export function buildKdenlive(clips: KdenliveClip[], opts: {
   const videoTrack = 3 + musicLanes.length + effectLanes.length;
   const captionTrack = videoTrack + 1;
   const textTrack = captionTrack + (captions.length ? 1 : 0);
-  out.push(trackTractor("tractor_video", "playlist_video", "playlist_video_b", false, "Video"));
+  out.push(trackTractor("tractor_video", "playlist_video", "playlist_video_b", false, "Video", crossfades));
   if (captions.length) out.push(trackTractor("tractor_captions", "playlist_captions", "playlist_captions_b", false, "Karaoke captions"));
   textLanes.forEach((_, i) => out.push(trackTractor(`tractor_text_${i}`, `playlist_text_${i}`, `playlist_text_${i}_b`, false, `Text cues${textLanes.length > 1 ? ` ${i + 1}` : ""}`)));
   // Main timeline (the last tractor): black background, then tracks; internal mix (audio) and cairoblend (video) compositions like Kdenlive adds.
