@@ -10,6 +10,12 @@ export interface LlmRequest {
   onRetry?: (message: string) => void;
   /** Aborts the request and any retry wait (e.g. the user pressed Cancel). */
   signal?: AbortSignal;
+  /**
+   * Judging calls (does this clip show the line?): never fall back to the lighter model, which approves almost
+   * anything (Dec 2026: flash-lite rated 30/30 clips "good", including a passport check for "reading messages").
+   * Waits longer instead, then fails so the job can be resumed.
+   */
+  judge?: boolean;
 }
 
 interface LlmProvider { info(): LlmProviderInfo; chat(req: LlmRequest, modelOverride?: string): Promise<string> }
@@ -107,6 +113,8 @@ export function activeLlm(): LlmProvider | null {
 // Busy or rate-limited providers (Gemini's free tier often answers 503 "high demand") are
 // retried a few times. Text calls are free-tier/cheap; paid image/video jobs are never retried.
 const RETRY_WAITS_S = [5, 15, 40];
+/** Judging calls wait up to ~6 minutes for the main model rather than use the fallback. */
+const JUDGE_WAITS_S = [5, 15, 40, 90, 180];
 const isTransient = (e: unknown) => e instanceof ProviderError && (e.status === 502 || e.status === 429);
 const cancelled = () => new ProviderError("Cancelled.", 499);
 const sleep = (ms: number, signal?: AbortSignal) => new Promise<void>((resolve, reject) => {
@@ -121,28 +129,29 @@ export async function chat(req: LlmRequest): Promise<{ text: string; provider: s
   if (!p) throw new ProviderError("No text AI provider is configured. Add GEMINI_API_KEY (free tier) to .env.local and restart — see docs/PROVIDERS.md.", 400);
   const info = p.info();
   let lastError: unknown;
-  for (let attempt = 0; attempt <= RETRY_WAITS_S.length; attempt++) {
+  const waits = req.judge ? JUDGE_WAITS_S : RETRY_WAITS_S;
+  for (let attempt = 0; attempt <= waits.length; attempt++) {
     try {
       return { text: await p.chat(req), provider: `${info.label} · ${info.model}` };
     } catch (e) {
       if (req.signal?.aborted) throw cancelled();
       lastError = e;
-      if (!isTransient(e) || attempt === RETRY_WAITS_S.length) break;
-      const wait = RETRY_WAITS_S[attempt];
-      req.onRetry?.(`${info.label} is busy; trying again in ${wait} s (attempt ${attempt + 2} of ${RETRY_WAITS_S.length + 1})…`);
+      if (!isTransient(e) || attempt === waits.length) break;
+      const wait = waits[attempt];
+      req.onRetry?.(`${info.label} is busy; trying again in ${wait} s (attempt ${attempt + 2} of ${waits.length + 1})${req.judge ? "; clip judging waits for the main model" : ""}…`);
       await sleep(wait * 1000, req.signal);
     }
   }
   // Still busy: try Gemini's lighter model once (often has spare capacity). Keep the original error if it fails too.
   const fallback = env("GEMINI_FALLBACK_MODEL") || "gemini-3.5-flash-lite";
-  if (info.id === "gemini" && isTransient(lastError) && fallback !== info.model && fallback !== "none") {
+  if (!req.judge && info.id === "gemini" && isTransient(lastError) && fallback !== info.model && fallback !== "none") {
     req.onRetry?.(`${info.model} is still busy; trying ${fallback}…`);
     try {
       return { text: await p.chat(req, fallback), provider: `${info.label} · ${fallback} (fallback)` };
     } catch { if (req.signal?.aborted) throw cancelled(); /* else report the original error */ }
   }
   if (isTransient(lastError)) {
-    throw new ProviderError(`${(lastError as Error).message} Wonderboy retried ${RETRY_WAITS_S.length} times. Wait a few minutes and press the button again: finished work is kept.`, (lastError as ProviderError).status);
+    throw new ProviderError(`${(lastError as Error).message} Wonderboy retried ${waits.length} times${req.judge ? " (clip judging never uses the lighter fallback model, it rates everything as good)" : ""}. Wait a few minutes and press the button again: finished work is kept.`, (lastError as ProviderError).status);
   }
   throw lastError;
 }

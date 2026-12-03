@@ -1,0 +1,138 @@
+// AI images for weak Story Cut lines (script mode). Server-only.
+// The AI writes one picture per line (with the whole script as context and one shared look), an image
+// provider draws it, and the picture becomes the line's clip (a still; renders and AI edits move over it).
+import { randomUUID } from "node:crypto";
+import { promises as fs } from "node:fs";
+import path from "node:path";
+import { DEFAULT_IMAGE_STYLE, STORY_IMAGE_PROVIDERS } from "../storyCut";
+import type { Asset, StoryCut, StoryCutLine, StoryCutSegment } from "../types";
+import { ProviderError, throwIfAborted } from "./ai/http";
+import { imageProvider } from "./ai/image";
+import { activeLlm, chat } from "./ai/llm";
+import { fitImage } from "./media";
+import { secondsFor } from "./stock";
+import { projectCacheDir, saveGeneratedFileFromPath } from "./storage";
+
+const W = 1920, H = 1080;
+const MAX_LINES = 60;
+
+const PROMPT_SYSTEM = `You design still pictures for lines of a narrated YouTube video whose own footage doesn't show them.
+You get the whole script (for its topic and tone), the picture style, and the numbered lines that need a picture.
+1. "character": if the lines are about a recurring person (the narrator's "you", or a named person), describe that person once in 15–30 words: age, look, hair, clothing (e.g. "a 25-year-old man with short black hair and a light stubble, wearing a grey hoodie"). Empty string if no person recurs.
+2. For each numbered line write "prompt": one clear picture, 25–60 words, that shows what the line MEANS while it is spoken: who is there, what they are doing, where, their expression, the camera framing.
+- Read idioms by their meaning, never word by word: "drop a slightly too honest joke in the group chat" = the person laughing nervously while typing in a group chat on a phone, never dropping anything; "regret being born" = cringing with embarrassment; "your brain attacks you at 3 AM" = lying awake in a dark bedroom, anxious.
+- Wherever the recurring person appears, write the "character" description into the prompt word for word, so every picture shows the same person.
+- Abstract ideas become a concrete, visible moment. One moment per picture, no split screens or collages.
+- No readable text, captions, speech bubbles, phone screens with legible words, logos, brands, celebrities or film characters.
+- Vary framing (close-up, medium, wide) and places between neighbouring lines.
+Return JSON only: {"character":"…","lines":[{"line":<number>,"prompt":"…"}]}`;
+
+export interface ImagineResult { lines: StoryCutLine[]; segments: StoryCutSegment[]; assets: Asset[]; notes: string }
+
+function parseJsonObject(text: string): Record<string, unknown> {
+  const m = text.match(/\{[\s\S]*\}/);
+  try { return m ? JSON.parse(m[0]) as Record<string, unknown> : {}; } catch { return {}; }
+}
+
+/** Throws a clear error if `providerId` can't be used for story pictures. */
+export function requireStoryImageProvider(providerId: string) {
+  const allowed = STORY_IMAGE_PROVIDERS.find(p => p.id === providerId);
+  if (!allowed) throw new ProviderError("Choose an image model that allows commercial use (Z-Image on your GPU, FLUX.1 schnell on Cloudflare, or Gemini).", 400);
+  const provider = imageProvider(providerId);
+  if (!provider) throw new ProviderError("That image model isn't available.", 400);
+  const info = provider.info();
+  if (!info.configured) throw new ProviderError(`${info.label} isn't set up. ${info.setup}`, 400);
+  return { provider, info };
+}
+
+/**
+ * Makes one picture per line. `save` keeps partial results, so a stop (e.g. Cloudflare's free daily
+ * allowance running out) keeps the pictures already made. The old scene stays as an alternative and the fit
+ * is cleared, so "Check clips with AI" can compare them.
+ */
+export async function imagineLines(projectId: string, cut: StoryCut, lineIds: string[], providerId: string, styleText: string, progress: (m: string) => void, save: (r: ImagineResult) => Promise<void>, signal?: AbortSignal): Promise<ImagineResult> {
+  const { provider, info } = requireStoryImageProvider(providerId);
+  const targets = cut.lines.filter(l => lineIds.includes(l.id) && l.text.trim()).slice(0, MAX_LINES);
+  const result: ImagineResult = { lines: [], segments: [], assets: [], notes: "" };
+  if (!targets.length) return result;
+  const style = styleText.trim().slice(0, 500) || DEFAULT_IMAGE_STYLE;
+
+  // 1. Picture prompts, written for all lines at once so they share one person and one look.
+  const prompts = new Map<string, string>(targets.map(l => [l.id, l.text.trim()]));
+  let character = "";
+  let promptsBy = "the line text (no AI)";
+  if (activeLlm()) {
+    progress(`Designing pictures for ${targets.length} line${targets.length === 1 ? "" : "s"}…`);
+    const r = await chat({
+      system: PROMPT_SYSTEM, json: true, maxTokens: 4096, onRetry: progress, signal, judge: true,
+      messages: [{ role: "user", content: `SCRIPT:\n${cut.script.trim().slice(0, 15000)}\n\nPICTURE STYLE: ${style}\n\nLINES THAT NEED A PICTURE:\n${targets.map((l, i) => `${i + 1}. ${l.text.trim()}`).join("\n")}` }],
+    });
+    const data = parseJsonObject(r.text);
+    character = typeof data.character === "string" ? data.character.trim().slice(0, 300) : "";
+    for (const row of Array.isArray(data.lines) ? data.lines as { line?: unknown; prompt?: unknown }[] : []) {
+      const target = targets[Number(row.line) - 1];
+      const p = typeof row.prompt === "string" ? row.prompt.replace(/\s+/g, " ").trim().slice(0, 1200) : "";
+      if (target && p) prompts.set(target.id, p);
+    }
+    promptsBy = r.provider;
+  }
+
+  // 2. Draw, fit to 1920×1080, save. One at a time (free allowances and the GPU both prefer it).
+  const caps = info.caps;
+  const aspectRatio = caps.aspectRatios.includes("16:9") ? "16:9" : caps.aspectRatios[0] ?? "1:1";
+  const size = caps.sizes.includes("1K") ? "1K" : caps.sizes[0];
+  const tmpDir = path.join(projectCacheDir(projectId), "imagine", randomUUID());
+  const framesDir = path.join(projectCacheDir(projectId), "frames");
+  await fs.mkdir(tmpDir, { recursive: true });
+  await fs.mkdir(framesDir, { recursive: true });
+  let stopped = "";
+  try {
+    for (const [i, line] of targets.entries()) {
+      throwIfAborted(signal);
+      const prompt = prompts.get(line.id)!;
+      progress(`Picture ${i + 1} of ${targets.length} with ${info.label}…`);
+      let out;
+      try {
+        out = await provider.generate({ prompt: `${prompt}\n\nStyle: ${style}`, negativePrompt: "", settings: { aspectRatio, ...(size ? { size } : {}), count: 1 }, references: [], source: null }, progress);
+      } catch (e) {
+        if (signal?.aborted) throw e;
+        if (!result.lines.length) throw e;
+        stopped = ` Stopped after ${result.lines.length} of ${targets.length} pictures: ${e instanceof Error ? e.message : String(e)}`;
+        break;
+      }
+      const img = out.images[0];
+      if (!img) continue;
+      const raw = path.join(tmpDir, `raw-${i}`);
+      const fitted = path.join(tmpDir, `pic-${i}.jpg`);
+      await fs.writeFile(raw, img.data);
+      await fitImage(raw, fitted, W, H, signal);
+      const thumbTmp = path.join(tmpDir, `thumb-${i}.jpg`);
+      await fitImage(fitted, thumbTmp, 480, 270, signal);
+      const asset = await saveGeneratedFileFromPath(projectId, fitted, "image/jpeg", `AI picture ${i + 1} - ${line.text.trim().slice(0, 50)}`.replace(/[\\/:*?"<>|]/g, "-"));
+      asset.tags = ["generated", "ai-image", info.id];
+      asset.notes = `AI picture by ${info.label} (${info.model}) for the line “${line.text.trim().slice(0, 300)}”. Prompt: ${prompt}${character ? ` (person: ${character})` : ""}. Style: ${style}`.slice(0, 2000);
+      const thumb = `ai-${asset.id}.jpg`;
+      await fs.rename(thumbTmp, path.join(framesDir, thumb));
+      const segment: StoryCutSegment = {
+        id: randomUUID(), assetId: asset.id, start: 0, end: Math.max(6, Math.ceil(secondsFor(line.text, cut.voice.speed) + 1)),
+        frames: [thumb], description: `AI picture: ${prompt.slice(0, 400)}`, narration: "", skip: false,
+      };
+      result.assets.push(asset);
+      result.segments.push(segment);
+      const updated: StoryCutLine = {
+        ...line, sceneId: segment.id, offset: 0, fit: "",
+        options: [segment.id, ...(line.sceneId ? [line.sceneId] : []), ...line.options.filter(o => o !== line.sceneId)].slice(0, 5),
+      };
+      delete updated.fitNote;
+      result.lines.push(updated);
+      result.notes = `${result.lines.length} of ${targets.length} pictures made.`;
+      await save(result);
+    }
+  } finally {
+    await fs.rm(tmpDir, { recursive: true, force: true }).catch(() => {});
+  }
+  result.notes = `Made ${result.lines.length} AI picture${result.lines.length === 1 ? "" : "s"} with ${info.label} (prompts by ${promptsBy}${character ? "; one recurring person" : ""}).`
+    + " The old scene stays as an alternative; run “Check clips with AI” to compare them. Pictures can still show the person differently from line to line: consistency is improved, not guaranteed."
+    + stopped;
+  return result;
+}

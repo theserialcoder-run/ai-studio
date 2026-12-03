@@ -61,7 +61,7 @@ export function linePiece(offset: number, sceneLength: number, text: string, spe
 /* ---------------------------------------------------------------- jobs */
 
 /** "auto" = script mode in one go: detect (if needed) → describe → cast (if empty) → match → check. "check" = the AI looks at each chosen clip's frames and pins the moment. */
-export type StoryJobKind = "detect" | "describe" | "render" | "auto" | "stock" | "check" | "kdenlive" | "footage-search" | "restock";
+export type StoryJobKind = "detect" | "describe" | "render" | "auto" | "stock" | "check" | "kdenlive" | "footage-search" | "restock" | "imagine" | "ytclips";
 
 export interface StoryFootageSearch {
   query: string;
@@ -119,6 +119,18 @@ export interface KdenliveBlueprintDraft {
   response: Record<string, unknown>;
 }
 
+/**
+ * Image models Story Cuts may use for weak lines: only ones whose licence allows a monetized channel.
+ * FLUX.2 [dev]/[klein 9B] are left out (non-commercial weights licence).
+ */
+export const STORY_IMAGE_PROVIDERS: { id: string; licence: string }[] = [
+  { id: "comfyui-z-image", licence: "Z-Image Turbo: Apache-2.0, commercial use OK." },
+  { id: "cloudflare-flux-1-schnell", licence: "FLUX.1 [schnell]: Apache-2.0, commercial use OK. It makes square pictures, which are cropped to 16:9 (top and bottom are lost)." },
+  { id: "gemini-image", licence: "Gemini API terms: Google doesn't claim the images; commercial use allowed." },
+];
+
+export const DEFAULT_IMAGE_STYLE = "Cinematic realistic photo, natural light, shallow depth of field, warm colour grade, 16:9 film still. No text, captions or logos.";
+
 export interface StoryJob {
   id: ID;
   kind: StoryJobKind;
@@ -144,8 +156,15 @@ export interface StoryJob {
   blueprintDraft?: KdenliveBlueprintDraft;
   /** kdenlive AI edit: review every line's clip again instead of keeping lines already checked. */
   recheckClips?: boolean;
-  /** restock: also replace lines rated loose (not only poor). */
+  /** check: ids of the lines this check (and the interrupted checks it resumed) rated, so Resume skips only those. */
+  checkedIds?: ID[];
+  /** restock / imagine: also replace lines rated loose (not only poor). */
   includeLoose?: boolean;
+  /** imagine: the image provider and the look every picture shares. */
+  imageProvider?: string;
+  imageStyle?: string;
+  /** ytclips: only Creative Commons videos. */
+  ccOnly?: boolean;
   error: string | null;
   notes: string;
   createdAt: string;

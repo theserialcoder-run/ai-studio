@@ -251,6 +251,7 @@ export function normalizeProject(raw: unknown): Project {
         options: strArr(l.options).filter(o => segIds.has(o)).slice(0, 5),
         offset: Math.min(600, Math.max(0, num(l.offset, 0))),
         fit: l.fit === "good" || l.fit === "loose" || l.fit === "poor" ? l.fit : "" as const,
+        ...(str(l.fitNote) && (l.fit === "good" || l.fit === "loose" || l.fit === "poor") ? { fitNote: str(l.fitNote).slice(0, 300) } : {}),
         query: str(l.query).slice(0, 200),
         stock: arr(l.stock).map(o => ({
           id: str(o.id), kind: o.kind === "photo" ? "photo" as const : "video" as const,

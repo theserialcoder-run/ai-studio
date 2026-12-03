@@ -5,7 +5,7 @@ import { useEffect, useState } from "react";
 import { assetById, fileUrl, makeStoryCut, nowIso } from "@/lib/projectModel";
 import { aiApi } from "@/lib/client/ai";
 import { dropUnusedStock, useStoryCuts } from "@/lib/client/useStoryCuts";
-import { STORY_STYLES, countWords, formatTime, linePiece, segmentLength, speakSeconds, styleById, wordBudget, type StoryJobView } from "@/lib/storyCut";
+import { DEFAULT_IMAGE_STYLE, STORY_IMAGE_PROVIDERS, STORY_STYLES, countWords, formatTime, linePiece, segmentLength, speakSeconds, styleById, wordBudget, type StoryJobView } from "@/lib/storyCut";
 import { newId } from "@/lib/projectModel";
 import type { ID, StoryCut, StoryCutLine, StoryCutSegment } from "@/lib/types";
 import { Dropdown } from "./Dropdown";
@@ -20,7 +20,7 @@ const SENSITIVITY = [
   { value: 0.3, label: "Normal" },
   { value: 0.45, label: "More scenes" },
 ];
-const KIND_LABEL: Record<StoryJobView["kind"], string> = { detect: "Scene detection", describe: "Scene descriptions", render: "Render", auto: "Analyze footage & match script", stock: "Find stock footage", check: "Check clip matches", kdenlive: "Kdenlive project", "footage-search": "Find online footage", restock: "Stock clips for weak lines" };
+const KIND_LABEL: Record<StoryJobView["kind"], string> = { detect: "Scene detection", describe: "Scene descriptions", render: "Render", auto: "Analyze footage & match script", stock: "Find stock footage", check: "Check clip matches", kdenlive: "Kdenlive project", "footage-search": "Find online footage", restock: "Stock clips for weak lines", imagine: "AI pictures for weak lines", ytclips: "YouTube clips for weak lines" };
 
 /** "83", "1:23" or "1:02:03" → seconds; "" → null. */
 function parseTime(text: string): number | null {
@@ -51,6 +51,9 @@ export function StoryCutStudio() {
   const [pickLineId, setPickLineId] = useState<ID | null>(null);
   const [rescan, setRescan] = useState(false);
   const [restockLoose, setRestockLoose] = useState(false);
+  const [imageProviderId, setImageProviderId] = useState("");
+  const [imageStyle, setImageStyle] = useState(DEFAULT_IMAGE_STYLE);
+  const [ytCcOnly, setYtCcOnly] = useState(false);
   const [skipKdenliveVoice, setSkipKdenliveVoice] = useState(false);
   const [kdenliveEditPrompt, setKdenliveEditPrompt] = useState(`Keep the script order and narration timing. Do not rewrite the narration or download anything.
 
@@ -177,7 +180,7 @@ Do not add text overlays. Report any sound with no suitable file instead of forc
     }
   }
 
-  async function start(kind: StoryJobView["kind"], extra: { overwrite?: boolean; sensitivity?: number; rescan?: boolean; resume?: boolean; youtube?: boolean; archive?: boolean; ccOnly?: boolean; skipVoice?: boolean; aiEdit?: boolean; analyzeAudio?: boolean; editPrompt?: string; musicChoice?: string; musicCandidates?: ID[]; retrySourceJobId?: ID; recheckClips?: boolean; lineIds?: ID[]; includeLoose?: boolean } = {}) {
+  async function start(kind: StoryJobView["kind"], extra: { overwrite?: boolean; sensitivity?: number; rescan?: boolean; resume?: boolean; youtube?: boolean; archive?: boolean; ccOnly?: boolean; skipVoice?: boolean; aiEdit?: boolean; analyzeAudio?: boolean; editPrompt?: string; musicChoice?: string; musicCandidates?: ID[]; retrySourceJobId?: ID; recheckClips?: boolean; lineIds?: ID[]; includeLoose?: boolean; imageProvider?: string; imageStyle?: string; approvedPaid?: boolean } = {}) {
     if (!cut) return;
     setBusy(kind);
     try {
@@ -221,8 +224,10 @@ Do not add text overlays. Report any sound with no suitable file instead of forc
    */
   function resume(j: StoryJobView) {
     if (j.kind === "auto") void (j.lines?.length ? start("check", { resume: true }) : start("auto", { sensitivity }));
-    else if (j.kind === "check") void start("check", { resume: true });
+    else if (j.kind === "check") void start("check", { resume: true, retrySourceJobId: j.id });
     else if (j.kind === "restock") void start("restock", { includeLoose: j.includeLoose });
+    else if (j.kind === "imagine") void imagine(j.imageProvider, j.imageStyle, j.includeLoose);
+    else if (j.kind === "ytclips") void start("ytclips", { includeLoose: j.includeLoose, ccOnly: j.ccOnly });
     else if (j.kind === "describe") void start("describe", { overwrite: false });
     else if (j.kind === "detect") void start("detect", { sensitivity });
     else if (j.kind === "render") void start("render");
@@ -245,6 +250,85 @@ Do not add text overlays. Report any sound with no suitable file instead of forc
       title={retryKdenlive ? "Retry with the same settings; reuse saved clip reviews and the AI blueprint when still valid" : "Continue where it stopped; finished work is kept"}>
       {retryKdenlive ? "Retry edit" : "Resume"}
     </button>;
+  }
+
+  /** Story picture models (commercial-use licences only), with their live status from /api/providers. */
+  function storyImageModels() {
+    return STORY_IMAGE_PROVIDERS.flatMap(p => {
+      const info = ai.providers?.image.find(i => i.id === p.id);
+      return info ? [{ ...p, info }] : [];
+    });
+  }
+
+  /** Makes AI pictures for the weak lines; paid models ask first, with the price. */
+  function imagine(providerId = imageProviderId, style = imageStyle, includeLoose = restockLoose) {
+    const model = storyImageModels().find(m => m.id === providerId);
+    if (!model || !cut) return;
+    const count = cut.lines.filter(l => l.text.trim() && (l.fit === "poor" || (includeLoose && l.fit === "loose"))).length;
+    const paid = model.info.billing === "paid";
+    if (paid && !confirm(`${model.info.label} is paid. ${model.info.costNote}\n\nThis makes ${count} picture${count === 1 ? "" : "s"} (one per weak line). Continue?`)) return;
+    void start("imagine", { imageProvider: providerId, imageStyle: style, includeLoose, ...(paid ? { approvedPaid: true } : {}) });
+  }
+
+  function renderImagine() {
+    if (!cut) return null;
+    const models = storyImageModels();
+    const chosen = models.find(m => m.id === imageProviderId) ?? models.find(m => m.info.configured);
+    const value = chosen?.id ?? "";
+    const poor = cut.lines.filter(l => l.fit === "poor" && l.text.trim()).length;
+    const loose = cut.lines.filter(l => l.fit === "loose" && l.text.trim()).length;
+    const count = poor + (restockLoose ? loose : 0);
+    const isRunning = cutJobs.some(j => j.status === "running" && j.kind === "imagine");
+    const blocked = cutJobs.some(j => j.status === "running" && ["imagine", "restock", "check", "auto"].includes(j.kind));
+    return <>
+      <div className="button-row">
+        <button className="button secondary" disabled={!!busy || blocked || !count || !chosen?.info.configured}
+          onClick={() => imagine(value)}>
+          {isRunning ? "Making pictures…" : `Make ${count} AI picture${count === 1 ? "" : "s"} for weak lines`}
+        </button>
+        <Dropdown ariaLabel="Picture model" value={value} onChange={v => setImageProviderId(v)}
+          options={models.map(m => ({
+            value: m.id,
+            label: `${m.info.label}${m.info.configured ? "" : " (not set up)"}`,
+            hint: m.info.billing === "paid" ? "paid" : m.info.billing === "self-hosted" ? "your GPU" : "free",
+            disabled: !m.info.configured,
+          }))} />
+      </div>
+      <label className="small">Picture style (the same for every picture)
+        <input className="field" value={imageStyle} onChange={e => setImageStyle(e.target.value)} placeholder={DEFAULT_IMAGE_STYLE} />
+      </label>
+      {renderLive(cutJobs.find(j => j.kind === "imagine"))}
+      {!isRunning && <small className="muted">
+        For lines rated poor{restockLoose ? " or loose" : ""}, the AI designs one picture that shows what the line means (one recurring person, one look), draws it and puts it in as the clip; the AI edit and the MP4 render move the camera over it. Your old scene stays as an alternative.
+        {chosen ? ` ${chosen.licence} ${chosen.info.costNote}` : ""}
+        {chosen && !chosen.info.configured ? ` Setup: ${chosen.info.setup}` : ""}
+        {!models.some(m => m.info.configured) ? ` No picture model is set up. Free option: FLUX.1 schnell on Cloudflare. ${models.find(m => m.id === "cloudflare-flux-1-schnell")?.info.setup ?? ""}` : ""}
+      </small>}
+    </>;
+  }
+
+  function renderYoutubeClips() {
+    if (!cut) return null;
+    const count = cut.lines.filter(l => l.text.trim() && (l.fit === "poor" || (restockLoose && l.fit === "loose"))).length;
+    const isRunning = cutJobs.some(j => j.status === "running" && j.kind === "ytclips");
+    const blocked = cutJobs.some(j => j.status === "running" && ["imagine", "restock", "ytclips", "check", "auto"].includes(j.kind));
+    function go() {
+      if (!ytCcOnly && !confirm("Clips from ordinary YouTube videos stay their owners' property. On a monetized channel they can bring Content ID claims (the owner takes that video's ad money) or a reused-content review. Each clip's notes record its source. Continue?")) return;
+      void start("ytclips", { includeLoose: restockLoose, ccOnly: ytCcOnly });
+    }
+    return <>
+      <div className="button-row">
+        <button className="button secondary" disabled={!!busy || blocked || !count} onClick={go}>
+          {isRunning ? "Finding YouTube clips…" : `Find YouTube clips for ${count} weak line${count === 1 ? "" : "s"}`}
+        </button>
+        <label className="check inline">
+          <input type="checkbox" checked={ytCcOnly} onChange={e => setYtCcOnly(e.target.checked)} />
+          <span>Creative Commons only</span>
+        </label>
+      </div>
+      {renderLive(cutJobs.find(j => j.kind === "ytclips"))}
+      {!isRunning && <small className="muted">For each weak line the AI searches YouTube, looks at each video&apos;s preview thumbnails (no full download), picks the moment that shows the line and downloads only that piece (a few seconds, 1080p). Lines where nothing fits are left alone. About 1 minute per line. Needs yt-dlp (Find footage online → Install).</small>}
+    </>;
   }
 
   function detect() {
@@ -454,7 +538,8 @@ Do not add text overlays. Report any sound with no suitable file instead of forc
                 {seg ? <img src={stillUrl(project.id, seg.assetId, seg.start + piece.from)} alt="" loading="lazy" onError={e => { const k = seg.frames[0] && frameUrl(project.id, seg.frames[0]); if (k && !e.currentTarget.src.endsWith(k)) e.currentTarget.src = k; }} /> : renderThumb(seg)}
               </button>}
           <small className="muted">{seg ? `Scene ${segIndex + 1} · uses ${piece.from.toFixed(1)}–${piece.to.toFixed(1)} s of ${len.toFixed(1)} s` : "No scene chosen"}
-            {l.fit && <span className={`fit-badge ${l.fit}`} title="The AI's verdict after looking at this clip's frames">{FIT_LABEL[l.fit]}</span>}</small>
+            {l.fit && <span className={`fit-badge ${l.fit}`} title={l.fitNote ? `The AI's verdict after looking at this clip's frames. ${l.fitNote}` : "The AI's verdict after looking at this clip's frames"}>{FIT_LABEL[l.fit]}</span>}</small>
+          {l.fit && l.fitNote && <small className="muted scene-desc" title={l.fitNote}>{l.fitNote}</small>}
           {seg?.description && <small className="muted scene-desc" title={seg.description}>{seg.description}</small>}
           <div className="row-actions">
             <button className="tiny-button" onClick={() => setPickLineId(l.id)}>Choose scene…</button>
@@ -881,6 +966,8 @@ Do not add text overlays. Report any sound with no suitable file instead of forc
               {!running.has("restock") && <small className="muted">{tools && !tools.stock
                 ? "Needs a free Pixabay API key (PIXABAY_API_KEY in .env.local)."
                 : `For lines rated poor${restockLoose ? " or loose" : ""} (${poorCount} poor, ${looseCount} loose), the AI writes a stock search that fits your script, looks at the ${tools?.stock ?? "stock"} results and downloads the best one (free for commercial use; credits are in each clip's notes). Your old scene stays as an alternative. Run “Check clips with AI” first: earlier ratings were too generous.`}</small>}
+              {renderImagine()}
+              {renderYoutubeClips()}
             </div>}
             {cut.lines.length > 0 && <div className="scene-cut-list">{cut.lines.map((l, i) => renderLine(l, i, cut))}</div>}
             {cut.mode === "script" && cut.segments.length > 0 && <details className="scene-library" id="story-nav-scenes">

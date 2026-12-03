@@ -46,19 +46,22 @@ export function useStoryCuts(ws: Workspace) {
         : j.kind === "stock" ? `Found stock clips for ${j.lines?.length ?? 0} script lines`
         : j.kind === "check" ? "Checked each clip and pinned its moment"
         : j.kind === "restock" ? `Added stock clips for ${j.lines?.length ?? 0} weak lines`
+        : j.kind === "imagine" ? `Added AI pictures for ${j.lines?.length ?? 0} weak lines`
+        : j.kind === "ytclips" ? `Added YouTube clips for ${j.lines?.length ?? 0} weak lines`
         : j.kind === "kdenlive" && j.aiEdit ? "AI-selected clips for Kdenlive"
         : "Rendered a video";
       mutate(d => {
         const cut = d.storyCuts.find(c => c.id === j.cutId);
         if (cut) {
           if (j.assets) for (const a of j.assets) if (!d.assets.some(x => x.id === a.id)) d.assets.push(a);
-          if (j.kind === "restock") {
-            // New stock scenes are added (never replacing the film's scenes), then only the weak lines change.
+          if (j.kind === "restock" || j.kind === "imagine" || j.kind === "ytclips") {
+            // New stock scenes / AI pictures are added (never replacing the film's scenes), then only the weak lines change.
             for (const s of j.segments ?? []) if (!cut.segments.some(x => x.id === s.id)) cut.segments.push(s);
             for (const r of j.lines ?? []) {
               const l = cut.lines.find(x => x.id === r.id);
               if (l && r.sceneId && cut.segments.some(s => s.id === r.sceneId)) {
                 Object.assign(l, { sceneId: r.sceneId, options: r.options.filter(id => cut.segments.some(s => s.id === id)), offset: r.offset, fit: r.fit, query: r.query, stock: r.stock });
+                if (!r.fitNote) delete l.fitNote;
               }
             }
           } else if (j.segments) {
@@ -74,9 +77,9 @@ export function useStoryCuts(ws: Workspace) {
             // Only the clip choices change; keep any text edits made while it ran.
             for (const r of j.lines) {
               const l = cut.lines.find(x => x.id === r.id);
-              if (l && r.sceneId && cut.segments.some(s => s.id === r.sceneId)) Object.assign(l, { sceneId: r.sceneId, options: r.options, offset: r.offset, fit: r.fit });
+              if (l && r.sceneId && cut.segments.some(s => s.id === r.sceneId)) Object.assign(l, { sceneId: r.sceneId, options: r.options, offset: r.offset, fit: r.fit, fitNote: r.fitNote });
             }
-          } else if (j.lines && j.kind !== "restock") {
+          } else if (j.lines && j.kind !== "restock" && j.kind !== "imagine" && j.kind !== "ytclips") {
             // Jobs that build the whole script (auto, stock). Restock returns only the lines it changed (handled above):
             // letting it through here replaced the full script with those few lines.
             cut.lines = j.lines; cut.mode = "script";

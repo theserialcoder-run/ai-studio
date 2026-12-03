@@ -336,3 +336,20 @@ export async function renderParts(parts: RenderPart[], filmVolume: number, workD
   const r = await run(ffmpegBin(), ["-hide_banner", "-loglevel", "error", "-y", "-f", "concat", "-safe", "0", "-i", list, "-c", "copy", "-movflags", "+faststart", outPath], { timeoutMs: 30 * 60_000, signal });
   if (r.code !== 0) throw ffError("Joining the parts", r.stderrTail);
 }
+
+/** Writes `input` (any image) as a JPEG that fills `width`×`height` (scaled up or down, centre-cropped). */
+export async function fitImage(input: string, output: string, width: number, height: number, signal?: AbortSignal): Promise<void> {
+  await requireTools();
+  const r = await run(ffmpegBin(), ["-hide_banner", "-loglevel", "error", "-y", "-i", input,
+    "-vf", `scale=${width}:${height}:force_original_aspect_ratio=increase:flags=lanczos,crop=${width}:${height},setsar=1`,
+    "-frames:v", "1", "-q:v", "2", output], { timeoutMs: 60_000, signal });
+  if (r.code !== 0) throw ffError("Preparing the image", r.stderrTail);
+}
+
+/** Cuts a w×h rectangle at x,y out of an image (e.g. one thumbnail of a YouTube storyboard sheet) into a JPEG. */
+export async function cropImage(input: string, x: number, y: number, w: number, h: number, output: string, signal?: AbortSignal): Promise<void> {
+  await requireTools();
+  const r = await run(ffmpegBin(), ["-hide_banner", "-loglevel", "error", "-y", "-i", input,
+    "-vf", `crop=${Math.round(w)}:${Math.round(h)}:${Math.round(x)}:${Math.round(y)}`, "-frames:v", "1", "-q:v", "3", output], { timeoutMs: 30_000, signal });
+  if (r.code !== 0) throw ffError("Cutting a thumbnail", r.stderrTail);
+}
