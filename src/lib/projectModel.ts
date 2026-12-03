@@ -71,7 +71,7 @@ export function makeAngle(partial: Partial<LocationAngle> = {}): LocationAngle {
 export function makeStoryCut(partial: Partial<StoryCut> = {}): StoryCut {
   const t = nowIso();
   return {
-    id: newId(), title: "Untitled story", mode: "script", script: "", footageNotes: "", cast: [], lines: [], sources: [], style: "life-lesson", instructions: "",
+    id: newId(), title: "Untitled story", mode: "script", onlineSource: "mixed", script: "", footageNotes: "", cast: [], lines: [], sources: [], style: "life-lesson", instructions: "",
     voice: { providerId: "kokoro", voice: "af_heart", speed: 1 }, filmVolume: 0.15, mix: true, segments: [], outputAssetIds: [],
     createdAt: t, updatedAt: t, ...partial,
   };
@@ -242,6 +242,7 @@ export function normalizeProject(raw: unknown): Project {
     return {
       id: id(c.id), title: str(c.title, "Untitled story"),
       mode: c.mode === "script" || c.mode === "stock" ? c.mode : "story",
+      onlineSource: c.onlineSource === "pixabay" || c.onlineSource === "youtube" ? c.onlineSource : "mixed",
       script: str(c.script),
       footageNotes: str(c.footageNotes).slice(0, 4000),
       cast: arr(c.cast).map(m => ({ name: str(m.name), look: str(m.look) })).filter(m => m.name || m.look).slice(0, 30),

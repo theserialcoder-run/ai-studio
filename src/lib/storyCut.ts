@@ -1,5 +1,5 @@
 // PURE helpers for Story Cuts, shared by the browser and the server.
-import type { Asset, ID, StoryCastMember, StoryCutLine, StoryCutSegment } from "./types";
+import type { Asset, ID, OnlineSource, StoryCastMember, StoryCutLine, StoryCutSegment } from "./types";
 import type { FootageCandidate } from "./library";
 
 export interface StoryStyle { id: string; label: string; footage: string; prompt: string }
@@ -174,8 +174,10 @@ export interface StoryJob {
   /** imagine: the image provider and the look every picture shares. */
   imageProvider?: string;
   imageStyle?: string;
-  /** ytclips: only Creative Commons videos. */
+  /** ytclips / stock: only Creative Commons videos. */
   ccOnly?: boolean;
+  /** stock: where it looked (Pixabay, YouTube, or Pixabay then YouTube for poor fits). */
+  onlineSource?: OnlineSource;
   error: string | null;
   notes: string;
   createdAt: string;

@@ -2,6 +2,7 @@
 // ▶ Preview: plays a short sample of the chosen voice without creating a voiceover.
 // The server makes each voice's sample once (Kokoro: a few seconds, locally) and caches it.
 import { useEffect, useRef, useState } from "react";
+import { trackMedia } from "./NowPlaying";
 
 const loaded = new Map<string, string>(); // "provider/voice" → object URL (this browser tab)
 
@@ -39,6 +40,7 @@ export function VoicePreview({ providerId, voice, cloud }: { providerId: string;
     audio.current?.pause();
     const a = new Audio(url);
     audio.current = a;
+    trackMedia(a, `Voice preview: ${voice}`);
     a.onended = () => setState("idle");
     a.onerror = () => { setState("idle"); setError("The browser couldn't play the sample."); };
     setState("playing");

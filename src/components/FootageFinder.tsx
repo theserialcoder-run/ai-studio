@@ -181,7 +181,7 @@ export function FootageFinder({ cut, dl, job, onFind, onCancel }: {
 
   return (
     <div className="footage-finder">
-      <h4>Find footage online <small className="muted">· optional</small></h4>
+      <h4>Download whole videos to use as your footage <small className="muted">· optional</small></h4>
       <p className="muted small">
         The AI reads your script and notes, then searches YouTube and the Internet Archive (free public-domain films). You choose what to download.
         Downloads go to the Video Library and into this story; then press “Find clips for my script”.

@@ -163,6 +163,8 @@ export interface StockOption {
   query: string; // search that found it
 }
 
+export type OnlineSource = "mixed" | "pixabay" | "youtube";
+
 /** Script/stock mode: one narration line shown over one chosen scene. */
 export interface StoryCutLine {
   id: ID;
@@ -184,9 +186,11 @@ export interface StoryCastMember {
 export interface StoryCut {
   id: ID;
   title: string;
-  /** "story": AI writes a story for the scenes. "script": AI picks a scene from the user's film per line.
-   *  "stock": AI finds free stock clips (Pexels) per line. */
+  /** "story": AI writes a story for the scenes. "script": AI picks a scene from the user's own footage per line.
+   *  "stock": clips from the internet per line (Pixabay and/or YouTube, see `onlineSource`). */
   mode: "story" | "script" | "stock";
+  /** Stock mode: where to look. "mixed" = Pixabay, then YouTube for lines the AI rates poor. */
+  onlineSource: OnlineSource;
   script: string;
   /** Script mode: what footage to look for online (films, styles, links); used to plan YouTube/Archive searches. */
   footageNotes: string;
