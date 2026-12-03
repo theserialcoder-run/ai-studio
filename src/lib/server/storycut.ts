@@ -120,7 +120,7 @@ async function loadCut(projectId: string, cutId: string): Promise<StoryCut> {
 }
 
 /** Validates and queues a background job. */
-export async function startStoryJob(projectId: string, body: { kind?: unknown; cutId?: unknown; overwrite?: unknown; sensitivity?: unknown; rescan?: unknown; resume?: unknown; youtube?: unknown; archive?: unknown; ccOnly?: unknown; skipVoice?: unknown; aiEdit?: unknown; analyzeAudio?: unknown; editPrompt?: unknown; musicChoice?: unknown; musicCandidates?: unknown; retrySourceJobId?: unknown; recheckClips?: unknown; lineIds?: unknown; includeLoose?: unknown; imageProvider?: unknown; imageStyle?: unknown; approvedPaid?: unknown }): Promise<StoryJob> {
+export async function startStoryJob(projectId: string, body: { kind?: unknown; cutId?: unknown; overwrite?: unknown; sensitivity?: unknown; rescan?: unknown; resume?: unknown; youtube?: unknown; archive?: unknown; ccOnly?: unknown; skipVoice?: unknown; aiEdit?: unknown; analyzeAudio?: unknown; editPrompt?: unknown; musicChoice?: unknown; musicCandidates?: unknown; retrySourceJobId?: unknown; recheckClips?: unknown; lineIds?: unknown; includeLoose?: unknown; recheckAll?: unknown; imageProvider?: unknown; imageStyle?: unknown; approvedPaid?: unknown }): Promise<StoryJob> {
   const kind = body.kind as StoryJobKind;
   if (!["detect", "describe", "render", "auto", "stock", "check", "kdenlive", "footage-search", "restock", "imagine", "ytclips"].includes(kind)) bad("kind must be detect, describe, render, auto, stock, check, kdenlive, footage-search, restock, imagine or ytclips.");
   const cut = await loadCut(projectId, String(body.cutId ?? ""));
@@ -176,12 +176,15 @@ export async function startStoryJob(projectId: string, body: { kind?: unknown; c
   let reusedReview: { lines: StoryCutLine[]; notes: string } | undefined;
   // Resuming a check: the line ids the interrupted check (and the checks it resumed) finished.
   let resumeDone: ID[] | undefined;
+  // A check covers every line only when asked; a resumed check keeps the scope of the check it continues.
+  let recheckAll = kind === "check" && body.recheckAll === true;
   if (kind === "check" && body.retrySourceJobId !== undefined) {
     const previous = typeof body.retrySourceJobId === "string"
       ? (await readSideFile<StoryJob[]>(projectId, "storycuts", [])).find(j => j.id === body.retrySourceJobId && j.kind === "check" && j.cutId === cut.id)
       : undefined;
     if (!previous) bad("The interrupted check is no longer available. Press “Check clips with AI” to check every clip again.");
     resumeDone = previous!.checkedIds ?? [];
+    recheckAll = previous!.recheckAll !== false;
   } else if (body.retrySourceJobId !== undefined) {
     if (kind !== "kdenlive" || !aiEdit || typeof body.retrySourceJobId !== "string" || !isValidId(body.retrySourceJobId)) {
       bad("A previous AI Kdenlive job can only be reused for an AI Kdenlive retry.");
@@ -248,6 +251,7 @@ export async function startStoryJob(projectId: string, body: { kind?: unknown; c
     ...(includeLoose ? { includeLoose } : {}),
     ...(kind === "imagine" ? { imageProvider: imageProviderId, imageStyle } : {}),
     ...(kind === "ytclips" ? { ccOnly: body.ccOnly === true } : {}),
+    ...(kind === "check" ? { recheckAll } : {}),
   };
   await updateSideFile<StoryJob[]>(projectId, "storycuts", [], cur => [job, ...cur].slice(0, MAX_RECORDS));
   active.set(job.id, "");
@@ -269,7 +273,7 @@ export async function startStoryJob(projectId: string, body: { kind?: unknown; c
       if (kind === "describe") await runDescribe(projectId, fresh, job, overwrite, progress, controller.signal);
       if (kind === "render") await runRender(projectId, fresh, job, progress, controller.signal);
       if (kind === "kdenlive") await runKdenlive(projectId, fresh, job, progress, controller.signal, skipVoice, reusedReview, savedDrafts);
-      if (kind === "check") await runCheck(projectId, fresh, job, resume, resumeDone, progress, controller.signal);
+      if (kind === "check") await runCheck(projectId, fresh, job, resume, resumeDone, recheckAll, progress, controller.signal);
       if (kind === "auto") await runAuto(projectId, fresh, job, sensitivity, rescan, progress, controller.signal);
       if (kind === "footage-search") {
         await runFootageSearch(projectId, fresh, job, {
@@ -786,7 +790,7 @@ async function matchFor(cut: StoryCut, progress?: (m: string) => void, signal?: 
 
 /* ------------------------------------------- visual check (script mode) */
 
-const CHECK_BATCH = 3; // lines per AI call
+const CHECK_BATCH = 6; // lines per AI call (each call counts against Gemini's free daily request limit)
 const CHECK_CANDIDATES = 3; // scenes looked at per line
 const CHECK_STEP = 1.5; // about one frame per this many seconds of scene
 const CHECK_MAX_FRAMES = 6;
@@ -814,7 +818,7 @@ Return JSON only, with the fields in this order: {"lines":[{"line":<number>,"sub
  * Keeps what was checked if the AI stops part-way.
  */
 /** `skip`: true = lines that have a rating; a set = those line ids (already done by an interrupted check). */
-async function checkClips(projectId: string, cut: StoryCut, input: StoryCutLine[], progress: (m: string) => void, onBatch?: (lines: StoryCutLine[], checkedIds: ID[]) => Promise<void>, skip: boolean | Set<ID> = false, signal?: AbortSignal, editPrompt = "", includeAllOptions = false): Promise<{ lines: StoryCutLine[]; notes: string; checkedIds: ID[] }> {
+async function checkClips(projectId: string, cut: StoryCut, input: StoryCutLine[], progress: (m: string) => void, onBatch?: (lines: StoryCutLine[], checkedIds: ID[]) => Promise<void>, skip: boolean | Set<ID> = false, signal?: AbortSignal, editPrompt = "", includeAllOptions = false): Promise<{ lines: StoryCutLine[]; notes: string; checkedIds: ID[]; stopped: string }> {
   const lines = input.map(l => ({ ...l, options: [...l.options] }));
   const segById = new Map(cut.segments.map(s => [s.id, s]));
   const skipped = (l: StoryCutLine) => skip === true ? !!l.fit : skip instanceof Set && skip.has(l.id);
@@ -866,11 +870,23 @@ async function checkClips(projectId: string, cut: StoryCut, input: StoryCutLine[
         }
       }
       const direction = editPrompt.trim() ? `\nEDITOR'S DIRECTION (use this to guide the visual choice, while still selecting only among the shown clips):\n${editPrompt.trim()}\n` : "";
-      const r = await chat({
-        system: CHECK_SYSTEM, json: true, maxTokens: 2048, onRetry: progress, signal, judge: true,
-        messages: [{ role: "user", content: `The images below are in order.${direction}\n${text.join("\n")}\n\nAnswer for lines 1–${batch.length}.`, images }],
-      });
-      const data = parseJsonObject(r.text);
+      // Room for the model's hidden thinking, which counts against the limit (2,048 cut answers off mid-JSON).
+      // A broken answer is asked for once more before the check stops.
+      let data: Record<string, unknown> = {};
+      for (let attempt = 0; ; attempt++) {
+        try {
+          const r = await chat({
+            system: CHECK_SYSTEM, json: true, maxTokens: 8192, onRetry: progress, signal, judge: true,
+            messages: [{ role: "user", content: `The images below are in order.${direction}\n${text.join("\n")}\n\nAnswer for lines 1–${batch.length}.`, images }],
+          });
+          data = parseJsonObject(r.text);
+          break;
+        } catch (e) {
+          const broken = e instanceof ProviderError && /valid JSON|cut off/.test(e.message);
+          if (!broken || attempt >= 1) throw e;
+          progress("The AI's answer was broken; asking again…");
+        }
+      }
       const answers = Array.isArray(data.lines) ? data.lines as { line?: unknown; pick?: unknown; rank?: unknown; start?: unknown; fit?: unknown; subject?: unknown; shows?: unknown }[] : [];
       const answeredIds = new Set(answers.flatMap(a => {
         const line = batch[sceneNumber(a.line) - 1];
@@ -919,6 +935,7 @@ async function checkClips(projectId: string, cut: StoryCut, input: StoryCutLine[
   return {
     lines,
     checkedIds,
+    stopped: stopped.trim(),
     notes: `Looked at the frames of ${checked} clips: ${fits.good} fit well, ${fits.loose} loosely, ${fits.poor} poorly${fits.poor ? " (marked “poor fit”: choose another scene for those)" : ""}.`
       + `${switched ? ` Switched ${switched} to a better suggestion.` : ""} Each clip now starts at its best moment.${stopped}`,
   };
@@ -928,17 +945,24 @@ async function checkClips(projectId: string, cut: StoryCut, input: StoryCutLine[
  * `resume`: continue an interrupted check. With `done` (the line ids the interrupted check finished) only the
  * others are checked again, even if they carry older ratings; without it, only lines that have no rating.
  */
-async function runCheck(projectId: string, cut: StoryCut, job: StoryJob, resume: boolean, done: ID[] | undefined, progress: (m: string) => void, signal: AbortSignal) {
+async function runCheck(projectId: string, cut: StoryCut, job: StoryJob, resume: boolean, done: ID[] | undefined, recheckAll: boolean, progress: (m: string) => void, signal: AbortSignal) {
   throwIfAborted(signal);
-  const skip: boolean | Set<ID> = resume ? (done ? new Set(done) : true) : false;
-  const open = cut.lines.filter(l => l.sceneId && l.text.trim() && !(skip === true ? l.fit : skip instanceof Set && skip.has(l.id)));
-  if (resume && !open.length) {
-    await patch(projectId, job.id, { status: "succeeded", notes: "Every clip was already checked.", finishedAt: nowIso() });
+  // Skipped: lines an interrupted check already finished, and (unless every line is wanted) lines with a rating.
+  const skip: boolean | Set<ID> = resume && !done ? true
+    : new Set([...(done ?? []), ...(recheckAll ? [] : cut.lines.filter(l => l.fit).map(l => l.id))]);
+  const open = cut.lines.filter(l => l.sceneId && l.text.trim() && !(skip === true ? l.fit : skip.has(l.id)));
+  if (!open.length) {
+    await patch(projectId, job.id, { status: "succeeded", notes: resume || recheckAll ? "Every clip was already checked." : "Every line already has a rating. Tick “Re-check all lines” to check them all again.", finishedAt: nowIso() });
     return;
   }
+  progress(`Checking ${open.length} of ${cut.lines.length} lines${recheckAll ? "" : " (the ones without a rating)"}…`);
   const r = await checkClips(projectId, cut, cut.lines, progress, (l, ids) => patch(projectId, job.id, { lines: l, checkedIds: ids }), skip, signal);
   throwIfAborted(signal);
-  await patch(projectId, job.id, { status: "succeeded", lines: r.lines, checkedIds: r.checkedIds, notes: r.notes, finishedAt: nowIso() });
+  // Stopped part-way: failed (with the finished lines kept), so the UI offers Resume for the rest.
+  await patch(projectId, job.id, {
+    status: r.stopped ? "failed" : "succeeded", lines: r.lines, checkedIds: r.checkedIds, notes: r.notes,
+    ...(r.stopped ? { error: `${r.stopped.replace(/run “Check clips” again to finish\.$/, "")} Press Resume to check the rest.` } : {}), finishedAt: nowIso(),
+  });
 }
 
 /* ----------------------------------------------------------- stock mode */

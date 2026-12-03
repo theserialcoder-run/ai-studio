@@ -182,12 +182,14 @@ export async function searchFootage(body: { query?: unknown; youtube?: unknown; 
 /* --------------------------------------------------------------- search plan */
 
 const PLAN_SYSTEM = `You find real footage on YouTube and the Internet Archive for a narrated YouTube video.
-You get the creator's narration script and, optionally, notes about the footage they want (films, styles, places, links).
-Write 3–8 search queries that together cover what the script needs to show:
-- Search only for things a viewer SEES (people, places, actions, moods, eras). Never search for sounds, music or sound effects: the narration and any sounds are added later.
-- Each query is 2–7 words, phrased like real video titles ("foggy forest drone 4k", "1920s silent horror film full movie", "old man walking alone city night").
+You get the creator's narration script and, optionally, notes about the footage they want (films, genres, styles, places, links).
+Write 3–8 search queries for videos that contain real scenes showing what the script talks about:
+- The creator's notes come first: if they ask for a kind of footage (e.g. "Bollywood comedy scenes", "office sitcom", "1950s cartoons"), every query follows it.
+- Search for what the script MEANS, never word by word, and only for things a viewer SEES (people, places, actions, reactions, moods). Read idioms by meaning: "drop a too honest joke in the group chat" = someone laughing while texting friends. Never search for sounds or music.
+- Aim for videos full of people acting out moments: film or TV scenes, comedy sketches, short films, vlogs, cinematic b-roll of everyday life.
+- Never add "stock footage", "free stock video", "no copyright" or "compilation": on YouTube those find title cards, watermarks and videos about stock sites. Avoid tutorials, reviews, reaction videos, news and talking heads.
+- Each query is 3–7 words, phrased like a real video title ("awkward first date movie scene", "guy texting nervously at night short film").
 - If the notes or the script's [bracket notes] name specific films, shows or videos, add a search for each by name.
-- Prefer long, clean footage: add words like "full movie", "4k", "no copyright", "stock footage", "b-roll" where they help. Avoid reaction videos, reviews and talking heads.
 - Order them by how much of the script they cover, most first.
 Return JSON only: {"searches":[{"query":"…","why":"which part of the script it covers, in a few words"}]}`;
 
@@ -230,7 +232,8 @@ export async function planSearches(projectId: string, body: { cutId?: unknown; n
   }
   try {
     const prompt = [`SCRIPT:\n${cut.script.slice(0, 20000) || "(none yet)"}`, notesText ? `FOOTAGE NOTES FROM THE CREATOR:\n${notesText}` : ""].filter(Boolean).join("\n\n");
-    const r = await chat({ system: PLAN_SYSTEM, json: true, maxTokens: 2048, signal, messages: [{ role: "user", content: prompt }] });
+    // Judge mode: never the "lite" fallback (it wrote stock-site searches that found title cards and watermarks).
+    const r = await chat({ system: PLAN_SYSTEM, json: true, maxTokens: 2048, signal, judge: true, messages: [{ role: "user", content: prompt }] });
     const t = r.text.trim().replace(/^```(?:json)?/i, "").replace(/```$/, "").trim();
     const a = t.indexOf("{"), b = t.lastIndexOf("}");
     const data = JSON.parse(a >= 0 && b > a ? t.slice(a, b + 1) : t) as { searches?: { query?: unknown; why?: unknown }[] };

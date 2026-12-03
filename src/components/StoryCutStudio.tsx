@@ -54,6 +54,7 @@ export function StoryCutStudio() {
   const [imageProviderId, setImageProviderId] = useState("");
   const [imageStyle, setImageStyle] = useState(DEFAULT_IMAGE_STYLE);
   const [ytCcOnly, setYtCcOnly] = useState(false);
+  const [recheckAll, setRecheckAll] = useState(false);
   const [skipKdenliveVoice, setSkipKdenliveVoice] = useState(false);
   const [kdenliveEditPrompt, setKdenliveEditPrompt] = useState(`Keep the script order and narration timing. Do not rewrite the narration or download anything.
 
@@ -180,7 +181,7 @@ Do not add text overlays. Report any sound with no suitable file instead of forc
     }
   }
 
-  async function start(kind: StoryJobView["kind"], extra: { overwrite?: boolean; sensitivity?: number; rescan?: boolean; resume?: boolean; youtube?: boolean; archive?: boolean; ccOnly?: boolean; skipVoice?: boolean; aiEdit?: boolean; analyzeAudio?: boolean; editPrompt?: string; musicChoice?: string; musicCandidates?: ID[]; retrySourceJobId?: ID; recheckClips?: boolean; lineIds?: ID[]; includeLoose?: boolean; imageProvider?: string; imageStyle?: string; approvedPaid?: boolean } = {}) {
+  async function start(kind: StoryJobView["kind"], extra: { overwrite?: boolean; sensitivity?: number; rescan?: boolean; resume?: boolean; youtube?: boolean; archive?: boolean; ccOnly?: boolean; skipVoice?: boolean; aiEdit?: boolean; analyzeAudio?: boolean; editPrompt?: string; musicChoice?: string; musicCandidates?: ID[]; retrySourceJobId?: ID; recheckClips?: boolean; lineIds?: ID[]; includeLoose?: boolean; recheckAll?: boolean; imageProvider?: string; imageStyle?: string; approvedPaid?: boolean } = {}) {
     if (!cut) return;
     setBusy(kind);
     try {
@@ -748,6 +749,7 @@ Do not add text overlays. Report any sound with no suitable file instead of forc
   const poorCount = cut.lines.filter(l => l.fit === "poor" && l.text.trim()).length;
   const looseCount = cut.lines.filter(l => l.fit === "loose" && l.text.trim()).length;
   const weakCount = poorCount + (restockLoose ? looseCount : 0);
+  const unrated = linesWithScene.filter(l => !l.fit && l.text.trim()).length;
   const narrationWords = lineMode
     ? linesWithScene.reduce((n, l) => n + countWords(l.text), 0)
     : used.reduce((n, s) => n + countWords(s.narration), 0);
@@ -946,12 +948,16 @@ Do not add text overlays. Report any sound with no suitable file instead of forc
             {cut.lines.length > 0 && <p className="muted small">Click a picture to play exactly the part that goes into the video. ◀ Earlier / Later ▶ moves it within the scene. Click a small thumbnail to swap in another suggestion, or “Choose scene…” to browse every scene.</p>}
             {linesWithScene.length > 0 && <div className="find-clips">
               <div className="button-row">
-                <button className="button secondary" disabled={!!busy || running.has("check") || running.has("auto")} onClick={() => void start("check")}>
-                  {running.has("check") ? "Checking clips…" : "Check clips with AI"}
+                <button className="button secondary" disabled={!!busy || running.has("check") || running.has("auto")} onClick={() => void start("check", { recheckAll: recheckAll || !unrated })}>
+                  {running.has("check") ? "Checking clips…" : recheckAll || !unrated ? `Check all ${linesWithScene.length} clips with AI` : `Check ${unrated} unrated clip${unrated === 1 ? "" : "s"} with AI`}
                 </button>
+                {unrated > 0 && unrated < linesWithScene.length && <label className="check inline">
+                  <input type="checkbox" checked={recheckAll} onChange={e => setRecheckAll(e.target.checked)} />
+                  <span>Re-check all lines</span>
+                </label>}
               </div>
               {renderLive(cutJobs.find(j => j.kind === "check"))}
-              {!running.has("check") && <small className="muted">The AI looks at frames from each line&apos;s clip and its alternatives, keeps the one that shows the line best, starts it at the right moment and rates the fit strictly: “poor” means the pictures don&apos;t show what the line is about. About 1–3 minutes for 30 lines.</small>}
+              {!running.has("check") && <small className="muted">The AI looks at frames from each line&apos;s clip and its alternatives, keeps the one that shows the line best, starts it at the right moment and rates the fit strictly: “poor” means the pictures don&apos;t show what the line is about. Lines that already have a rating are skipped unless you tick “Re-check all lines”; replacing a clip or editing a line clears its rating. About 1–3 minutes for 30 lines.</small>}
               <div className="button-row">
                 <button className="button secondary" disabled={!!busy || running.has("restock") || running.has("check") || running.has("auto") || !weakCount || (!!tools && !tools.stock)}
                   onClick={() => void start("restock", { includeLoose: restockLoose })}>
