@@ -6,7 +6,7 @@ import { existsSync, promises as fs } from "node:fs";
 import path from "node:path";
 import { nowIso } from "../projectModel";
 import { linePiece, segmentLength, speakSeconds, styleById, wordBudget, CAMERA_MOVES, MOTION_STRENGTHS, TRANSITION_STYLES, type CameraMove, type KdenliveBlueprintDraft, type KdenliveEditPlan, type MotionStrength, type TransitionStyle, type StoryDraft, type StoryFootageSearch, type StoryJob, type StoryJobKind, type StoryJobView } from "../storyCut";
-import type { ID, StoryCut, StoryCutLine, StoryCutSegment } from "../types";
+import type { Asset, ID, OnlineSource, StoryCut, StoryCutLine, StoryCutSegment } from "../types";
 import { audioProvider, parseWav, trimWavSilence } from "./ai/audio";
 import { matchAudioContent, type AudioMatch, type AudioMatchTarget } from "./audioAnalysis";
 import { fileKind, type AudioCueKind } from "../audioMatch";
@@ -15,7 +15,7 @@ import { activeLlm, chat } from "./ai/llm";
 import { planSearches, searchFootage } from "./footage";
 import { imagineLines, requireStoryImageProvider } from "./imagine";
 import { youtubeClipsForLines } from "./youtubeClips";
-import { fetchStock, restockLines, runStockSearch, searchStock, secondsFor, stockConfigured } from "./stock";
+import { fetchStock, planScriptLines, restockLines, runStockSearch, searchStock, secondsFor, stockConfigured } from "./stock";
 import { detectScenes, extractFrame, extractFreezeFrame, extractFramesEvery, mediaTools, probe, probeAudioDuration, renderParts, type Probe, type RenderPart } from "./media";
 import { processState } from "./processState";
 import { buildKdenlive, buildSrt, FPS, kdenliveLumaDir, openInKdenlive, type KdenliveAudioCue, type KdenliveClip, type KdenliveOverlayCue } from "./kdenlive";
@@ -120,15 +120,17 @@ async function loadCut(projectId: string, cutId: string): Promise<StoryCut> {
 }
 
 /** Validates and queues a background job. */
-export async function startStoryJob(projectId: string, body: { kind?: unknown; cutId?: unknown; overwrite?: unknown; sensitivity?: unknown; rescan?: unknown; resume?: unknown; youtube?: unknown; archive?: unknown; ccOnly?: unknown; skipVoice?: unknown; aiEdit?: unknown; analyzeAudio?: unknown; editPrompt?: unknown; musicChoice?: unknown; musicCandidates?: unknown; retrySourceJobId?: unknown; recheckClips?: unknown; lineIds?: unknown; includeLoose?: unknown; recheckAll?: unknown; imageProvider?: unknown; imageStyle?: unknown; approvedPaid?: unknown }): Promise<StoryJob> {
+export async function startStoryJob(projectId: string, body: { kind?: unknown; cutId?: unknown; overwrite?: unknown; sensitivity?: unknown; rescan?: unknown; resume?: unknown; youtube?: unknown; archive?: unknown; ccOnly?: unknown; skipVoice?: unknown; aiEdit?: unknown; analyzeAudio?: unknown; editPrompt?: unknown; musicChoice?: unknown; musicCandidates?: unknown; retrySourceJobId?: unknown; recheckClips?: unknown; lineIds?: unknown; includeLoose?: unknown; recheckAll?: unknown; onlineSource?: unknown; imageProvider?: unknown; imageStyle?: unknown; approvedPaid?: unknown }): Promise<StoryJob> {
   const kind = body.kind as StoryJobKind;
   if (!["detect", "describe", "render", "auto", "stock", "check", "kdenlive", "footage-search", "restock", "imagine", "ytclips"].includes(kind)) bad("kind must be detect, describe, render, auto, stock, check, kdenlive, footage-search, restock, imagine or ytclips.");
   const cut = await loadCut(projectId, String(body.cutId ?? ""));
   if (kind !== "describe" && kind !== "stock" && kind !== "footage-search" && kind !== "restock") { const t = await mediaTools(); if (!t.ok) bad(t.error!); }
   if (kind === "footage-search" && body.youtube === false && body.archive !== true) bad("Choose YouTube and/or the Internet Archive.");
+  const onlineSource: OnlineSource = body.onlineSource === "pixabay" || body.onlineSource === "youtube" || body.onlineSource === "mixed" ? body.onlineSource : cut.onlineSource;
   if (kind === "stock") {
     if (!cut.script.trim()) bad("Paste your script first.");
-    if (!stockConfigured()) bad("Stock clips need a free Pixabay API key: sign up at pixabay.com, copy your key from pixabay.com/api/docs, add PIXABAY_API_KEY=… to .env.local, then restart Wonderboy.");
+    if (onlineSource !== "youtube" && !stockConfigured()) bad("Stock clips need a free Pixabay API key: sign up at pixabay.com, copy your key from pixabay.com/api/docs, add PIXABAY_API_KEY=… to .env.local, then restart Wonderboy. (Or choose “YouTube only”.)");
+    if (onlineSource === "youtube" && !activeLlm()) bad("YouTube clips need the AI (it looks at the thumbnails). Set GEMINI_API_KEY in .env.local, then restart Wonderboy.");
   }
   if ((kind === "detect" || kind === "auto") && !cut.sources.length) bad("Add your film (or clips) first.");
   if (kind === "auto") {
@@ -136,7 +138,7 @@ export async function startStoryJob(projectId: string, body: { kind?: unknown; c
     if (!activeLlm()) bad("Finding clips needs the AI. Set GEMINI_API_KEY in .env.local (free at aistudio.google.com), then restart Wonderboy.");
   }
   if (kind === "check") {
-    if (cut.mode !== "script") bad("Checking clips works on your own footage (script mode).");
+    if (cut.mode !== "script" && cut.mode !== "stock") bad("Checking clips works on script lines (your own footage or clips from the internet).");
     if (!cut.lines.some(l => l.sceneId && l.text.trim())) bad("No line has a clip to check yet. Find clips for your script first.");
     if (!activeLlm()) bad("Checking clips needs the AI. Set GEMINI_API_KEY in .env.local (free at aistudio.google.com), then restart Wonderboy.");
   }
@@ -147,13 +149,13 @@ export async function startStoryJob(projectId: string, body: { kind?: unknown; c
   const imageProviderId = kind === "imagine" && typeof body.imageProvider === "string" ? body.imageProvider : "";
   const imageStyle = kind === "imagine" && typeof body.imageStyle === "string" ? body.imageStyle.trim().slice(0, 500) : "";
   if (kind === "imagine") {
-    if (cut.mode !== "script") bad("AI pictures for weak lines work in script mode.");
+    if (cut.mode !== "script" && cut.mode !== "stock") bad("AI pictures for weak lines work on script lines.");
     const { info } = requireStoryImageProvider(imageProviderId);
     // Paid models only start after the user saw the price and confirmed.
     if (info.billing === "paid" && body.approvedPaid !== true) bad(`${info.label} is paid (${info.costNote}). Confirm the price to continue.`);
   }
   if (weakLineJob) {
-    if (cut.mode !== "script") bad("Replacing weak clips works in script mode.");
+    if (cut.mode !== "script" && cut.mode !== "stock") bad("Replacing weak clips works on script lines.");
     if (kind === "restock" && !stockConfigured()) bad("Stock clips need a free Pixabay API key: sign up at pixabay.com, copy your key from pixabay.com/api/docs, add PIXABAY_API_KEY=… to .env.local, then restart Wonderboy.");
     const chosen = Array.isArray(body.lineIds) ? new Set(body.lineIds.filter((x): x is string => typeof x === "string")) : null;
     restockIds = cut.lines.filter(l => l.text.trim() && (chosen ? chosen.has(l.id) : l.fit === "poor" || (includeLoose && l.fit === "loose"))).map(l => l.id);
@@ -252,6 +254,7 @@ export async function startStoryJob(projectId: string, body: { kind?: unknown; c
     ...(kind === "imagine" ? { imageProvider: imageProviderId, imageStyle } : {}),
     ...(kind === "ytclips" ? { ccOnly: body.ccOnly === true } : {}),
     ...(kind === "check" ? { recheckAll } : {}),
+    ...(kind === "stock" ? { onlineSource, ...(onlineSource !== "pixabay" ? { ccOnly: body.ccOnly === true } : {}) } : {}),
   };
   await updateSideFile<StoryJob[]>(projectId, "storycuts", [], cur => [job, ...cur].slice(0, MAX_RECORDS));
   active.set(job.id, "");
@@ -297,10 +300,7 @@ export async function startStoryJob(projectId: string, body: { kind?: unknown; c
         throwIfAborted(controller.signal);
         await patch(projectId, job.id, { status: "succeeded", lines: r.lines, segments: r.segments, assets: r.assets, notes: r.notes, finishedAt: nowIso() });
       }
-      if (kind === "stock") {
-        const r = await runStockSearch(projectId, fresh, progress, part => patch(projectId, job.id, { lines: part.lines, segments: part.segments, assets: part.assets, notes: part.notes }), controller.signal);
-        await patch(projectId, job.id, { status: "succeeded", lines: r.lines, segments: r.segments, assets: r.assets, notes: r.notes, finishedAt: nowIso() });
-      }
+      if (kind === "stock") await runOnline(projectId, fresh, job, onlineSource, body.ccOnly === true, progress, controller.signal);
     } catch (e) {
       const cancelled = controller.signal.aborted;
       const message = cancelled ? "Cancelled." : e instanceof ProviderError || e instanceof StorageError ? e.message : `Unexpected error: ${e instanceof Error ? e.message : String(e)}`;
@@ -966,6 +966,76 @@ async function runCheck(projectId: string, cut: StoryCut, job: StoryJob, resume:
 }
 
 /* ----------------------------------------------------------- stock mode */
+
+interface OnlinePart { lines: StoryCutLine[]; segments: StoryCutSegment[]; assets: Asset[]; notes: string }
+
+/** Lines changed by a weak-line step replace theirs; its new clips are added. */
+function mergeOnline(base: OnlinePart, part: OnlinePart, notes: string): OnlinePart {
+  const changed = new Map(part.lines.map(l => [l.id, l]));
+  return {
+    lines: base.lines.map(l => changed.get(l.id) ?? l),
+    segments: [...base.segments, ...part.segments.filter(s => !base.segments.some(b => b.id === s.id))],
+    assets: [...base.assets, ...part.assets.filter(a => !base.assets.some(b => b.id === a.id))],
+    notes,
+  };
+}
+
+/**
+ * Stock mode ("My script + clips from the internet"): a clip per line from
+ * - "pixabay": Pixabay only (first result per line, no AI judging);
+ * - "youtube": YouTube only (the AI picks the moment from each video's thumbnails);
+ * - "mixed": Pixabay, then the AI checks those clips (6 lines per request) and lines rated poor, or with
+ *   nothing found, get a YouTube clip. A failing YouTube step keeps the Pixabay results.
+ * Partial results are saved as it goes.
+ */
+async function runOnline(projectId: string, cut: StoryCut, job: StoryJob, source: OnlineSource, ccOnly: boolean, progress: (m: string) => void, signal: AbortSignal) {
+  const save = (r: OnlinePart) => patch(projectId, job.id, { lines: r.lines, segments: r.segments, assets: r.assets, notes: r.notes });
+  const finish = (r: OnlinePart) => patch(projectId, job.id, { status: "succeeded", lines: r.lines, segments: r.segments, assets: r.assets, notes: r.notes, finishedAt: nowIso() });
+
+  if (source === "youtube") {
+    const plan = await planScriptLines(cut, progress, signal);
+    const base: OnlinePart = {
+      lines: plan.lines.map(p => ({ id: randomUUID(), text: p.text, sceneId: null, options: [], offset: 0, fit: "" as const, query: p.query, stock: [] })),
+      segments: [], assets: [], notes: `${plan.lines.length} lines planned from ${plan.by}.`,
+    };
+    await save(base);
+    const yt = await youtubeClipsForLines(projectId, { ...cut, lines: base.lines, segments: [] }, base.lines.map(l => l.id), ccOnly, progress,
+      part => save(mergeOnline(base, part, part.notes)), signal);
+    await finish(mergeOnline(base, yt, `${base.notes} ${yt.notes}`));
+    return;
+  }
+
+  const stock: OnlinePart = await runStockSearch(projectId, cut, progress, save, signal);
+  if (source === "pixabay") { await finish(stock); return; }
+  if (!activeLlm()) { await finish({ ...stock, notes: `${stock.notes} YouTube was skipped: it needs the AI (GEMINI_API_KEY).` }); return; }
+
+  // Mixed: rate the Pixabay clips, then YouTube for the poor ones and lines with nothing.
+  let base = stock;
+  let checkNote = "";
+  if (stock.lines.some(l => l.sceneId)) {
+    progress("Checking the Pixabay clips with AI…");
+    try {
+      const c = await checkClips(projectId, { ...cut, lines: stock.lines, segments: stock.segments }, stock.lines, progress, l => save({ ...stock, lines: l }), false, signal);
+      base = { ...stock, lines: c.lines };
+      checkNote = ` ${c.notes}`;
+    } catch (e) {
+      if (signal.aborted) throw e;
+      checkNote = ` The AI couldn't check the Pixabay clips (${e instanceof Error ? e.message.slice(0, 200) : String(e)}), so only lines with nothing found went to YouTube.`;
+    }
+    await save(base);
+  }
+  const weak = base.lines.filter(l => l.text.trim() && (!l.sceneId || l.fit === "poor")).map(l => l.id);
+  if (!weak.length) { await finish({ ...base, notes: `${stock.notes}${checkNote} No line needed YouTube.` }); return; }
+  progress(`Looking on YouTube for ${weak.length} line${weak.length === 1 ? "" : "s"} Pixabay couldn't show…`);
+  try {
+    const yt = await youtubeClipsForLines(projectId, { ...cut, lines: base.lines, segments: base.segments }, weak, ccOnly, progress,
+      part => save(mergeOnline(base, part, part.notes)), signal);
+    await finish(mergeOnline(base, yt, `${stock.notes}${checkNote} YouTube: ${yt.notes}`));
+  } catch (e) {
+    if (signal.aborted) throw e;
+    await finish({ ...base, notes: `${stock.notes}${checkNote} The YouTube step failed (${e instanceof Error ? e.message.slice(0, 300) : String(e)}); the Pixabay clips are kept. Use “Find YouTube clips” on the weak lines to try again.` });
+  }
+}
 
 async function loadLine(projectId: string, body: { cutId?: unknown; lineId?: unknown }) {
   const cut = await loadCut(projectId, String(body.cutId ?? ""));

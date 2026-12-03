@@ -287,7 +287,7 @@ export async function fetchStock(projectId: string, option: StockOption, signal?
 
 /* ------------------------------------------------------- planning lines */
 
-interface PlannedLine { text: string; query: string; kind: "video" | "photo" }
+export interface PlannedLine { text: string; query: string; kind: "video" | "photo" }
 
 const PLAN_SYSTEM = `You prepare a narrated YouTube script for free stock footage.
 The script may contain production notes in [brackets] or (parentheses): timestamps, section titles, and the clips/images/scenes the creator wants.
@@ -385,12 +385,18 @@ export interface StockResult { lines: StoryCutLine[]; segments: StoryCutSegment[
  * Plans lines from the script, searches each, downloads the top pick.
  * `save` is called after every line so partial results survive a failure (e.g. the hourly limit).
  */
-export async function runStockSearch(projectId: string, cut: StoryCut, progress: (m: string) => void, save: (r: StockResult) => Promise<void>, signal?: AbortSignal): Promise<StockResult> {
-  requireProvider();
+/** Splits the script into narration lines with a stock search each (AI, or bracket notes without a key). */
+export async function planScriptLines(cut: StoryCut, progress: (m: string) => void, signal?: AbortSignal): Promise<{ lines: PlannedLine[]; by: string }> {
   progress("Reading your script…");
   const maxWords = Math.max(12, wordBudget(9, cut.voice.speed));
   const plan = await planLines(cut.script, maxWords, progress, signal);
   if (plan.lines.length > MAX_LINES) throw new ProviderError(`The script has ${plan.lines.length} lines; the limit per run is ${MAX_LINES}. Split it into parts.`, 400);
+  return plan;
+}
+
+export async function runStockSearch(projectId: string, cut: StoryCut, progress: (m: string) => void, save: (r: StockResult) => Promise<void>, signal?: AbortSignal): Promise<StockResult> {
+  requireProvider();
+  const plan = await planScriptLines(cut, progress, signal);
 
   // Keep clips already chosen for identical lines from an earlier run (no re-download).
   const previous = new Map(cut.lines.filter(l => l.sceneId).map(l => [`${l.text}|${l.query}`, l]));

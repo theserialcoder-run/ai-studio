@@ -82,7 +82,8 @@ export function useStoryCuts(ws: Workspace) {
           } else if (j.lines && j.kind !== "restock" && j.kind !== "imagine" && j.kind !== "ytclips") {
             // Jobs that build the whole script (auto, stock). Restock returns only the lines it changed (handled above):
             // letting it through here replaced the full script with those few lines.
-            cut.lines = j.lines; cut.mode = "script";
+            // Stock jobs stay in stock mode (this used to switch every finished stock search to script mode).
+            cut.lines = j.lines; cut.mode = j.kind === "stock" ? "stock" : "script";
           }
           if (j.output) {
             if (!d.assets.some(a => a.id === j.output!.id)) d.assets.push(j.output);
@@ -100,10 +101,10 @@ export function useStoryCuts(ws: Workspace) {
   return { jobs, tools, refresh };
 }
 
-/** Deletes downloaded stock clips that nothing uses any more (their files go on the next save). */
+/** Deletes downloaded stock/YouTube clips and AI pictures that nothing uses any more (their files go on the next save). */
 export function dropUnusedStock(d: Project, assetIds: ID[]) {
   for (const id of new Set(assetIds)) {
     const a = d.assets.find(x => x.id === id);
-    if (a && a.tags.includes("stock") && assetUsage(d, id).length === 0) removeAsset(d, id);
+    if (a && ["stock", "online-clip", "ai-image"].some(t => a.tags.includes(t)) && assetUsage(d, id).length === 0) removeAsset(d, id);
   }
 }

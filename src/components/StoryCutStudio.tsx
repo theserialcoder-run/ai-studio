@@ -106,6 +106,10 @@ Do not add text overlays. Report any sound with no suitable file instead of forc
   }, [anyRunning]);
 
   const cut = project.storyCuts.find(c => c.id === selectedId) ?? project.storyCuts[0] ?? null;
+  // An open preview is remembered by line/scene id, and the modes share line ids: switching mode (or story)
+  // mounted the other mode's player with autoPlay, so a clip started playing out of view.
+  const previewScope = `${cut?.id ?? ""}:${cut?.mode ?? ""}`;
+  useEffect(() => { setPreviewId(null); }, [previewScope]);
   const audioProviders = ai.providers?.audio ?? [];
   const videoAssets = project.assets.filter(a => a.kind === "video");
   const audioAssets = project.assets.filter(a => a.kind === "audio");
@@ -181,7 +185,7 @@ Do not add text overlays. Report any sound with no suitable file instead of forc
     }
   }
 
-  async function start(kind: StoryJobView["kind"], extra: { overwrite?: boolean; sensitivity?: number; rescan?: boolean; resume?: boolean; youtube?: boolean; archive?: boolean; ccOnly?: boolean; skipVoice?: boolean; aiEdit?: boolean; analyzeAudio?: boolean; editPrompt?: string; musicChoice?: string; musicCandidates?: ID[]; retrySourceJobId?: ID; recheckClips?: boolean; lineIds?: ID[]; includeLoose?: boolean; recheckAll?: boolean; imageProvider?: string; imageStyle?: string; approvedPaid?: boolean } = {}) {
+  async function start(kind: StoryJobView["kind"], extra: { overwrite?: boolean; sensitivity?: number; rescan?: boolean; resume?: boolean; youtube?: boolean; archive?: boolean; ccOnly?: boolean; skipVoice?: boolean; aiEdit?: boolean; analyzeAudio?: boolean; editPrompt?: string; musicChoice?: string; musicCandidates?: ID[]; retrySourceJobId?: ID; recheckClips?: boolean; lineIds?: ID[]; includeLoose?: boolean; recheckAll?: boolean; onlineSource?: string; imageProvider?: string; imageStyle?: string; approvedPaid?: boolean } = {}) {
     if (!cut) return;
     setBusy(kind);
     try {
@@ -261,14 +265,66 @@ Do not add text overlays. Report any sound with no suitable file instead of forc
     });
   }
 
-  /** Makes AI pictures for the weak lines; paid models ask first, with the price. */
-  function imagine(providerId = imageProviderId, style = imageStyle, includeLoose = restockLoose) {
+  /** The picture model in use: the one chosen, else the first that is set up. */
+  function imageModelId() {
+    const models = storyImageModels();
+    return (models.find(m => m.id === imageProviderId) ?? models.find(m => m.info.configured))?.id ?? "";
+  }
+
+  /** Makes AI pictures for the weak lines (or the given lines); paid models ask first, with the price. */
+  function imagine(providerId = imageModelId(), style = imageStyle, includeLoose = restockLoose, lineIds?: ID[]) {
     const model = storyImageModels().find(m => m.id === providerId);
-    if (!model || !cut) return;
-    const count = cut.lines.filter(l => l.text.trim() && (l.fit === "poor" || (includeLoose && l.fit === "loose"))).length;
+    if (!cut) return;
+    if (!model?.info.configured) { notify("No picture model is set up. Free option: FLUX.1 schnell on Cloudflare (see Settings → AI providers)."); return; }
+    const count = lineIds?.length ?? cut.lines.filter(l => l.text.trim() && (l.fit === "poor" || (includeLoose && l.fit === "loose"))).length;
     const paid = model.info.billing === "paid";
-    if (paid && !confirm(`${model.info.label} is paid. ${model.info.costNote}\n\nThis makes ${count} picture${count === 1 ? "" : "s"} (one per weak line). Continue?`)) return;
-    void start("imagine", { imageProvider: providerId, imageStyle: style, includeLoose, ...(paid ? { approvedPaid: true } : {}) });
+    if (paid && !confirm(`${model.info.label} is paid. ${model.info.costNote}\n\nThis makes ${count} picture${count === 1 ? "" : "s"}. Continue?`)) return;
+    void start("imagine", { imageProvider: providerId, imageStyle: style, ...(lineIds ? { lineIds } : { includeLoose }), ...(paid ? { approvedPaid: true } : {}) });
+  }
+
+  /** YouTube clips for the weak lines (or the given lines); asks about rights unless Creative Commons only. */
+  function youtubeClips(lineIds?: ID[]) {
+    if (!ytCcOnly && !confirm("Clips from ordinary YouTube videos stay their owners' property. On a monetized channel they can bring Content ID claims (the owner takes that video's ad money) or a reused-content review. Each clip's notes record its source. Continue?")) return;
+    void start("ytclips", { ccOnly: ytCcOnly, ...(lineIds ? { lineIds } : { includeLoose: restockLoose }) });
+  }
+
+  /** Check clips + replace weak lines (stock, AI pictures, YouTube): shared by both script-line modes. */
+  function renderWeakLineTools() {
+    if (!cut || !cut.lines.some(l => l.sceneId && cut.segments.some(s => s.id === l.sceneId))) return null;
+    const linesWithScene = cut.lines.filter(l => l.sceneId && cut.segments.some(s => s.id === l.sceneId));
+    const poorCount = cut.lines.filter(l => l.fit === "poor" && l.text.trim()).length;
+    const looseCount = cut.lines.filter(l => l.fit === "loose" && l.text.trim()).length;
+    const weakCount = poorCount + (restockLoose ? looseCount : 0);
+    const unrated = linesWithScene.filter(l => !l.fit && l.text.trim()).length;
+    return <div className="find-clips">
+              <div className="button-row">
+                <button className="button secondary" disabled={!!busy || running.has("check") || running.has("auto")} onClick={() => void start("check", { recheckAll: recheckAll || !unrated })}>
+                  {running.has("check") ? "Checking clips…" : recheckAll || !unrated ? `Check all ${linesWithScene.length} clips with AI` : `Check ${unrated} unrated clip${unrated === 1 ? "" : "s"} with AI`}
+                </button>
+                {unrated > 0 && unrated < linesWithScene.length && <label className="check inline">
+                  <input type="checkbox" checked={recheckAll} onChange={e => setRecheckAll(e.target.checked)} />
+                  <span>Re-check all lines</span>
+                </label>}
+              </div>
+              {renderLive(cutJobs.find(j => j.kind === "check"))}
+              {!running.has("check") && <small className="muted">The AI looks at frames from each line&apos;s clip and its alternatives, keeps the one that shows the line best, starts it at the right moment and rates the fit strictly: “poor” means the pictures don&apos;t show what the line is about. Lines that already have a rating are skipped unless you tick “Re-check all lines”; replacing a clip or editing a line clears its rating. About 1–3 minutes for 30 lines.</small>}
+              <div className="button-row">
+                <button className="button secondary" disabled={!!busy || running.has("restock") || running.has("check") || running.has("auto") || !weakCount || (!!tools && !tools.stock)}
+                  onClick={() => void start("restock", { includeLoose: restockLoose })}>
+                  {running.has("restock") ? "Finding stock clips…" : `Replace ${weakCount} weak clip${weakCount === 1 ? "" : "s"} with stock footage`}
+                </button>
+                <label className="check inline">
+                  <input type="checkbox" checked={restockLoose} onChange={e => setRestockLoose(e.target.checked)} />
+                  <span>Also replace loose fits ({looseCount})</span>
+                </label>
+              </div>
+              {renderLive(cutJobs.find(j => j.kind === "restock"))}
+              {!running.has("restock") && <small className="muted">{tools && !tools.stock
+                ? "Needs a free Pixabay API key (PIXABAY_API_KEY in .env.local)."
+                : `For lines rated poor${restockLoose ? " or loose" : ""} (${poorCount} poor, ${looseCount} loose), the AI writes a stock search that fits your script, looks at the ${tools?.stock ?? "stock"} results and downloads the best one (free for commercial use; credits are in each clip's notes). Your old scene stays as an alternative. Run “Check clips with AI” first: earlier ratings were too generous.`}</small>}
+              {renderImagine()}
+              {renderYoutubeClips()}
+    </div>;
   }
 
   function renderImagine() {
@@ -316,13 +372,9 @@ Do not add text overlays. Report any sound with no suitable file instead of forc
     const count = cut.lines.filter(l => l.text.trim() && (l.fit === "poor" || (restockLoose && l.fit === "loose"))).length;
     const isRunning = cutJobs.some(j => j.status === "running" && j.kind === "ytclips");
     const blocked = cutJobs.some(j => j.status === "running" && ["imagine", "restock", "ytclips", "check", "auto"].includes(j.kind));
-    function go() {
-      if (!ytCcOnly && !confirm("Clips from ordinary YouTube videos stay their owners' property. On a monetized channel they can bring Content ID claims (the owner takes that video's ad money) or a reused-content review. Each clip's notes record its source. Continue?")) return;
-      void start("ytclips", { includeLoose: restockLoose, ccOnly: ytCcOnly });
-    }
     return <>
       <div className="button-row">
-        <button className="button secondary" disabled={!!busy || blocked || !count} onClick={go}>
+        <button className="button secondary" disabled={!!busy || blocked || !count} onClick={() => youtubeClips()}>
           {isRunning ? "Finding YouTube clips…" : `Find YouTube clips for ${count} weak line${count === 1 ? "" : "s"}`}
         </button>
         <label className="check inline">
@@ -409,8 +461,12 @@ Do not add text overlays. Report any sound with no suitable file instead of forc
 
   function findStock() {
     if (!cut) return;
-    if (cut.lines.length && !confirm("Find stock clips again? Lines whose text and search are unchanged keep their clip; the rest are searched again.")) return;
-    void start("stock");
+    const source = cut.onlineSource;
+    if (cut.lines.length && !confirm(source === "youtube"
+      ? "Find clips again? Every line is planned and searched on YouTube again."
+      : "Find clips again? Lines whose text and search are unchanged keep their Pixabay clip; the rest are searched again.")) return;
+    if (source !== "pixabay" && !ytCcOnly && !confirm("YouTube clips from ordinary videos stay their owners' property. On a monetized channel they can bring Content ID claims (the owner takes that video's ad money) or a reused-content review. Each clip's notes record its source. Continue?")) return;
+    void start("stock", { onlineSource: source, ccOnly: ytCcOnly });
   }
 
   /** Downloads another found clip for a line and puts it on the timeline. */
@@ -586,6 +642,7 @@ Do not add text overlays. Report any sound with no suitable file instead of forc
   }
 
   function renderStockLine(l: StoryCutLine, i: number, c: StoryCut) {
+    const anyLineJob = cutJobs.some(j => j.status === "running" && ["stock", "check", "restock", "imagine", "ytclips"].includes(j.kind));
     const seg = c.segments.find(s => s.id === l.sceneId);
     const words = countWords(l.text);
     const speak = words / (2.4 * c.voice.speed) + 0.5;
@@ -619,6 +676,10 @@ Do not add text overlays. Report any sound with no suitable file instead of forc
             <button className="tiny-button" disabled={!!busy} onClick={() => void searchLine(l.id, "video")}>{lineBusy ? "…" : "Videos"}</button>
             <button className="tiny-button" disabled={!!busy} onClick={() => void searchLine(l.id, "photo")}>Photos</button>
           </div>
+          <div className="row-actions">
+            <button className="tiny-button" disabled={!!busy || anyLineJob} title="Find a few seconds of YouTube that show this line" onClick={() => youtubeClips([l.id])}>From YouTube</button>
+            <button className="tiny-button" disabled={!!busy || anyLineJob} title="Make an AI picture for this line (uses the picture model and style below)" onClick={() => imagine(undefined, undefined, undefined, [l.id])}>AI picture</button>
+          </div>
         </div>
         <div className="scene-cut-text">
           <label>
@@ -636,7 +697,7 @@ Do not add text overlays. Report any sound with no suitable file instead of forc
     );
   }
 
-  /** "Video by X on Pixabay: url" for every stock clip on the timeline, for the YouTube description. */
+  /** "Video by X on Pixabay: url" (and YouTube sources) for every clip on the timeline, for the YouTube description. */
   function stockCredits(c: StoryCut): string {
     const used = new Set(c.lines.map(l => l.sceneId).filter(Boolean));
     const out: string[] = [];
@@ -644,6 +705,9 @@ Do not add text overlays. Report any sound with no suitable file instead of forc
       const a = assetById(project, seg.assetId);
       const m = a && /^(Video|Photo) by (.+?) on (Pixabay|Pexels): (\S+)/.exec(a.notes);
       if (m) out.push(`${m[1]} by ${m[2]} on ${m[3]}: ${m[4]}`);
+      // YouTube pieces: "… s from “title” by author (url&t=…s), …"
+      const y = a?.tags.includes("youtube") ? /from “(.+?)” by (.+?) \((https:\/\/www\.youtube\.com\/\S+?)\)/.exec(a.notes) : null;
+      if (y) out.push(`Clip from “${y[1]}” by ${y[2]}: ${y[3]}`);
     }
     return [...new Set(out)].join("\n");
   }
@@ -749,10 +813,6 @@ Do not add text overlays. Report any sound with no suitable file instead of forc
   const lineMode = scriptMode || stockMode;
   const used = cut.segments.filter(s => !s.skip);
   const linesWithScene = cut.lines.filter(l => l.sceneId && cut.segments.some(s => s.id === l.sceneId));
-  const poorCount = cut.lines.filter(l => l.fit === "poor" && l.text.trim()).length;
-  const looseCount = cut.lines.filter(l => l.fit === "loose" && l.text.trim()).length;
-  const weakCount = poorCount + (restockLoose ? looseCount : 0);
-  const unrated = linesWithScene.filter(l => !l.fit && l.text.trim()).length;
   const narrationWords = lineMode
     ? linesWithScene.reduce((n, l) => n + countWords(l.text), 0)
     : used.reduce((n, s) => n + countWords(s.narration), 0);
@@ -796,12 +856,12 @@ Do not add text overlays. Report any sound with no suitable file instead of forc
       <div className="panel">
         <span className="field-label">HOW DO YOU WANT TO MAKE THIS VIDEO?</span>
         <div className="chip-select" role="radiogroup" aria-label="How to make the video">
-          <button type="button" className={`chip${stockMode ? " on" : ""}`} aria-pressed={stockMode} onClick={() => editCut(c => { c.mode = "stock"; }, "Switched a story cut to stock mode")}>My script + free stock clips</button>
-          <button type="button" className={`chip${scriptMode ? " on" : ""}`} aria-pressed={scriptMode} onClick={() => editCut(c => { c.mode = "script"; }, "Switched a story cut to script mode")}>My script + clips from my film</button>
+          <button type="button" className={`chip${stockMode ? " on" : ""}`} aria-pressed={stockMode} onClick={() => editCut(c => { c.mode = "stock"; }, "Switched a story cut to stock mode")}>My script + clips from the internet</button>
+          <button type="button" className={`chip${scriptMode ? " on" : ""}`} aria-pressed={scriptMode} onClick={() => editCut(c => { c.mode = "script"; }, "Switched a story cut to script mode")}>My script + my own footage</button>
           <button type="button" className={`chip${!lineMode ? " on" : ""}`} aria-pressed={!lineMode} onClick={() => editCut(c => { c.mode = "story"; }, "Switched a story cut to AI story mode")}>Write a story for my footage</button>
         </div>
         <p className="muted small">
-          {stockMode ? "Best when the narrator tells the story and characters don't need to look the same from shot to shot. Clips come from Pixabay: free for monetized videos."
+          {stockMode ? "You only have a script: each line gets a clip from Pixabay (free for monetized videos) and/or a few seconds from YouTube, or an AI picture. Best when characters don't need to look the same from shot to shot."
             : scriptMode ? "Clips come from videos you upload. With one film, characters stay consistent; with several, the AI mixes them evenly."
             : "The AI writes a new story where the people in your footage become the characters."}
         </p>
@@ -838,15 +898,28 @@ Do not add text overlays. Report any sound with no suitable file instead of forc
 
         {stockMode && <>
           <div className="panel" id="story-nav-footage">
-            <h3 className="step-title"><span className="step-num">2</span> Find free stock footage</h3>
+            <h3 className="step-title"><span className="step-num">2</span> Find clips on the internet</h3>
+            <span className="field-label">WHERE TO LOOK</span>
+            <div className="chip-select" role="radiogroup" aria-label="Where to look">
+              {([["mixed", "Pixabay first, then YouTube"], ["pixabay", "Pixabay only"], ["youtube", "YouTube only"]] as const).map(([v, label]) => (
+                <button key={v} type="button" className={`chip${cut.onlineSource === v ? " on" : ""}`} aria-pressed={cut.onlineSource === v}
+                  onClick={() => editCut(c => { c.onlineSource = v; }, "Changed where a story looks for clips")}>{label}</button>
+              ))}
+              {cut.onlineSource !== "pixabay" && <label className="check inline"><input type="checkbox" checked={ytCcOnly} onChange={e => setYtCcOnly(e.target.checked)} /><span>YouTube: Creative Commons only</span></label>}
+            </div>
+            <p className="muted small">{cut.onlineSource === "mixed"
+              ? "Every line gets a Pixabay clip; the AI then checks them (6 lines per request) and lines it rates poor, or where Pixabay found nothing, get a few seconds from YouTube instead. Recommended: fewer AI requests than YouTube only."
+              : cut.onlineSource === "youtube"
+                ? "Every line gets a few seconds from YouTube: the AI looks at each video's thumbnails and picks the moment. About 1 minute and one AI request per line (Gemini's free tier allows about 20 a day per model)."
+                : "Every line gets the first Pixabay result for its search; no AI judging. Fast and always safe to monetize."}</p>
             {tools && !tools.stock && <p className="warn-text">Needs a free Pixabay API key: sign up at pixabay.com, copy your key from pixabay.com/api/docs, add <code>PIXABAY_API_KEY=…</code> to .env.local, then close the Wonderboy window and start it again.</p>}
             {!ai.providers?.activeLlm && ai.providers && <p className="muted small">No AI key set: lines and searches come straight from your bracket notes. With GEMINI_API_KEY the AI splits the script and writes better searches.</p>}
             <div className="find-clips">
-              <button className="button primary big" disabled={!cut.script.trim() || !!busy || running.has("stock") || (!!tools && !tools.stock)} onClick={findStock}>
-                {running.has("stock") ? "Finding footage…" : cut.lines.length ? "Find stock footage again" : "Find stock footage for my script"}
+              <button className="button primary big" disabled={!cut.script.trim() || !!busy || running.has("stock") || (cut.onlineSource !== "youtube" && !!tools && !tools.stock)} onClick={findStock}>
+                {running.has("stock") ? "Finding clips…" : cut.lines.length ? "Find clips again" : "Find clips for my script"}
               </button>
               {renderLive(stockJob)}
-              {!running.has("stock") && <small className="muted">Searches {tools?.stock ?? "Pixabay"} for each line and downloads the best clip (about 5–30 MB each). A 2–3 minute script takes a few minutes.</small>}
+              {!running.has("stock") && <small className="muted">Pixabay clips are 5–30 MB each; YouTube pieces are a few seconds in 1080p (only that part is downloaded). A 2–3 minute script takes a few minutes with Pixabay, longer with YouTube.</small>}
             </div>
             <p className="muted small">
               {tools?.stock ?? "Pixabay"} licence: free for commercial use. Don&apos;t show recognisable people in an offensive or misleading way, or imply they endorse something.{" "}
@@ -858,8 +931,9 @@ Do not add text overlays. Report any sound with no suitable file instead of forc
 
           {cut.lines.length > 0 && (
             <div className="panel" id="story-nav-clips">
-              <h3 className="step-title"><span className="step-num">3</span> Stock clip matches <small className="muted">{cut.lines.length} lines · {linesWithScene.length} with a clip · about {formatTime(estVideo)} of video</small></h3>
-              <p className="muted small">Click a picture to play the clip. Click a small thumbnail to use that clip instead, or search with your own words.</p>
+              <h3 className="step-title"><span className="step-num">3</span> Clip matches <small className="muted">{cut.lines.length} lines · {linesWithScene.length} with a clip · about {formatTime(estVideo)} of video</small></h3>
+              <p className="muted small">Click a picture to play the clip. Click a small thumbnail to use that clip instead, search Pixabay with your own words, or get this line from YouTube or as an AI picture.</p>
+              {renderWeakLineTools()}
               <div className="scene-cut-list">{cut.lines.map((l, i) => renderStockLine(l, i, cut))}</div>
               {stockCredits(cut) && (
                 <details className="advanced">
@@ -949,35 +1023,7 @@ Do not add text overlays. Report any sound with no suitable file instead of forc
           <div className="panel" id="story-nav-clips">
             <h3 className="step-title"><span className="step-num">3</span> Clip matches for your script <small className="muted">{cut.lines.length} lines · {linesWithScene.length} matched · about {formatTime(estVideo)} of video</small></h3>
             {cut.lines.length > 0 && <p className="muted small">Click a picture to play exactly the part that goes into the video. ◀ Earlier / Later ▶ moves it within the scene. Click a small thumbnail to swap in another suggestion, or “Choose scene…” to browse every scene.</p>}
-            {linesWithScene.length > 0 && <div className="find-clips">
-              <div className="button-row">
-                <button className="button secondary" disabled={!!busy || running.has("check") || running.has("auto")} onClick={() => void start("check", { recheckAll: recheckAll || !unrated })}>
-                  {running.has("check") ? "Checking clips…" : recheckAll || !unrated ? `Check all ${linesWithScene.length} clips with AI` : `Check ${unrated} unrated clip${unrated === 1 ? "" : "s"} with AI`}
-                </button>
-                {unrated > 0 && unrated < linesWithScene.length && <label className="check inline">
-                  <input type="checkbox" checked={recheckAll} onChange={e => setRecheckAll(e.target.checked)} />
-                  <span>Re-check all lines</span>
-                </label>}
-              </div>
-              {renderLive(cutJobs.find(j => j.kind === "check"))}
-              {!running.has("check") && <small className="muted">The AI looks at frames from each line&apos;s clip and its alternatives, keeps the one that shows the line best, starts it at the right moment and rates the fit strictly: “poor” means the pictures don&apos;t show what the line is about. Lines that already have a rating are skipped unless you tick “Re-check all lines”; replacing a clip or editing a line clears its rating. About 1–3 minutes for 30 lines.</small>}
-              <div className="button-row">
-                <button className="button secondary" disabled={!!busy || running.has("restock") || running.has("check") || running.has("auto") || !weakCount || (!!tools && !tools.stock)}
-                  onClick={() => void start("restock", { includeLoose: restockLoose })}>
-                  {running.has("restock") ? "Finding stock clips…" : `Replace ${weakCount} weak clip${weakCount === 1 ? "" : "s"} with stock footage`}
-                </button>
-                <label className="check inline">
-                  <input type="checkbox" checked={restockLoose} onChange={e => setRestockLoose(e.target.checked)} />
-                  <span>Also replace loose fits ({looseCount})</span>
-                </label>
-              </div>
-              {renderLive(cutJobs.find(j => j.kind === "restock"))}
-              {!running.has("restock") && <small className="muted">{tools && !tools.stock
-                ? "Needs a free Pixabay API key (PIXABAY_API_KEY in .env.local)."
-                : `For lines rated poor${restockLoose ? " or loose" : ""} (${poorCount} poor, ${looseCount} loose), the AI writes a stock search that fits your script, looks at the ${tools?.stock ?? "stock"} results and downloads the best one (free for commercial use; credits are in each clip's notes). Your old scene stays as an alternative. Run “Check clips with AI” first: earlier ratings were too generous.`}</small>}
-              {renderImagine()}
-              {renderYoutubeClips()}
-            </div>}
+            {renderWeakLineTools()}
             {cut.lines.length > 0 && <div className="scene-cut-list">{cut.lines.map((l, i) => renderLine(l, i, cut))}</div>}
             {cut.mode === "script" && cut.segments.length > 0 && <details className="scene-library" id="story-nav-scenes">
               <summary>AI-detected scene library ({cut.segments.length} scenes): review and fix descriptions</summary>

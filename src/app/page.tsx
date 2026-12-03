@@ -2,6 +2,7 @@
 
 import { useCallback, useEffect, useMemo, useState } from "react";
 import { useWorkspace } from "@/lib/client/useWorkspace";
+import { NowPlaying } from "@/components/NowPlaying";
 import { useAi } from "@/lib/client/useAi";
 import type { ID } from "@/lib/types";
 import { AssetLibrary } from "@/components/AssetLibrary";
@@ -137,6 +138,7 @@ export default function Home() {
           </StudioContext.Provider>
         )}
 
+        <NowPlaying project={project ?? null} />
         <footer className="footer"><span>WONDERBOY AI STUDIO · PRIVATE CREATIVE WORKSPACE</span><span>{notice}</span></footer>
       </section>
     </main>
