@@ -5,7 +5,7 @@ import { useEffect, useState } from "react";
 import { assetById, fileUrl, makeStoryCut, nowIso } from "@/lib/projectModel";
 import { aiApi } from "@/lib/client/ai";
 import { dropUnusedStock, useStoryCuts } from "@/lib/client/useStoryCuts";
-import { DEFAULT_IMAGE_STYLE, STORY_IMAGE_PROVIDERS, STORY_STYLES, countWords, formatTime, linePiece, segmentLength, speakSeconds, styleById, wordBudget, type StoryJobView } from "@/lib/storyCut";
+import { DEFAULT_IMAGE_STYLE, IMAGE_STYLE_PRESETS, STORY_IMAGE_PROVIDERS, STORY_STYLES, countWords, formatTime, linePiece, segmentLength, speakSeconds, styleById, wordBudget, type StoryJobView } from "@/lib/storyCut";
 import { newId } from "@/lib/projectModel";
 import type { ID, StoryCut, StoryCutLine, StoryCutSegment } from "@/lib/types";
 import { Dropdown } from "./Dropdown";
@@ -295,7 +295,10 @@ Do not add text overlays. Report any sound with no suitable file instead of forc
             disabled: !m.info.configured,
           }))} />
       </div>
-      <label className="small">Picture style (the same for every picture)
+      <div className="chip-select" role="radiogroup" aria-label="Picture style preset">
+        {IMAGE_STYLE_PRESETS.map(p => <button key={p.id} type="button" className={`chip${imageStyle === p.style ? " on" : ""}`} aria-pressed={imageStyle === p.style} onClick={() => setImageStyle(p.style)}>{p.label}</button>)}
+      </div>
+      <label className="small">Picture style (the same for every picture; edit freely)
         <input className="field" value={imageStyle} onChange={e => setImageStyle(e.target.value)} placeholder={DEFAULT_IMAGE_STYLE} />
       </label>
       {renderLive(cutJobs.find(j => j.kind === "imagine"))}

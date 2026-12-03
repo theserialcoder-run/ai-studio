@@ -131,6 +131,15 @@ export const STORY_IMAGE_PROVIDERS: { id: string; licence: string }[] = [
 
 export const DEFAULT_IMAGE_STYLE = "Cinematic realistic photo, natural light, shallow depth of field, warm colour grade, 16:9 film still. No text, captions or logos.";
 
+/** One-click looks for story pictures (the text stays editable). */
+export const IMAGE_STYLE_PRESETS: { id: string; label: string; style: string }[] = [
+  { id: "cinematic", label: "Cinematic photo", style: DEFAULT_IMAGE_STYLE },
+  { id: "anime", label: "Anime", style: "Anime illustration, modern TV anime style, cel shading, clean line art, expressive faces, vibrant colours, detailed painted background, soft lighting, 16:9 frame. No text, captions, speech bubbles or logos." },
+  { id: "anime-film", label: "Anime film", style: "Hand-painted anime film still, soft watercolour backgrounds, warm sunlight, gentle colours, detailed clouds and scenery, cinematic 16:9 composition. No text, captions or logos." },
+  { id: "comic", label: "Comic", style: "Bold comic book illustration, thick ink outlines, halftone shading, saturated colours, dynamic angles, 16:9 panel. No text, captions, speech bubbles or logos." },
+  { id: "3d-cartoon", label: "3D cartoon", style: "Stylised 3D animated film still, soft global illumination, rounded friendly characters, expressive faces, colourful set, 16:9. No text, captions or logos." },
+];
+
 export interface StoryJob {
   id: ID;
   kind: StoryJobKind;
