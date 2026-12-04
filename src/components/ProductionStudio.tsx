@@ -91,6 +91,9 @@ export function ProductionStudio() {
   const [previewId, setPreviewId] = useState<ID | null>(null);
   const [addId, setAddId] = useState("");
   const [pickLineId, setPickLineId] = useState<ID | null>(null);
+  // Visuals: the storyboard filter and the line open in the editor window.
+  const [lineFilter, setLineFilter] = useState<"all" | "weak" | "none">("all");
+  const [openLineId, setOpenLineId] = useState<ID | null>(null);
   const [rescan, setRescan] = useState(false);
   const [restockLoose, setRestockLoose] = useState(false);
   const [imageProviderId, setImageProviderId] = useState("");
@@ -1176,6 +1179,66 @@ export function ProductionStudio() {
     </>
   );
 
+  /** Picture for a line's tile: the frame where its clip starts (cached on the server), else the scene's keyframe. */
+  function tileImage(l: StoryCutLine): string | null {
+    const seg = cut?.segments.find(x => x.id === l.sceneId);
+    if (!seg) return null;
+    const asset = assetById(project, seg.assetId);
+    if (asset?.kind === "video" && !stockMode) return stillUrl(project.id, seg.assetId, seg.start + l.offset);
+    return seg.frames[0] ? frameUrl(project.id, seg.frames[0]) : asset?.kind === "video" ? stillUrl(project.id, seg.assetId, seg.start) : null;
+  }
+
+  const isWeak = (l: StoryCutLine) => l.fit === "poor" || l.fit === "loose";
+  const hasClip = (l: StoryCutLine) => !!cut?.segments.some(x => x.id === l.sceneId);
+
+  /** All lines as a compact grid of tiles; a tile opens the full line editor in a window. */
+  const renderStoryboard = () => {
+    if (!cut) return null;
+    const weak = cut.lines.filter(isWeak).length;
+    const none = cut.lines.filter(l => !hasClip(l)).length;
+    const shown = cut.lines.map((l, i) => ({ l, i })).filter(({ l }) => lineFilter === "all" || (lineFilter === "weak" ? isWeak(l) : !hasClip(l)));
+    const openIndex = cut.lines.findIndex(l => l.id === openLineId);
+    const openLine = openIndex >= 0 ? cut.lines[openIndex] : null;
+    const closeLine = () => { setOpenLineId(null); setPreviewId(null); };
+    const moveTo = (index: number) => { setPreviewId(null); setOpenLineId(cut.lines[index]?.id ?? null); };
+    return <>
+      <div className="storyboard-bar">
+        <div className="chip-select" role="radiogroup" aria-label="Show lines">
+          {([["all", `All ${cut.lines.length}`], ["weak", `Weak fit ${weak}`], ["none", `No clip ${none}`]] as const).map(([v, label]) => (
+            <button key={v} type="button" className={`chip${lineFilter === v ? " on" : ""}`} aria-pressed={lineFilter === v} onClick={() => setLineFilter(v)}>{label}</button>
+          ))}
+        </div>
+        <small className="muted">Click a line to play its clip, swap it, or edit the text.</small>
+      </div>
+      {shown.length === 0 && <p className="muted small">No lines here.</p>}
+      <div className="storyboard">
+        {shown.map(({ l, i }) => {
+          const img = tileImage(l);
+          return (
+            <button key={l.id} type="button" className={`line-tile${l.fit ? ` fit-${l.fit}` : ""}${hasClip(l) ? "" : " empty"}`} onClick={() => setOpenLineId(l.id)}>
+              <span className="line-tile-img">
+                {/* eslint-disable-next-line @next/next/no-img-element */}
+                {img ? <img src={img} alt="" loading="lazy" /> : <span className="muted">No clip yet</span>}
+                <span className="line-tile-num">{i + 1}</span>
+                {l.fit && <span className={`fit-badge ${l.fit}`}>{FIT_LABEL[l.fit]}</span>}
+              </span>
+              <span className="line-tile-text">{l.text || <i className="muted">Empty line</i>}</span>
+            </button>
+          );
+        })}
+      </div>
+      {openLine && (
+        <Modal title={`Line ${openIndex + 1} of ${cut.lines.length}`} wide onClose={closeLine}>
+          {stockMode ? renderStockLine(openLine, openIndex, cut) : renderLine(openLine, openIndex, cut)}
+          <div className="step-footer">
+            <button className="button secondary" disabled={openIndex <= 0} onClick={() => moveTo(openIndex - 1)}>← Line {openIndex}</button>
+            <button className="button primary" disabled={openIndex >= cut.lines.length - 1} onClick={() => moveTo(openIndex + 1)}>Line {openIndex + 2} →</button>
+          </div>
+        </Modal>
+      )}
+    </>;
+  };
+
   const renderVisualsStep = () => (
     <div className="stack">
       <span className="field-label">WHERE DO THE CLIPS COME FROM?</span>
@@ -1186,15 +1249,19 @@ export function ProductionStudio() {
       <small className="muted">{stockMode
         ? "Every line gets a free stock clip that is safe for monetized videos. Lines with no good clip can get an AI picture."
         : "The AI picks a scene for every line from videos you upload or add from Footage. Lines with a weak scene can get a free stock clip or an AI picture."}</small>
-      {stockMode ? renderStockSearch() : renderOwnFootage()}
+      {cut.lines.length > 0
+        ? <details className="setup-fold">
+            <summary>{stockMode
+              ? `Find clips again, or change where clips come from`
+              : `Footage: ${cut.sources.length} video${cut.sources.length === 1 ? "" : "s"} · ${cut.segments.length} scenes · analyze again`}</summary>
+            {stockMode ? renderStockSearch() : renderOwnFootage()}
+          </details>
+        : stockMode ? renderStockSearch() : renderOwnFootage()}
 
       {(cut.lines.length > 0 || (scriptMode && cut.segments.length > 0)) && <>
         <h4 className="sub-title">Clips for your lines <small className="muted">{cut.lines.length} lines · {withClip.length} with a clip · about {formatTime(estVideo)} of video</small></h4>
-        {cut.lines.length > 0 && <p className="muted small">{stockMode
-          ? "Click a picture to play the clip. Click a small thumbnail to use that clip instead, search with your own words, or make an AI picture for the line."
-          : "Click a picture to play exactly the part that goes into the video. ◀ Earlier / Later ▶ moves it within the scene. Click a small thumbnail to swap in another suggestion, or “Choose scene…” to browse every scene."}</p>}
         {renderWeakLineTools()}
-        {cut.lines.length > 0 && <div className="scene-cut-list">{cut.lines.map((l, i) => stockMode ? renderStockLine(l, i, cut) : renderLine(l, i, cut))}</div>}
+        {cut.lines.length > 0 && renderStoryboard()}
         {scriptMode && cut.segments.length > 0 && <details className="scene-library">
           <summary>AI-detected scene library ({cut.segments.length} scenes): review and fix descriptions</summary>
           <div className="scene-cut-list">{cut.segments.map((s, i) => renderSegment(s, i, cut, true))}</div>
