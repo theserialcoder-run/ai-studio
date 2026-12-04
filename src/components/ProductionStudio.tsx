@@ -1,0 +1,1479 @@
+"use client";
+// Productions (stored as "story cuts"): one video made step by step, in the order a film is made:
+// Brief → Script → Plan → Voice → Visuals → Sound → Edit → Review → Publish (see lib/production.ts).
+// "Start from my footage" productions (mode "story") keep their single-page flow: footage → scenes → AI story.
+import { useEffect, useState } from "react";
+import { assetById, fileUrl, makeStoryCut, nowIso } from "@/lib/projectModel";
+import { aiApi } from "@/lib/client/ai";
+import { dropUnusedStock, useStoryCuts } from "@/lib/client/useStoryCuts";
+import { DEFAULT_IMAGE_STYLE, IMAGE_STYLE_PRESETS, STORY_IMAGE_PROVIDERS, STORY_STYLES, countWords, formatTime, linePiece, segmentLength, speakSeconds, styleById, wordBudget, type StoryJobView } from "@/lib/storyCut";
+import { newId } from "@/lib/projectModel";
+import type { ID, StoryCut, StoryCutLine, StoryCutSegment } from "@/lib/types";
+import { Dropdown } from "./Dropdown";
+import { AssetPicker, EmptyState, Modal, UploadButton, useStudio } from "./studio";
+import { LibraryPickButton } from "./VideoLibrary";
+import { ProductionAi } from "./ProductionAi";
+import { VoicePreview } from "./VoicePreview";
+import { FootageFinder, useDownloadImports } from "./FootageFinder";
+import { DEFAULT_EDIT_PROMPT, PRODUCTION_STEPS, currentStep, linesWithClip, productionNoun, stepStates, type AskField, type ProductionStepId } from "@/lib/production";
+import { useDownloads } from "@/lib/client/library";
+
+const SENSITIVITY = [
+  { value: 0.2, label: "Fewer scenes (only hard cuts)" },
+  { value: 0.3, label: "Normal" },
+  { value: 0.45, label: "More scenes" },
+];
+const KIND_LABEL: Record<StoryJobView["kind"], string> = { detect: "Scene detection", describe: "Scene descriptions", render: "Render", auto: "Analyze footage & match script", stock: "Find stock footage", check: "Check clip matches", kdenlive: "Kdenlive project", "footage-search": "Find online footage", restock: "Stock clips for weak lines", imagine: "AI pictures for weak lines", ytclips: "YouTube clips for weak lines" };
+
+/** "83", "1:23" or "1:02:03" → seconds; "" → null. */
+function parseTime(text: string): number | null {
+  const t = text.trim();
+  if (!t) return null;
+  const parts = t.split(":").map(Number);
+  if (parts.some(n => !isFinite(n) || n < 0)) return null;
+  return parts.reduce((acc, n) => acc * 60 + n, 0);
+}
+
+const frameUrl = (projectId: ID, name: string) => `/api/projects/${projectId}/storycuts/frames/${name}`;
+/** The frame where a line's piece starts (extracted and cached by the server). */
+const stillUrl = (projectId: ID, assetId: ID, time: number) => `/api/projects/${projectId}/storycuts/still?asset=${assetId}&t=${(Math.round(time * 10) / 10).toFixed(1)}`;
+const FIT_LABEL = { good: "good fit", loose: "loose fit", poor: "poor fit" } as const;
+
+/** The production and step last open in this project (if that production still exists). */
+/** The production and step the current browser history entry points at, if it belongs to this tab. */
+function historyPlace(ids: ID[]): { id: ID | null; step: ProductionStepId } | null {
+  if (typeof window === "undefined") return null;
+  const s = (window.history.state ?? {}) as { tab?: string; production?: ID | null; step?: ProductionStepId };
+  if (s.tab !== "Productions" || !("production" in s)) return null;
+  const id = s.production && ids.includes(s.production) ? s.production : null;
+  return { id, step: s.step && PRODUCTION_STEPS.some(x => x.id === s.step) ? s.step : "script" };
+}
+
+function readRecent(key: string, ids: ID[]): { id: ID; step: ProductionStepId } | null {
+  try {
+    const saved = JSON.parse(localStorage.getItem(key) ?? "null") as { id?: unknown; step?: unknown } | null;
+    if (!saved || typeof saved.id !== "string" || !ids.includes(saved.id)) return null;
+    const step = PRODUCTION_STEPS.find(s => s.id === saved.step)?.id ?? "script";
+    return { id: saved.id, step };
+  } catch {
+    return null;
+  }
+}
+
+function scrollToTop() {
+  document.querySelector(".main-area")?.scrollTo({ top: 0 });
+  window.scrollTo({ top: 0 });
+}
+const ASK_AI_KEY = "wonderboy.askAi";
+const NUDGE = 0.5; // seconds per "earlier / later" click
+
+export function ProductionStudio() {
+  const { ws, project, notify, ai, go } = useStudio();
+  const { jobs, tools, refresh } = useStoryCuts(ws);
+  const downloads = useDownloads();
+  useDownloadImports(ws, project, downloads.downloads, notify);
+  // The open production and step are remembered per project, so switching tabs comes back to the same place.
+  const recentKey = `wonderboy.production.${project.id}`;
+  // Browser history wins (Back/Forward), then the last place remembered for this project.
+  const [initial] = useState(() => historyPlace(project.storyCuts.map(c => c.id)) ?? readRecent(recentKey, project.storyCuts.map(c => c.id)));
+  const [openId, setOpenId] = useState<ID | null>(initial?.id ?? null);
+  const [step, setStep] = useState<ProductionStepId>(initial?.step ?? "script");
+  const [creating, setCreating] = useState(false);
+  const [newTitle, setNewTitle] = useState("");
+  const [newFrom, setNewFrom] = useState<"script" | "footage">("script");
+  const [drawer, setDrawer] = useState(false);
+  const [moreOpen, setMoreOpen] = useState(false);
+  // The Ask AI panel beside the steps: open unless the creator closed it (remembered on this computer).
+  const [askOpen, setAskOpen] = useState(() => { try { return localStorage.getItem(ASK_AI_KEY) !== "closed"; } catch { return true; } });
+  const [busy, setBusy] = useState("");
+  const [sensitivity, setSensitivity] = useState(0.3);
+  const [overwriteDescriptions, setOverwriteDescriptions] = useState(false);
+  const [previewId, setPreviewId] = useState<ID | null>(null);
+  const [addId, setAddId] = useState("");
+  const [pickLineId, setPickLineId] = useState<ID | null>(null);
+  const [rescan, setRescan] = useState(false);
+  const [restockLoose, setRestockLoose] = useState(false);
+  const [imageProviderId, setImageProviderId] = useState("");
+  const [imageStyle, setImageStyle] = useState(DEFAULT_IMAGE_STYLE);
+  const [ytCcOnly, setYtCcOnly] = useState(false);
+  const [recheckAll, setRecheckAll] = useState(false);
+  const [skipKdenliveVoice, setSkipKdenliveVoice] = useState(false);
+  const [kdenliveMusicChoice, setKdenliveMusicChoice] = useState("auto");
+  const [kdenliveAnalyzeAudio, setKdenliveAnalyzeAudio] = useState(true);
+  const [kdenliveRecheckClips, setKdenliveRecheckClips] = useState(false);
+  const [kdenliveMusicCandidates, setKdenliveMusicCandidates] = useState<ID[]>([]);
+  const [pickMusicCandidates, setPickMusicCandidates] = useState(false);
+  const [lineQuery, setLineQuery] = useState<Record<ID, string>>({});
+  // Ticks once a second while a job runs, so elapsed times stay live.
+  const [now, setNow] = useState(() => Date.now());
+  const anyRunning = jobs.some(j => j.status === "running");
+  useEffect(() => {
+    if (!anyRunning) return;
+    const t = setInterval(() => setNow(Date.now()), 1000);
+    return () => clearInterval(t);
+  }, [anyRunning]);
+
+  const cut = project.storyCuts.find(c => c.id === openId) ?? null;
+  // An open preview is remembered by line/scene id, and the modes share line ids: switching mode (or story)
+  // mounted the other mode's player with autoPlay, so a clip started playing out of view.
+  const previewScope = `${cut?.id ?? ""}:${cut?.mode ?? ""}`;
+  useEffect(() => { setPreviewId(null); }, [previewScope]);
+  const audioProviders = ai.providers?.audio ?? [];
+  const videoAssets = project.assets.filter(a => a.kind === "video");
+  const audioAssets = project.assets.filter(a => a.kind === "audio");
+  const availableMusicCandidateIds = kdenliveMusicCandidates.filter(id => audioAssets.some(a => a.id === id));
+  const cutJobs = cut ? jobs.filter(j => j.cutId === cut.id) : [];
+  const running = new Set(cutJobs.filter(j => j.status === "running").map(j => j.kind));
+  function editCut(fn: (c: StoryCut) => void, activity?: string) {
+    if (!cut) return;
+    ws.mutate(d => { const c = d.storyCuts.find(x => x.id === cut.id); if (c) { fn(c); c.updatedAt = nowIso(); } }, activity);
+  }
+  function editSegment(segId: ID, fn: (s: StoryCutSegment) => void, activity = "Edited a story cut") {
+    editCut(c => { const s = c.segments.find(x => x.id === segId); if (s) fn(s); }, activity);
+  }
+
+  const noun = productionNoun(project.kind);
+
+  /** An MP4 render or a Kdenlive project exists for this production. */
+  const wasEdited = (c: StoryCut) => c.outputAssetIds.length > 0 || jobs.some(j => j.cutId === c.id && j.kind === "kdenlive" && j.status === "succeeded");
+
+  // Every history entry of this tab says which production and step it shows, so Back returns there.
+  useEffect(() => {
+    const st = (window.history.state ?? {}) as Record<string, unknown>;
+    if (!("production" in st)) window.history.replaceState({ ...st, tab: "Productions", production: openId, step }, "");
+    const onPop = (e: PopStateEvent) => {
+      const s = (e.state ?? {}) as { tab?: string; production?: ID | null; step?: ProductionStepId };
+      if (s.tab !== "Productions" || !("production" in s)) return;
+      const id = s.production && project.storyCuts.some(c => c.id === s.production) ? s.production : null;
+      const at = s.step && PRODUCTION_STEPS.some(x => x.id === s.step) ? s.step : "script";
+      setOpenId(id);
+      setStep(at);
+      setDrawer(false);
+      remember(id, at);
+    };
+    window.addEventListener("popstate", onPop);
+    return () => window.removeEventListener("popstate", onPop);
+    // Registered once per mount; the handler only reads ids from the event.
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+  }, []);
+
+  // Escape closes the Activity panel and the ⋯ menu (a click outside closes them too, via their backdrops).
+  useEffect(() => {
+    if (!drawer && !moreOpen) return;
+    const onKey = (e: KeyboardEvent) => { if (e.key === "Escape") { setDrawer(false); setMoreOpen(false); } };
+    window.addEventListener("keydown", onKey);
+    return () => window.removeEventListener("keydown", onKey);
+  }, [drawer, moreOpen]);
+
+  function toggleAsk(open: boolean) {
+    setAskOpen(open);
+    try { localStorage.setItem(ASK_AI_KEY, open ? "open" : "closed"); } catch { /* local storage may be unavailable */ }
+  }
+
+  function pushPlace(id: ID | null, at: ProductionStepId) {
+    window.history.pushState({ tab: "Productions", production: id, step: at }, "");
+  }
+
+  function remember(id: ID | null, at: ProductionStepId) {
+    try {
+      if (id) localStorage.setItem(recentKey, JSON.stringify({ id, step: at }));
+      else localStorage.removeItem(recentKey);
+    } catch { /* local storage may be unavailable */ }
+  }
+
+  function openProduction(id: ID, at?: ProductionStepId) {
+    const c = project.storyCuts.find(x => x.id === id);
+    if (!c) return;
+    const target = at ?? currentStep(stepStates(project, c, wasEdited(c)));
+    setOpenId(id);
+    setStep(target);
+    setDrawer(false);
+    remember(id, target);
+    pushPlace(id, target);
+    scrollToTop();
+  }
+
+  function closeProduction() {
+    setOpenId(null);
+    setDrawer(false);
+    remember(null, "script");
+    pushPlace(null, "script");
+    scrollToTop();
+  }
+
+  function goStep(next: ProductionStepId) {
+    setStep(next);
+    remember(openId, next);
+    pushPlace(openId, next);
+    scrollToTop();
+  }
+
+  function createProduction() {
+    const title = newTitle.trim() || `${noun.one[0].toUpperCase()}${noun.one.slice(1)} ${project.storyCuts.length + 1}`;
+    const c = makeStoryCut({ title, mode: newFrom === "footage" ? "story" : "stock", onlineSource: "pixabay" });
+    ws.mutate(d => { d.storyCuts.push(c); }, `Created the ${noun.one} “${c.title}”`);
+    setCreating(false);
+    setNewTitle("");
+    setNewFrom("script");
+    setOpenId(c.id);
+    setStep("script");
+    remember(c.id, "script");
+    pushPlace(c.id, "script");
+    scrollToTop();
+  }
+
+  function deleteProduction(c: StoryCut) {
+    if (!confirm(`Delete the ${noun.one} “${c.title}”? Rendered videos stay in Assets.`)) return;
+    ws.mutate(d => { d.storyCuts = d.storyCuts.filter(x => x.id !== c.id); }, `Deleted the ${noun.one} “${c.title}”`);
+    if (c.id === openId) closeProduction();
+  }
+
+  async function openKdenlive(jobId: ID) {
+    try {
+      await aiApi.openKdenlive(project.id, jobId);
+      notify("Opening Kdenlive… (the first start can take a few seconds)");
+    } catch (e) {
+      notify(e instanceof Error ? e.message : String(e));
+      alert(e instanceof Error ? e.message : String(e));
+    }
+  }
+
+  async function start(kind: StoryJobView["kind"], extra: { overwrite?: boolean; sensitivity?: number; rescan?: boolean; resume?: boolean; youtube?: boolean; archive?: boolean; ccOnly?: boolean; skipVoice?: boolean; aiEdit?: boolean; analyzeAudio?: boolean; editPrompt?: string; musicChoice?: string; musicCandidates?: ID[]; retrySourceJobId?: ID; recheckClips?: boolean; lineIds?: ID[]; includeLoose?: boolean; recheckAll?: boolean; onlineSource?: string; imageProvider?: string; imageStyle?: string; approvedPaid?: boolean } = {}) {
+    if (!cut) return;
+    setBusy(kind);
+    try {
+      await ws.saveNow(); // the server reads the saved project
+      await aiApi.startStoryJob(project.id, { kind, cutId: cut.id, ...extra });
+      await refresh();
+    } catch (e) {
+      notify(e instanceof Error ? e.message : String(e));
+    } finally {
+      setBusy("");
+    }
+  }
+
+  async function cancelJob(jobId: ID) {
+    try {
+      await aiApi.cancelStoryJob(project.id, jobId);
+      await refresh();
+    } catch (e) {
+      notify(e instanceof Error ? e.message : String(e));
+    }
+  }
+
+  function findClips() {
+    if (!cut) return;
+    if (cut.lines.length && !confirm("Find clips again? This replaces the current lines and clip choices (your script text stays).")) return;
+    void start("auto", { sensitivity, rescan });
+    setRescan(false);
+  }
+
+  /** Failed steps can resume; AI Kdenlive edits can also retry after cancellation. */
+  function canResume(j: StoryJobView): boolean {
+    const retryable = j.kind === "kdenlive" ? j.status === "failed" || (j.status === "cancelled" && j.aiEdit === true) : j.status === "failed";
+    return retryable && j.kind !== "stock" && j.kind !== "footage-search" && cutJobs.find(x => x.kind === j.kind)?.id === j.id
+      && !cutJobs.some(x => x.status === "running" && x.kind !== "render");
+  }
+
+  /**
+   * Continue where a failed job stopped. Its partial results are already in the project (scenes, descriptions,
+   * lines, checked clips), and each step skips work that's done: describing skips described scenes, "Find clips"
+   * no longer rescans, checking skips checked lines, and rendering reuses recorded voice lines.
+   */
+  function resume(j: StoryJobView) {
+    if (j.kind === "auto") void (j.lines?.length ? start("check", { resume: true }) : start("auto", { sensitivity }));
+    else if (j.kind === "check") void start("check", { resume: true, retrySourceJobId: j.id });
+    else if (j.kind === "restock") void start("restock", { includeLoose: j.includeLoose });
+    else if (j.kind === "imagine") void imagine(j.imageProvider, j.imageStyle, j.includeLoose);
+    else if (j.kind === "ytclips") void start("ytclips", { includeLoose: j.includeLoose, ccOnly: j.ccOnly });
+    else if (j.kind === "describe") void start("describe", { overwrite: false });
+    else if (j.kind === "detect") void start("detect", { sensitivity });
+    else if (j.kind === "render") void start("render");
+    else if (j.kind === "kdenlive") void start("kdenlive", {
+      skipVoice: j.skipVoice,
+      aiEdit: j.aiEdit,
+      analyzeAudio: j.analyzeAudio,
+      editPrompt: j.editPrompt,
+      musicChoice: j.musicChoice,
+      musicCandidates: j.musicCandidates,
+      recheckClips: j.recheckClips,
+      ...(j.aiEdit ? { retrySourceJobId: j.id } : {}),
+    });
+  }
+
+  function renderResume(j: StoryJobView) {
+    if (!canResume(j)) return null;
+    const retryKdenlive = j.kind === "kdenlive";
+    return <button className="button secondary" disabled={!!busy} onClick={() => resume(j)}
+      title={retryKdenlive ? "Retry with the same settings; reuse saved clip reviews and the AI blueprint when still valid" : "Continue where it stopped; finished work is kept"}>
+      {retryKdenlive ? "Retry edit" : "Resume"}
+    </button>;
+  }
+
+  /** Story picture models (commercial-use licences only), with their live status from /api/providers. */
+  function storyImageModels() {
+    return STORY_IMAGE_PROVIDERS.flatMap(p => {
+      const info = ai.providers?.image.find(i => i.id === p.id);
+      return info ? [{ ...p, info }] : [];
+    });
+  }
+
+  /** The picture model in use: the one chosen, else the first that is set up. */
+  function imageModelId() {
+    const models = storyImageModels();
+    return (models.find(m => m.id === imageProviderId) ?? models.find(m => m.info.configured))?.id ?? "";
+  }
+
+  /** Makes AI pictures for the weak lines (or the given lines); paid models ask first, with the price. */
+  function imagine(providerId = imageModelId(), style = imageStyle, includeLoose = restockLoose, lineIds?: ID[]) {
+    const model = storyImageModels().find(m => m.id === providerId);
+    if (!cut) return;
+    if (!model?.info.configured) { notify("No picture model is set up. Free option: FLUX.1 schnell on Cloudflare (see Settings → AI providers)."); return; }
+    const count = lineIds?.length ?? cut.lines.filter(l => l.text.trim() && (l.fit === "poor" || (includeLoose && l.fit === "loose"))).length;
+    const paid = model.info.billing === "paid";
+    if (paid && !confirm(`${model.info.label} is paid. ${model.info.costNote}\n\nThis makes ${count} picture${count === 1 ? "" : "s"}. Continue?`)) return;
+    void start("imagine", { imageProvider: providerId, imageStyle: style, ...(lineIds ? { lineIds } : { includeLoose }), ...(paid ? { approvedPaid: true } : {}) });
+  }
+
+  /** YouTube clips for the weak lines (or the given lines); asks about rights unless Creative Commons only. */
+  function youtubeClips(lineIds?: ID[]) {
+    if (!ytCcOnly && !confirm("Clips from ordinary YouTube videos stay their owners' property. On a monetized channel they can bring Content ID claims (the owner takes that video's ad money) or a reused-content review. Each clip's notes record its source. Continue?")) return;
+    void start("ytclips", { ccOnly: ytCcOnly, ...(lineIds ? { lineIds } : { includeLoose: restockLoose }) });
+  }
+
+  /** Check clips + replace weak lines (stock, AI pictures, YouTube): shared by both script-line modes. */
+  function renderWeakLineTools() {
+    if (!cut || !cut.lines.some(l => l.sceneId && cut.segments.some(s => s.id === l.sceneId))) return null;
+    const linesWithScene = cut.lines.filter(l => l.sceneId && cut.segments.some(s => s.id === l.sceneId));
+    const poorCount = cut.lines.filter(l => l.fit === "poor" && l.text.trim()).length;
+    const looseCount = cut.lines.filter(l => l.fit === "loose" && l.text.trim()).length;
+    const weakCount = poorCount + (restockLoose ? looseCount : 0);
+    const unrated = linesWithScene.filter(l => !l.fit && l.text.trim()).length;
+    return <div className="find-clips">
+              <div className="button-row">
+                <button className="button secondary" disabled={!!busy || running.has("check") || running.has("auto")} onClick={() => void start("check", { recheckAll: recheckAll || !unrated })}>
+                  {running.has("check") ? "Checking clips…" : recheckAll || !unrated ? `Check all ${linesWithScene.length} clips with AI` : `Check ${unrated} unrated clip${unrated === 1 ? "" : "s"} with AI`}
+                </button>
+                {unrated > 0 && unrated < linesWithScene.length && <label className="check inline">
+                  <input type="checkbox" checked={recheckAll} onChange={e => setRecheckAll(e.target.checked)} />
+                  <span>Re-check all lines</span>
+                </label>}
+              </div>
+              {renderLive(cutJobs.find(j => j.kind === "check"))}
+              {!running.has("check") && <small className="muted">The AI looks at frames from each line&apos;s clip and its alternatives, keeps the one that shows the line best, starts it at the right moment and rates the fit strictly: “poor” means the pictures don&apos;t show what the line is about. Lines that already have a rating are skipped unless you tick “Re-check all lines”; replacing a clip or editing a line clears its rating. About 1–3 minutes for 30 lines.</small>}
+              <div className="button-row">
+                <button className="button secondary" disabled={!!busy || running.has("restock") || running.has("check") || running.has("auto") || !weakCount || (!!tools && !tools.stock)}
+                  onClick={() => void start("restock", { includeLoose: restockLoose })}>
+                  {running.has("restock") ? "Finding stock clips…" : `Replace ${weakCount} weak clip${weakCount === 1 ? "" : "s"} with stock footage`}
+                </button>
+                <label className="check inline">
+                  <input type="checkbox" checked={restockLoose} onChange={e => setRestockLoose(e.target.checked)} />
+                  <span>Also replace loose fits ({looseCount})</span>
+                </label>
+              </div>
+              {renderLive(cutJobs.find(j => j.kind === "restock"))}
+              {!running.has("restock") && <small className="muted">{tools && !tools.stock
+                ? "Needs a free Pixabay API key (PIXABAY_API_KEY in .env.local)."
+                : `For lines rated poor${restockLoose ? " or loose" : ""} (${poorCount} poor, ${looseCount} loose), the AI writes a stock search that fits your script, looks at the ${tools?.stock ?? "stock"} results and downloads the best one (free for commercial use; credits are in each clip's notes). Your old scene stays as an alternative. Run “Check clips with AI” first: earlier ratings were too generous.`}</small>}
+              {renderImagine()}
+              <details className="advanced" open={(cut.mode === "stock" && cut.onlineSource !== "pixabay") || cutJobs.some(j => j.kind === "ytclips" && j.status === "running")}>
+                <summary>Other sources (risky for monetized videos)</summary>
+                {renderYoutubeClips()}
+              </details>
+    </div>;
+  }
+
+  function renderImagine() {
+    if (!cut) return null;
+    const models = storyImageModels();
+    const chosen = models.find(m => m.id === imageProviderId) ?? models.find(m => m.info.configured);
+    const value = chosen?.id ?? "";
+    const poor = cut.lines.filter(l => l.fit === "poor" && l.text.trim()).length;
+    const loose = cut.lines.filter(l => l.fit === "loose" && l.text.trim()).length;
+    const count = poor + (restockLoose ? loose : 0);
+    const isRunning = cutJobs.some(j => j.status === "running" && j.kind === "imagine");
+    const blocked = cutJobs.some(j => j.status === "running" && ["imagine", "restock", "check", "auto"].includes(j.kind));
+    return <>
+      <div className="button-row">
+        <button className="button secondary" disabled={!!busy || blocked || !count || !chosen?.info.configured}
+          onClick={() => imagine(value)}>
+          {isRunning ? "Making pictures…" : `Make ${count} AI picture${count === 1 ? "" : "s"} for weak lines`}
+        </button>
+        <Dropdown ariaLabel="Picture model" value={value} onChange={v => setImageProviderId(v)}
+          options={models.map(m => ({
+            value: m.id,
+            label: `${m.info.label}${m.info.configured ? "" : " (not set up)"}`,
+            hint: m.info.billing === "paid" ? "paid" : m.info.billing === "self-hosted" ? "your GPU" : "free",
+            disabled: !m.info.configured,
+          }))} />
+      </div>
+      <div className="chip-select" role="radiogroup" aria-label="Picture style preset">
+        {IMAGE_STYLE_PRESETS.map(p => <button key={p.id} type="button" className={`chip${imageStyle === p.style ? " on" : ""}`} aria-pressed={imageStyle === p.style} onClick={() => setImageStyle(p.style)}>{p.label}</button>)}
+      </div>
+      <label className="small">Picture style (the same for every picture; edit freely)
+        <input className="field" value={imageStyle} onChange={e => setImageStyle(e.target.value)} placeholder={DEFAULT_IMAGE_STYLE} />
+      </label>
+      {renderLive(cutJobs.find(j => j.kind === "imagine"))}
+      {!isRunning && <small className="muted">
+        For lines rated poor{restockLoose ? " or loose" : ""}, the AI designs one picture that shows what the line means (one recurring person, one look), draws it and puts it in as the clip; the AI edit and the MP4 render move the camera over it. Your old scene stays as an alternative.
+        {chosen ? ` ${chosen.licence} ${chosen.info.costNote}` : ""}
+        {chosen && !chosen.info.configured ? ` Setup: ${chosen.info.setup}` : ""}
+        {!models.some(m => m.info.configured) ? ` No picture model is set up. Free option: FLUX.1 schnell on Cloudflare. ${models.find(m => m.id === "cloudflare-flux-1-schnell")?.info.setup ?? ""}` : ""}
+      </small>}
+    </>;
+  }
+
+  function renderYoutubeClips() {
+    if (!cut) return null;
+    const count = cut.lines.filter(l => l.text.trim() && (l.fit === "poor" || (restockLoose && l.fit === "loose"))).length;
+    const isRunning = cutJobs.some(j => j.status === "running" && j.kind === "ytclips");
+    const blocked = cutJobs.some(j => j.status === "running" && ["imagine", "restock", "ytclips", "check", "auto"].includes(j.kind));
+    return <>
+      <div className="button-row">
+        <button className="button secondary" disabled={!!busy || blocked || !count} onClick={() => youtubeClips()}>
+          {isRunning ? "Finding YouTube clips…" : `Find YouTube clips for ${count} weak line${count === 1 ? "" : "s"}`}
+        </button>
+        <label className="check inline">
+          <input type="checkbox" checked={ytCcOnly} onChange={e => setYtCcOnly(e.target.checked)} />
+          <span>Creative Commons only</span>
+        </label>
+      </div>
+      {renderLive(cutJobs.find(j => j.kind === "ytclips"))}
+      {!isRunning && <small className="muted">For each weak line the AI searches YouTube, looks at each video&apos;s preview thumbnails (no full download), picks the moment that shows the line and downloads only that piece (a few seconds, 1080p). Lines where nothing fits are left alone. About 1 minute per line. Needs yt-dlp (Find footage online → Install).</small>}
+    </>;
+  }
+
+  function detect() {
+    if (!cut) return;
+    if (cut.segments.some(s => s.description.trim() || s.narration.trim())
+      && !confirm("Detecting scenes again replaces the current scenes, descriptions and narration. Continue?")) return;
+    void start("detect", { sensitivity });
+  }
+
+  async function writeStory() {
+    if (!cut) return;
+    if (cut.segments.some(s => s.narration.trim()) && !confirm("Replace the current narration with a newly written story?")) return;
+    setBusy("story");
+    try {
+      await ws.saveNow();
+      const r = await aiApi.writeStory(project.id, { cutId: cut.id, style: cut.style, instructions: cut.instructions });
+      editCut(c => {
+        if (r.title && /^(Story \d+|Untitled story)$/.test(c.title)) c.title = r.title;
+        for (const s of c.segments) {
+          if (s.id in r.narrations) s.narration = r.narrations[s.id];
+          s.skip = r.skips.includes(s.id);
+        }
+      }, `Wrote the story for “${cut.title}” with ${r.provider}`);
+      notify(r.summary ? `Story written: ${r.summary}` : "Story written. Read it through and edit anything that doesn't fit the pictures.");
+    } catch (e) {
+      notify(e instanceof Error ? e.message : String(e));
+    } finally {
+      setBusy("");
+    }
+  }
+
+  async function suggestCast() {
+    if (!cut) return;
+    if (cut.cast.length && !confirm("Replace the current cast with the AI's suggestion?")) return;
+    setBusy("cast");
+    try {
+      await ws.saveNow();
+      const r = await aiApi.suggestCast(project.id, cut.id);
+      editCut(c => { c.cast = r.cast; }, `Suggested a cast for “${cut.title}” with ${r.provider}`);
+    } catch (e) {
+      notify(e instanceof Error ? e.message : String(e));
+    } finally {
+      setBusy("");
+    }
+  }
+
+  async function matchScript() {
+    if (!cut) return;
+    if (cut.lines.length && !confirm("Rebuild the timeline from the script? Your line edits and scene picks will be replaced.")) return;
+    setBusy("match");
+    try {
+      await ws.saveNow();
+      const r = await aiApi.matchScript(project.id, cut.id);
+      editCut(c => { c.lines = r.lines; }, `Matched scenes to the script of “${cut.title}” with ${r.provider}`);
+      notify(r.notes);
+    } catch (e) {
+      notify(e instanceof Error ? e.message : String(e));
+    } finally {
+      setBusy("");
+    }
+  }
+
+  function editLine(lineId: ID, fn: (l: StoryCutLine) => void, activity = "Edited the script timeline") {
+    editCut(c => { const l = c.lines.find(x => x.id === lineId); if (l) fn(l); }, activity);
+  }
+
+  function moveLine(index: number, dir: -1 | 1) {
+    editCut(c => {
+      const j = index + dir;
+      if (j < 0 || j >= c.lines.length) return;
+      [c.lines[index], c.lines[j]] = [c.lines[j], c.lines[index]];
+    }, "Reordered script lines");
+  }
+
+  function findStock() {
+    if (!cut) return;
+    const source = cut.onlineSource;
+    if (cut.lines.length && !confirm(source === "youtube"
+      ? "Find clips again? Every line is planned and searched on YouTube again."
+      : "Find clips again? Lines whose text and search are unchanged keep their Pixabay clip; the rest are searched again.")) return;
+    if (source !== "pixabay" && !ytCcOnly && !confirm("YouTube clips from ordinary videos stay their owners' property. On a monetized channel they can bring Content ID claims (the owner takes that video's ad money) or a reused-content review. Each clip's notes record its source. Continue?")) return;
+    void start("stock", { onlineSource: source, ccOnly: ytCcOnly });
+  }
+
+  /** Downloads another found clip for a line and puts it on the timeline. */
+  async function chooseStock(lineId: ID, optionId: string) {
+    if (!cut) return;
+    setBusy(`line:${lineId}`);
+    try {
+      await ws.saveNow();
+      const r = await aiApi.stockSwap(project.id, cut.id, lineId, optionId);
+      ws.mutate(d => {
+        const c = d.storyCuts.find(x => x.id === cut.id);
+        const l = c?.lines.find(x => x.id === lineId);
+        if (!c || !l) return;
+        if (!d.assets.some(a => a.id === r.asset.id)) d.assets.push(r.asset);
+        c.segments.push(r.segment);
+        const old = l.sceneId;
+        l.sceneId = r.segment.id;
+        // Drop the replaced clip if no other line uses it.
+        if (old && !c.lines.some(x => x.sceneId === old)) {
+          const seg = c.segments.find(x => x.id === old);
+          c.segments = c.segments.filter(x => x.id !== old);
+          if (seg) dropUnusedStock(d, [seg.assetId]);
+        }
+        c.updatedAt = nowIso();
+      }, "Swapped a stock clip");
+    } catch (e) {
+      notify(e instanceof Error ? e.message : String(e));
+    } finally {
+      setBusy("");
+    }
+  }
+
+  async function searchLine(lineId: ID, kind: "video" | "photo") {
+    if (!cut) return;
+    const query = (lineQuery[lineId] ?? cut.lines.find(l => l.id === lineId)?.query ?? "").trim();
+    if (!query) { notify("Type what you want to see, e.g. “woman laughing in the rain”."); return; }
+    setBusy(`line:${lineId}`);
+    try {
+      await ws.saveNow();
+      const r = await aiApi.stockSearch(project.id, cut.id, lineId, query, kind);
+      editLine(lineId, l => { l.stock = r.options; l.query = r.query; }, "Searched stock clips for a line");
+    } catch (e) {
+      notify(e instanceof Error ? e.message : String(e));
+    } finally {
+      setBusy("");
+    }
+  }
+
+  function moveSegment(index: number, dir: -1 | 1) {
+    editCut(c => {
+      const j = index + dir;
+      if (j < 0 || j >= c.segments.length) return;
+      [c.segments[index], c.segments[j]] = [c.segments[j], c.segments[index]];
+    }, "Reordered story cut scenes");
+  }
+
+  /* ------------------------------------------------------------ helpers */
+
+  function renderSegment(s: StoryCutSegment, i: number, c: StoryCut, library = false) {
+    const len = segmentLength(s);
+    const budget = wordBudget(len, c.voice.speed);
+    const words = countWords(s.narration);
+    const fit = words === 0 ? "" : words <= budget ? " ok" : words <= Math.ceil(budget * 1.3) ? " warn" : " over";
+    const source = c.sources.length > 1 ? assetById(project, s.assetId)?.name : null;
+    return (
+      <div key={s.id} className={`scene-cut${s.skip ? " skipped" : ""}`}>
+        <div className="scene-cut-media">
+          {previewId === s.id
+            ? <video className="scene-cut-video" src={`${fileUrl(project.id, s.assetId)}#t=${s.start.toFixed(2)},${s.end.toFixed(2)}`} controls autoPlay preload="metadata" />
+            : (
+              <button type="button" className="scene-cut-frames" onClick={() => setPreviewId(s.id)} title="Play this scene">
+                {s.frames.map(f => (
+                  // eslint-disable-next-line @next/next/no-img-element
+                  <img key={f} src={frameUrl(project.id, f)} alt="" loading="lazy" />
+                ))}
+                {!s.frames.length && <span className="muted">▷ Play</span>}
+              </button>
+            )}
+          <small className="muted">#{i + 1} · {formatTime(s.start)}–{formatTime(s.end)} · {len.toFixed(1)} s{source ? ` · ${source}` : ""}</small>
+          <div className="row-actions">
+            {!library && <>
+              <button className="tiny-button" disabled={i === 0} onClick={() => moveSegment(i, -1)} aria-label="Move up">↑</button>
+              <button className="tiny-button" disabled={i === c.segments.length - 1} onClick={() => moveSegment(i, 1)} aria-label="Move down">↓</button>
+              <label className="check inline"><input type="checkbox" checked={!s.skip} onChange={e => editSegment(s.id, x => { x.skip = !e.target.checked; })} /><span>Use</span></label>
+            </>}
+            {previewId === s.id && <button className="tiny-button" onClick={() => setPreviewId(null)} title="Stop the video and show the picture again">✕ Close video</button>}
+          </div>
+        </div>
+        <div className="scene-cut-text">
+          <label>ON SCREEN
+            <textarea className="field textarea-small" value={s.description} placeholder="Who is on screen, what they do, the mood…"
+              onChange={e => editSegment(s.id, x => { x.description = e.target.value; }, "Edited story cut scene descriptions")} />
+          </label>
+          {!library && (
+            <label>
+              <span className="label-row">NARRATION <span className={`budget${fit}`} title="Words that fit this scene at the chosen voice speed">{words}/{budget} words</span></span>
+              <textarea className="field textarea-small" value={s.narration} placeholder={s.skip ? "Skipped" : "Leave empty for a pause"}
+                onChange={e => editSegment(s.id, x => { x.narration = e.target.value; }, "Edited story cut narration")} />
+            </label>
+          )}
+        </div>
+      </div>
+    );
+  }
+
+  function renderThumb(seg: StoryCutSegment | undefined) {
+    if (!seg?.frames[0]) return <span className="muted">No scene</span>;
+    // eslint-disable-next-line @next/next/no-img-element
+    return <img src={frameUrl(project.id, seg.frames[0])} alt="" loading="lazy" />;
+  }
+
+  function renderLine(l: StoryCutLine, i: number, c: StoryCut) {
+    const seg = c.segments.find(s => s.id === l.sceneId);
+    const segIndex = seg ? c.segments.indexOf(seg) : -1;
+    const words = countWords(l.text);
+    const speak = speakSeconds(l.text, c.voice.speed);
+    const len = seg ? segmentLength(seg) : 0;
+    const piece = linePiece(l.offset, len, l.text, c.voice.speed);
+    const fit = !seg || !words ? "" : !piece.overruns ? " ok" : speak <= len * 1.5 ? " warn" : " over";
+    const nudge = (d: number) => editLine(l.id, x => { x.offset = linePiece(piece.from + d, len, x.text, c.voice.speed).from; }, "Moved a clip's start");
+    const alternatives = l.options.filter(o => o !== l.sceneId).map(o => c.segments.find(s => s.id === o)).filter((s): s is StoryCutSegment => !!s);
+    return (
+      <div key={l.id} className="scene-cut">
+        <div className="scene-cut-media">
+          {seg && previewId === l.id
+            ? <video key={`${seg.id}-${piece.from}-${piece.to}`} className="scene-cut-video" src={`${fileUrl(project.id, seg.assetId)}#t=${(seg.start + piece.from).toFixed(2)},${(seg.start + piece.to).toFixed(2)}`} controls autoPlay preload="metadata" />
+            : <button type="button" className="scene-cut-frames" onClick={() => (seg ? setPreviewId(l.id) : setPickLineId(l.id))} title={seg ? "Play the part used for this line" : "Choose a scene"}>
+                {/* eslint-disable-next-line @next/next/no-img-element */}
+                {seg ? <img src={stillUrl(project.id, seg.assetId, seg.start + piece.from)} alt="" loading="lazy" onError={e => { const k = seg.frames[0] && frameUrl(project.id, seg.frames[0]); if (k && !e.currentTarget.src.endsWith(k)) e.currentTarget.src = k; }} /> : renderThumb(seg)}
+              </button>}
+          <small className="muted">{seg ? `Scene ${segIndex + 1} · uses ${piece.from.toFixed(1)}–${piece.to.toFixed(1)} s of ${len.toFixed(1)} s` : "No scene chosen"}
+            {l.fit && <span className={`fit-badge ${l.fit}`} title={l.fitNote ? `The AI's verdict after looking at this clip's frames. ${l.fitNote}` : "The AI's verdict after looking at this clip's frames"}>{FIT_LABEL[l.fit]}</span>}</small>
+          {l.fit && l.fitNote && <small className="muted scene-desc" title={l.fitNote}>{l.fitNote}</small>}
+          {seg?.description && <small className="muted scene-desc" title={seg.description}>{seg.description}</small>}
+          <div className="row-actions">
+            <button className="tiny-button" onClick={() => setPickLineId(l.id)}>Choose scene…</button>
+            {seg && <>
+              <button className="tiny-button" disabled={piece.from <= 0} onClick={() => nudge(-NUDGE)} title={`Start ${NUDGE} s earlier in the scene`}>◀ Earlier</button>
+              <button className="tiny-button" disabled={piece.from >= linePiece(len, len, l.text, c.voice.speed).from} onClick={() => nudge(NUDGE)} title={`Start ${NUDGE} s later in the scene`}>Later ▶</button>
+            </>}
+            {previewId === l.id && <button className="tiny-button" onClick={() => setPreviewId(null)} title="Stop the video and show the picture again">✕ Close video</button>}
+          </div>
+          {alternatives.length > 0 && (
+            <div className="alt-row" aria-label="Other suggestions">
+              {alternatives.map(a => (
+                <button key={a.id} type="button" className="alt-thumb" title={`Use scene ${c.segments.indexOf(a) + 1}: ${a.description}`}
+                  onClick={() => editLine(l.id, x => { x.sceneId = a.id; x.offset = 0; x.fit = ""; }, "Changed a line's scene")}>{renderThumb(a)}</button>
+              ))}
+            </div>
+          )}
+        </div>
+        <div className="scene-cut-text">
+          <label>
+            <span className="label-row">LINE {i + 1}<span className={`budget${fit}`} title="Speaking time vs. scene length. The video follows the voice; a line longer than its scene runs on past the scene's cut.">{speak.toFixed(1)} s{seg ? ` / ${len.toFixed(1)} s scene` : ""}</span></span>
+            <textarea className="field textarea-small" value={l.text} onChange={e => editLine(l.id, x => { x.text = e.target.value; x.fit = ""; })} />
+          </label>
+          <div className="row-actions">
+            <button className="tiny-button" disabled={i === 0} onClick={() => moveLine(i, -1)} aria-label="Move up">↑</button>
+            <button className="tiny-button" disabled={i === c.lines.length - 1} onClick={() => moveLine(i, 1)} aria-label="Move down">↓</button>
+            <button className="tiny-button" onClick={() => editCut(x => { x.lines.splice(i + 1, 0, { id: newId(), text: "", sceneId: null, options: [], offset: 0, fit: "", query: "", stock: [] }); }, "Added a script line")}>+ Line below</button>
+            <button className="tiny-button danger-text" onClick={() => editCut(x => { x.lines = x.lines.filter(y => y.id !== l.id); }, "Removed a script line")}>Remove</button>
+          </div>
+        </div>
+      </div>
+    );
+  }
+
+  /** Which of a line's found clips is on the timeline (matched by its stock page link in the asset notes). */
+  function chosenStockId(l: StoryCutLine, c: StoryCut): string | null {
+    const seg = c.segments.find(s => s.id === l.sceneId);
+    const asset = seg ? assetById(project, seg.assetId) : undefined;
+    return asset ? l.stock.find(o => o.pageUrl && asset.notes.includes(o.pageUrl))?.id ?? null : null;
+  }
+
+  function renderStockLine(l: StoryCutLine, i: number, c: StoryCut) {
+    const anyLineJob = cutJobs.some(j => j.status === "running" && ["stock", "check", "restock", "imagine", "ytclips"].includes(j.kind));
+    const seg = c.segments.find(s => s.id === l.sceneId);
+    const words = countWords(l.text);
+    const speak = words / (2.4 * c.voice.speed) + 0.5;
+    const len = seg ? segmentLength(seg) : 0;
+    const isPhoto = seg ? assetById(project, seg.assetId)?.kind === "image" : false;
+    const fit = !seg || !words || isPhoto ? "" : speak <= len ? " ok" : speak <= len * 1.5 ? " warn" : " over";
+    const chosen = chosenStockId(l, c);
+    const lineBusy = busy === `line:${l.id}`;
+    return (
+      <div key={l.id} className="scene-cut">
+        <div className="scene-cut-media">
+          {seg && previewId === l.id && !isPhoto
+            ? <video className="scene-cut-video" src={fileUrl(project.id, seg.assetId)} controls autoPlay preload="metadata" />
+            : <button type="button" className="scene-cut-frames" onClick={() => seg && !isPhoto && setPreviewId(l.id)} title={seg ? (isPhoto ? "Photo (gets a slow zoom)" : "Play this clip") : "No clip yet"}>{renderThumb(seg)}</button>}
+          <small className="muted">{seg ? `${isPhoto ? "Photo" : `${len.toFixed(1)} s clip`}${l.query ? ` · “${l.query}”` : ""}` : "No clip yet"}</small>
+          {l.stock.length > 0 && (
+            <div className="alt-row" aria-label="Other clips found">
+              {l.stock.filter(o => o.id !== chosen).slice(0, 3).map(o => (
+                <button key={o.id} type="button" className="alt-thumb" disabled={!!busy} title={`Use this ${o.kind}${o.duration ? ` (${o.duration} s)` : ""} by ${o.author}`}
+                  onClick={() => void chooseStock(l.id, o.id)}>
+                  {/* eslint-disable-next-line @next/next/no-img-element */}
+                  <img src={frameUrl(project.id, o.thumb)} alt="" loading="lazy" />
+                </button>
+              ))}
+            </div>
+          )}
+          <div className="stock-search">
+            <input className="field" aria-label="Search stock clips" value={lineQuery[l.id] ?? l.query} placeholder="Search other clips…"
+              onChange={e => setLineQuery(q => ({ ...q, [l.id]: e.target.value }))}
+              onKeyDown={e => { if (e.key === "Enter") void searchLine(l.id, "video"); }} />
+            <button className="tiny-button" disabled={!!busy} onClick={() => void searchLine(l.id, "video")}>{lineBusy ? "…" : "Videos"}</button>
+            <button className="tiny-button" disabled={!!busy} onClick={() => void searchLine(l.id, "photo")}>Photos</button>
+          </div>
+          <div className="row-actions">
+            {c.onlineSource !== "pixabay" && <button className="tiny-button" disabled={!!busy || anyLineJob} title="Find a few seconds of YouTube that show this line" onClick={() => youtubeClips([l.id])}>From YouTube</button>}
+            <button className="tiny-button" disabled={!!busy || anyLineJob} title="Make an AI picture for this line (uses the picture model and style below)" onClick={() => imagine(undefined, undefined, undefined, [l.id])}>AI picture</button>
+          </div>
+        </div>
+        <div className="scene-cut-text">
+          <label>
+            <span className="label-row">LINE {i + 1}<span className={`budget${fit}`} title="Speaking time vs. clip length. A long line holds the clip's last frame.">{speak.toFixed(1)} s{seg && !isPhoto ? ` / ${len.toFixed(1)} s clip` : ""}</span></span>
+            <textarea className="field textarea-small" value={l.text} onChange={e => editLine(l.id, x => { x.text = e.target.value; x.fit = ""; })} />
+          </label>
+          <div className="row-actions">
+            <button className="tiny-button" disabled={i === 0} onClick={() => moveLine(i, -1)} aria-label="Move up">↑</button>
+            <button className="tiny-button" disabled={i === c.lines.length - 1} onClick={() => moveLine(i, 1)} aria-label="Move down">↓</button>
+            <button className="tiny-button" onClick={() => editCut(x => { x.lines.splice(i + 1, 0, { id: newId(), text: "", sceneId: null, options: [], offset: 0, fit: "", query: "", stock: [] }); }, "Added a script line")}>+ Line below</button>
+            <button className="tiny-button danger-text" onClick={() => editCut(x => { x.lines = x.lines.filter(y => y.id !== l.id); }, "Removed a script line")}>Remove</button>
+          </div>
+        </div>
+      </div>
+    );
+  }
+
+  /** "Video by X on Pixabay: url" (and YouTube sources) for every clip on the timeline, for the YouTube description. */
+  function stockCredits(c: StoryCut): string {
+    const used = new Set(c.lines.map(l => l.sceneId).filter(Boolean));
+    const out: string[] = [];
+    for (const seg of c.segments.filter(s => used.has(s.id))) {
+      const a = assetById(project, seg.assetId);
+      const m = a && /^(Video|Photo) by (.+?) on (Pixabay|Pexels): (\S+)/.exec(a.notes);
+      if (m) out.push(`${m[1]} by ${m[2]} on ${m[3]}: ${m[4]}`);
+      // YouTube pieces: "… s from “title” by author (url&t=…s), …"
+      const y = a?.tags.includes("youtube") ? /from “(.+?)” by (.+?) \((https:\/\/www\.youtube\.com\/\S+?)\)/.exec(a.notes) : null;
+      if (y) out.push(`Clip from “${y[1]}” by ${y[2]}: ${y[3]}`);
+    }
+    return [...new Set(out)].join("\n");
+  }
+
+  function renderScenePicker(c: StoryCut) {
+    const line = c.lines.find(l => l.id === pickLineId);
+    if (!line) return null;
+    const usedElsewhere = new Set(c.lines.filter(l => l.id !== line.id && l.sceneId).map(l => l.sceneId));
+    return (
+      <Modal title="Choose a scene for this line" onClose={() => setPickLineId(null)} wide>
+        <p className="small">“{line.text || "(empty line)"}”</p>
+        <div className="scene-picker">
+          {c.segments.map((s, i) => (
+            <button key={s.id} type="button" className={`scene-pick${s.id === line.sceneId ? " selected" : ""}`}
+              onClick={() => { editLine(line.id, x => { if (x.sceneId !== s.id) { x.sceneId = s.id; x.offset = 0; x.fit = ""; } }, "Changed a line's scene"); setPickLineId(null); }}>
+              {renderThumb(s)}
+              <small><b>Scene {i + 1}</b> · {segmentLength(s).toFixed(1)} s{usedElsewhere.has(s.id) ? " · used" : ""}</small>
+              <small className="muted">{s.description || "No description"}</small>
+            </button>
+          ))}
+        </div>
+      </Modal>
+    );
+  }
+
+  /** How long a job has run (live) or took, as m:ss / h:mm:ss. */
+  function elapsed(j: StoryJobView): string {
+    const ms = Math.max(0, (j.finishedAt ? Date.parse(j.finishedAt) : now) - Date.parse(j.createdAt));
+    const s = Math.round(ms / 1000);
+    return s >= 3600 ? `${Math.floor(s / 3600)}:${formatTime(s % 3600).padStart(5, "0")}` : formatTime(s);
+  }
+
+  const clock = (iso: string) => new Date(iso).toLocaleTimeString([], { hour: "numeric", minute: "2-digit" });
+
+  /** Live status line for a running job: elapsed time + current step. */
+  function renderLive(j: StoryJobView | undefined) {
+    if (j?.status === "failed") return <div className="job-failed"><p className="small error-text">Last run failed after {elapsed(j)}: {j.error}</p>{renderResume(j)}</div>;
+    if (j?.status !== "running") return null;
+    return (
+      <div className="find-progress button-row">
+        <p className="small"><span className="elapsed">⏱ {elapsed(j)}</span> {j.progress ?? "Starting…"}</p>
+        <button className="tiny-button" disabled={j.cancelRequested} onClick={() => void cancelJob(j.id)}>{j.cancelRequested ? "Cancelling…" : "Cancel"}</button>
+      </div>
+    );
+  }
+
+  function renderJob(j: StoryJobView) {
+    return (
+      <div key={j.id} className={`gen-card ${j.status}`}>
+        <div className="gen-head">
+          <span className={`status-pill ${j.status}`}>{j.status === "running" ? j.cancelRequested ? "Cancelling" : "Running" : j.status === "succeeded" ? "Done" : j.status === "cancelled" ? "Cancelled" : "Failed"}</span>
+          <small className="muted">{KIND_LABEL[j.kind]}</small>
+          <small className="muted job-time" title={`Started ${new Date(j.createdAt).toLocaleString()}`}>
+            {j.status === "running" ? `⏱ ${elapsed(j)} so far` : `took ${elapsed(j)}`} · started {clock(j.createdAt)}
+          </small>
+        </div>
+        {j.status === "running" && <p className="small">{j.progress ?? "Working…"}</p>}
+        {j.activityLog.length > 0 && (
+          <details className="job-activity" open={j.status === "running"}>
+            <summary>Activity log ({j.activityLog.length})</summary>
+            <ol>
+              {j.activityLog.slice(-40).map((entry, index) => (
+                <li key={`${entry.at}-${index}`}><time>{clock(entry.at)}</time>{entry.message}</li>
+              ))}
+            </ol>
+          </details>
+        )}
+        {j.error && <p className="error-text small">{j.error}</p>}
+        {j.notes && j.status !== "running" && <p className="muted small">{j.notes}</p>}
+        {j.status === "running" && <button className="tiny-button" disabled={j.cancelRequested} onClick={() => void cancelJob(j.id)}>{j.cancelRequested ? "Cancelling…" : "Cancel"}</button>}
+        {renderResume(j)}
+      </div>
+    );
+  }
+
+  /* ------------------------------------------------------------- view */
+
+  const toolsNote = tools && !tools.ok ? <div className="setup-note"><strong>One-time setup:</strong><p>{tools.error}</p></div> : null;
+  const toolsPill = tools ? <span className={`connection-pill${tools.ok ? " ok" : " warn"}`}>{tools.ok ? "ffmpeg ready" : "ffmpeg missing"}</span> : null;
+
+  function renderProductionCard(c: StoryCut) {
+    const cJobs = jobs.filter(j => j.cutId === c.id);
+    const runningJob = cJobs.find(j => j.status === "running");
+    const fromFootage = c.mode === "story";
+    const at = PRODUCTION_STEPS.find(s => s.id === currentStep(stepStates(project, c, wasEdited(c))));
+    return (
+      <button key={c.id} type="button" className="production-card" onClick={() => openProduction(c.id)}>
+        <span className="eyebrow">{fromFootage ? "STARTED FROM FOOTAGE" : `AT STEP · ${(at?.label ?? "").toUpperCase()}`}</span>
+        <b className="production-name">{c.title || "Untitled"}</b>
+        <small className="muted">{fromFootage ? `${c.segments.length} scene${c.segments.length === 1 ? "" : "s"}` : `${c.lines.length} line${c.lines.length === 1 ? "" : "s"} · ${linesWithClip(c).length} with a clip`}
+          {c.outputAssetIds.length ? ` · ${c.outputAssetIds.length} render${c.outputAssetIds.length === 1 ? "" : "s"}` : ""}</small>
+        <small className="muted">Changed {new Date(c.updatedAt).toLocaleDateString()}</small>
+        {runningJob && <small className="production-running">● {KIND_LABEL[runningJob.kind]}…</small>}
+      </button>
+    );
+  }
+
+  function renderCreate() {
+    return (
+      <Modal title={`New ${noun.one}`} onClose={() => setCreating(false)}>
+        <form className="stack" onSubmit={e => { e.preventDefault(); createProduction(); }}>
+          <label>TITLE
+            <input className="field" autoFocus value={newTitle} onChange={e => setNewTitle(e.target.value)} placeholder={`e.g. How to ruin your own day in 30 seconds`} />
+          </label>
+          <span className="field-label">HOW DO YOU START?</span>
+          <div className="start-choice" role="radiogroup" aria-label="How do you start?">
+            <button type="button" role="radio" aria-checked={newFrom === "script"} className={`start-option${newFrom === "script" ? " on" : ""}`} onClick={() => setNewFrom("script")}>
+              <b>Start from a script</b>
+              <small>You write the narration. Wonderboy plans the edit, records the voice, finds a clip or picture for every line and builds the edit.</small>
+            </button>
+            <button type="button" role="radio" aria-checked={newFrom === "footage"} className={`start-option${newFrom === "footage" ? " on" : ""}`} onClick={() => setNewFrom("footage")}>
+              <b>Start from my footage</b>
+              <small>You already have videos. The AI watches them and writes a narrated story for the people on screen.</small>
+            </button>
+          </div>
+          <div className="button-row">
+            <button className="button primary">Create {noun.one}</button>
+            <button type="button" className="button secondary" onClick={() => setCreating(false)}>Cancel</button>
+          </div>
+        </form>
+      </Modal>
+    );
+  }
+
+  if (!cut) {
+    const sorted = [...project.storyCuts].sort((a, b) => b.updatedAt.localeCompare(a.updatedAt));
+    return (
+      <div className="content productions">
+        <div className="section-head">
+          <div>
+            <span className="eyebrow">{noun.many.toUpperCase()}</span>
+            <h3>Productions</h3>
+            <p>Every {noun.one} is made in order: script, plan, voice, visuals, sound, edit, review and publish. Open one to continue where you left off.</p>
+          </div>
+          <button className="button primary" onClick={() => setCreating(true)}>+ New {noun.one}</button>
+        </div>
+        {toolsNote}
+        {sorted.length === 0
+          ? <EmptyState>
+              <p>No {noun.many} yet. Start with your script: Wonderboy plans the edit, records the voice, finds the clips and builds the edit.</p>
+              <button className="button primary" onClick={() => setCreating(true)}>+ New {noun.one}</button>
+            </EmptyState>
+          : <div className="production-grid">{sorted.map(renderProductionCard)}</div>}
+        {creating && renderCreate()}
+      </div>
+    );
+  }
+
+  const scriptMode = cut.mode === "script";
+  const stockMode = cut.mode === "stock";
+  const lineMode = scriptMode || stockMode;
+  const used = cut.segments.filter(s => !s.skip);
+  const withClip = linesWithClip(cut);
+  const narrationWords = lineMode
+    ? withClip.reduce((n, l) => n + countWords(l.text), 0)
+    : used.reduce((n, s) => n + countWords(s.narration), 0);
+  const estVideo = lineMode
+    ? withClip.reduce((n, l) => {
+      const w = countWords(l.text);
+      const s = cut.segments.find(x => x.id === l.sceneId)!;
+      return n + (w ? Math.max(2, w / (2.4 * cut.voice.speed) + 0.5) : segmentLength(s));
+    }, 0)
+    : used.reduce((n, s) => {
+      const w = countWords(s.narration);
+      return n + Math.max(segmentLength(s), w ? w / (2.4 * cut.voice.speed) + 0.5 : 0);
+    }, 0);
+  const renderable = lineMode ? withClip.length : used.length;
+  const estVoice = narrationWords / (2.4 * cut.voice.speed);
+  const voiceProvider = audioProviders.find(p => p.id === cut.voice.providerId) ?? audioProviders[0];
+  const voiceCaps = voiceProvider?.caps;
+  const described = cut.segments.filter(s => s.description.trim()).length;
+  const outputs = cut.outputAssetIds.map(id => assetById(project, id)).filter(a => !!a).reverse();
+  const addable = videoAssets.filter(a => !cut.sources.some(s => s.assetId === a.id));
+  const style = styleById(cut.style);
+  const autoJob = cutJobs.find(j => j.kind === "auto");
+  const stockJob = cutJobs.find(j => j.kind === "stock");
+  const kdenliveJob = cutJobs.find(j => j.kind === "kdenlive");
+  const runningCount = cutJobs.filter(j => j.status === "running").length;
+  const states = stepStates(project, cut, wasEdited(cut));
+  const stepIndex = Math.max(0, PRODUCTION_STEPS.findIndex(s => s.id === step));
+  const stepInfo = PRODUCTION_STEPS[stepIndex];
+  const prevStep = PRODUCTION_STEPS[stepIndex - 1];
+  const nextStep = PRODUCTION_STEPS[stepIndex + 1];
+
+  /* -- shared pieces ------------------------------------------------------ */
+
+  const sourceList = (
+    <>
+      <div className="stack">
+        {cut.sources.map((src, i) => (
+          <div key={src.assetId} className="source-row">
+            <span className="source-name" title={assetById(project, src.assetId)?.name}>{i + 1}. {assetById(project, src.assetId)?.name ?? "Missing file"}</span>
+            <label>FROM<input className="field" placeholder="start" defaultValue={src.start !== null ? formatTime(src.start) : ""}
+              onBlur={e => editCut(c => { const x = c.sources.find(y => y.assetId === src.assetId); if (x) x.start = parseTime(e.target.value); }, "Edited story cut footage")} /></label>
+            <label>TO<input className="field" placeholder="end" defaultValue={src.end !== null ? formatTime(src.end) : ""}
+              onBlur={e => editCut(c => { const x = c.sources.find(y => y.assetId === src.assetId); if (x) x.end = parseTime(e.target.value); }, "Edited story cut footage")} /></label>
+            <button className="tiny-button" onClick={() => editCut(c => { c.sources = c.sources.filter(x => x.assetId !== src.assetId); }, "Removed footage from a story cut")}>Remove</button>
+          </div>
+        ))}
+      </div>
+      <div className="button-row">
+        <Dropdown ariaLabel="Add a video" value={addId} onChange={v => setAddId(v)}
+          options={[{ value: "", label: addable.length ? "Choose a video from this project…" : "No other videos in this project" }, ...addable.map(a => ({ value: a.id, label: a.name }))]} />
+        <button className="button secondary" disabled={!addId} onClick={() => { editCut(c => { c.sources.push({ assetId: addId, start: null, end: null }); }, "Added footage to a story cut"); setAddId(""); }}>Add</button>
+        <UploadButton label="Upload videos" accept="video/*" onFiles={files => ws.uploadFiles(files, (d, assets) => {
+          const c = d.storyCuts.find(x => x.id === cut.id);
+          if (c) for (const a of assets) if (a.kind === "video") c.sources.push({ assetId: a.id, start: null, end: null });
+        }, "Uploaded footage for a story cut")} />
+        <LibraryPickButton onPick={ids => ws.importFromLibrary(ids, (d, assets) => {
+          const c = d.storyCuts.find(x => x.id === cut.id);
+          if (c) for (const a of assets) if (a.kind === "video" && !c.sources.some(x => x.assetId === a.id)) c.sources.push({ assetId: a.id, start: null, end: null });
+        }, "Added footage from the Footage library to a production")} />
+      </div>
+    </>
+  );
+
+  const outputList = outputs.length > 0 && (
+    <div className="stack story-outputs">
+      {outputs.map(a => (
+        <div key={a!.id} className="story-output">
+          <video src={fileUrl(project.id, a!.id)} controls preload="metadata" />
+          <span className="row-actions">
+            <small className="muted">{a!.name}</small>
+            <a className="tiny-button" href={fileUrl(project.id, a!.id)} download={a!.name}>Download MP4</a>
+          </span>
+        </div>
+      ))}
+    </div>
+  );
+
+  /* -- steps ------------------------------------------------------------- */
+
+  /** Applies (or undoes) a suggestion from the Ask AI panel. */
+  function applyAsk(field: AskField, value: string) {
+    if (field === "logline") ws.mutate(d => { d.logline = value; }, "Applied the AI's project description");
+    else if (field === "style") ws.mutate(d => { d.style = value; }, "Applied the AI's style brief");
+    else editCut(c => { c[field] = value; }, field === "script" ? "Applied the AI's script" : field === "title" ? "Applied the AI's title" : "Applied the AI's edit direction");
+  }
+
+  const renderBriefStep = () => (
+    <div className="stack">
+      <p className="muted small">What every {noun.one} of <b>{project.name}</b> shares. Written once for the whole project: the AI reads it in every step (and Ask AI can write it for you).</p>
+      <label>ONE-LINE DESCRIPTION
+        <input className="field" maxLength={500} value={project.logline} placeholder="e.g. Sarcastic, warm comedy videos about the everyday glitches of an anxious brain"
+          onChange={e => ws.mutate(d => { d.logline = e.target.value; }, "Edited the project description")} />
+      </label>
+      <label>STYLE BRIEF
+        <textarea className="field plan-box" rows={14} maxLength={4000} value={project.style}
+          placeholder={"LOOK: warm vintage film colours, soft grain…\nTONE: cinematic comedy, sarcastic but kind…\nMUSIC: playful lo-fi for jokes, calm piano for the ending…\nTEXT: short punchy words that pop in…\nCHARACTERS: an animated brain detective who appears in every video…"}
+          onChange={e => ws.mutate(d => { d.style = e.target.value; }, "Edited the style brief")} />
+      </label>
+      <small className="muted">{project.style.length.toLocaleString()} / 4,000 characters · also used in image prompts. Recurring characters with pictures live in <button className="text-button" onClick={() => go("Characters")}>Characters ↗</button></small>
+    </div>
+  );
+
+  const renderScriptStep = () => (
+    <div className="stack">
+      <textarea className="field script-box" aria-label="Your script" value={cut.script} placeholder="Paste or write the narration your voiceover will read, word for word…"
+        onChange={e => editCut(c => { c.script = e.target.value; }, "Edited a production script")} />
+      <small className="muted">{countWords(cut.script)} words · about {formatTime(countWords(cut.script) / (2.4 * cut.voice.speed))} of narration at {cut.voice.speed.toFixed(2)}× speed</small>
+      {stockMode && <p className="muted small">Optional: put the clips or pictures you want in brackets, e.g. <code>(Clips: man spills coffee on shirt, bus driving away)</code> or <code>(Images: empty wallet)</code>. Movie and TV references are turned into similar generic shots, because stock sites don&apos;t have them.</p>}
+      {cut.lines.length > 0 && <p className="muted small">Your script is already split into {cut.lines.length} lines (in Visuals). Changes here are used the next time you find clips; edit single lines in Visuals.</p>}
+      {!askOpen && <div className="button-row"><button className="button secondary" onClick={() => toggleAsk(true)}>✳ Ask AI for ideas or a draft</button></div>}
+    </div>
+  );
+
+  const renderPlanStep = () => (
+    <div className="stack">
+      <p className="muted small">The AI editor follows this direction when it builds the edit: the look and transitions, music for each part, sound effects on exact phrases, and on-screen text. Quote phrases from your script to place a cue exactly. Saved with this {noun.one}.</p>
+      <label>EDIT DIRECTION
+        <textarea className="field plan-box" rows={18} maxLength={12000} value={cut.editPrompt} onChange={e => editCut(c => { c.editPrompt = e.target.value; }, "Edited the edit direction")}
+          placeholder={"Example:\nMUSIC: playful beat at -26 dB, then calm music for the ending.\nSFX: soft clock tick during “thirty seconds of overthinking”; record scratch after “You too.”\nTEXT: show “30 SECONDS OF OVERTHINKING” on that phrase."} />
+      </label>
+      <div className="button-row">
+        <button className="tiny-button" disabled={cut.editPrompt === DEFAULT_EDIT_PROMPT}
+          onClick={() => { if (!cut.editPrompt.trim() || confirm("Replace your edit direction with the default one?")) editCut(c => { c.editPrompt = DEFAULT_EDIT_PROMPT; }, "Reset the edit direction"); }}>Reset to the default direction</button>
+        <small className="muted">{cut.editPrompt.length.toLocaleString()} / 12,000 characters</small>
+      </div>
+      {!askOpen && <div className="button-row"><button className="button secondary" onClick={() => toggleAsk(true)}>✳ Ask AI to write or improve the direction</button></div>}
+    </div>
+  );
+
+  const renderVoiceStep = () => (
+    <div className="stack">
+      <div className="form-grid three">
+        <label>VOICE ENGINE
+          <Dropdown value={voiceProvider?.id ?? ""} onChange={v => {
+            const p = audioProviders.find(x => x.id === v);
+            editCut(c => { c.voice = { providerId: v, voice: p?.caps.voices[0]?.id ?? "", speed: p?.caps.speed?.default ?? 1 }; }, "Changed the narration voice");
+          }} options={audioProviders.map(p => ({ value: p.id, label: `${p.label}${p.configured ? "" : " (not configured)"}` }))} />
+        </label>
+        <label>VOICE
+          <Dropdown value={cut.voice.voice} onChange={val => editCut(c => { c.voice.voice = val; }, "Changed the narration voice")}
+            options={(voiceCaps?.voices ?? []).map(v => ({ value: v.id, label: v.label }))} />
+        </label>
+        <div className="voice-preview-cell"><VoicePreview providerId={voiceProvider?.id ?? ""} voice={cut.voice.voice} cloud={voiceProvider?.id !== "kokoro"} /></div>
+        {voiceCaps?.speed && (
+          <label>SPEED {cut.voice.speed.toFixed(2)}×
+            <input className="range" type="range" min={voiceCaps.speed.min} max={voiceCaps.speed.max} step={0.05} value={cut.voice.speed}
+              onChange={e => editCut(c => { c.voice.speed = Number(e.target.value); }, "Changed the narration voice")} />
+          </label>
+        )}
+      </div>
+      <p className="muted small">
+        {narrationWords || countWords(cut.script)} words · about {formatTime(estVoice || countWords(cut.script) / (2.4 * cut.voice.speed))} of narration.
+        The narration is recorded when you build the edit (about {Math.max(1, Math.round((estVoice || countWords(cut.script) / (2.4 * cut.voice.speed)) * 3 / 60))} min on this laptop with Kokoro); unchanged lines are reused. Changing the voice or speed records every line again.
+      </p>
+    </div>
+  );
+
+  const renderStockSearch = () => (
+    <>
+      <p className="muted small">Each line gets the clip that fits its meaning best from {tools?.stock ?? "Pixabay"} (free for monetized videos). Lines with nothing good can get an AI picture below.</p>
+      {tools && !tools.stock && <p className="warn-text">Needs a free Pixabay API key: sign up at pixabay.com, copy your key from pixabay.com/api/docs, add <code>PIXABAY_API_KEY=…</code> to .env.local, then close the Wonderboy window and start it again.</p>}
+      {!ai.providers?.activeLlm && ai.providers && <p className="muted small">No AI key set: lines and searches come straight from your bracket notes. With GEMINI_API_KEY the AI splits the script and writes better searches.</p>}
+      <div className="find-clips">
+        <button className="button primary big" disabled={!cut.script.trim() || !!busy || running.has("stock") || (cut.onlineSource !== "youtube" && !!tools && !tools.stock)} onClick={findStock}>
+          {running.has("stock") ? "Finding clips…" : cut.lines.length ? "Find clips again" : "Find clips for my script"}
+        </button>
+        {renderLive(stockJob)}
+        {!running.has("stock") && <small className="muted">Clips are 5–30 MB each. A 2–3 minute script takes a few minutes.</small>}
+      </div>
+      <details className="advanced" open={cut.onlineSource !== "pixabay"}>
+        <summary>Other sources (risky for monetized videos)</summary>
+        <div className="chip-select" role="radiogroup" aria-label="Where to look">
+          {([["pixabay", `${tools?.stock ?? "Pixabay"} only (recommended)`], ["mixed", "Pixabay first, then YouTube"], ["youtube", "YouTube only"]] as const).map(([v, label]) => (
+            <button key={v} type="button" className={`chip${cut.onlineSource === v ? " on" : ""}`} aria-pressed={cut.onlineSource === v}
+              onClick={() => editCut(c => { c.onlineSource = v; }, "Changed where a production looks for clips")}>{label}</button>
+          ))}
+          {cut.onlineSource !== "pixabay" && <label className="check inline"><input type="checkbox" checked={ytCcOnly} onChange={e => setYtCcOnly(e.target.checked)} /><span>YouTube: Creative Commons only</span></label>}
+        </div>
+        <p className="muted small">{cut.onlineSource === "mixed"
+          ? "Every line gets a Pixabay clip; the AI then checks them and lines it rates poor get a few seconds from YouTube instead."
+          : cut.onlineSource === "youtube"
+            ? "Every line gets a few seconds from YouTube: the AI looks at each video's thumbnails and picks the moment."
+            : "YouTube clips stay their owners' property: on a monetized channel they can bring Content ID claims or a reused-content review."}</p>
+      </details>
+      <p className="muted small">
+        {tools?.stock ?? "Pixabay"} licence: free for commercial use. Don&apos;t show recognisable people in an offensive or misleading way, or imply they endorse something.{" "}
+        {tools?.stock === "Pexels"
+          ? <a href="https://www.pexels.com" target="_blank" rel="noreferrer">Videos provided by Pexels</a>
+          : <a href="https://pixabay.com" target="_blank" rel="noreferrer">Videos and photos from Pixabay</a>}.
+      </p>
+    </>
+  );
+
+  const renderOwnFootage = () => (
+    <>
+      <details className="cast-details" open={cut.cast.length > 0}>
+        <summary>Cast (optional: the AI suggests it when it analyzes your footage)</summary>
+        <span className="field-label">CAST <small className="muted">character = how they look in the footage</small></span>
+        <div className="stack">
+          {cut.cast.map((m, i) => (
+            <div key={i} className="cast-row">
+              <input className="field" aria-label="Character name" value={m.name} placeholder="Name in your script"
+                onChange={e => editCut(c => { c.cast[i].name = e.target.value; }, "Edited the cast")} />
+              <input className="field" aria-label="Look in the footage" value={m.look} placeholder="e.g. old man in a grey coat"
+                onChange={e => editCut(c => { c.cast[i].look = e.target.value; }, "Edited the cast")} />
+              <button className="tiny-button" onClick={() => editCut(c => { c.cast.splice(i, 1); }, "Edited the cast")}>Remove</button>
+            </div>
+          ))}
+        </div>
+        <div className="button-row">
+          {described > 0 && <button className="button secondary" disabled={!!busy || !cut.script.trim()} onClick={() => void suggestCast()}>{busy === "cast" ? "Casting…" : "Suggest cast again"}</button>}
+          <button className="tiny-button" onClick={() => editCut(c => { c.cast.push({ name: "", look: "" }); }, "Edited the cast")}>+ Add character</button>
+        </div>
+      </details>
+      <p className="muted small">Use footage you&apos;re allowed to monetize: your own videos, free stock clips or public-domain films. Clips from copyrighted movies are usually claimed by YouTube&apos;s Content ID.</p>
+      <FootageFinder cut={cut} dl={downloads} job={cutJobs.find(j => j.kind === "footage-search")} onFind={options => start("footage-search", options)} onCancel={cancelJob} />
+      <span className="field-label">VIDEOS IN THIS {noun.one.toUpperCase()}</span>
+      {cut.sources.length === 0 && <p className="small">Upload your own videos or add some from Footage. One long film or several clips both work.</p>}
+      {sourceList}
+      {!ai.providers?.activeLlm && ai.providers && <p className="warn-text">Finding clips needs the AI: add GEMINI_API_KEY to .env.local (free at aistudio.google.com), then close the Wonderboy window and start it again.</p>}
+      {cut.sources.length > 1 && <label className="check">
+        <input type="checkbox" checked={cut.mix} onChange={e => editCut(c => { c.mix = e.target.checked; }, e.target.checked ? "Mix clips from all videos" : "Use the best match from any video")} />
+        <span>Mix clips from all my videos <small className="muted">(spread evenly; turn off to keep the best match and the same faces)</small></span>
+      </label>}
+      <div className="find-clips">
+        <button className="button primary big" disabled={!cut.sources.length || !cut.script.trim() || !!busy || running.has("auto") || running.has("detect") || running.has("describe") || tools?.ok === false} onClick={findClips}>
+          {running.has("auto") ? "Analyzing footage…" : cut.lines.length ? "Analyze footage again" : "Analyze footage & match script"}
+        </button>
+        {renderLive(autoJob)}
+        {!running.has("auto") && <small className="muted">The AI scans your videos, watches every scene, picks a clip for each line, then looks closely at each pick and starts it at the right moment. A 15-minute stretch of film takes about 5–15 minutes on this laptop.</small>}
+      </div>
+      <details className="advanced">
+        <summary>Advanced</summary>
+        <div className="button-row">
+          <Dropdown ariaLabel="Scene sensitivity" value={String(sensitivity)} onChange={v => setSensitivity(Number(v))}
+            options={SENSITIVITY.map(x => ({ value: String(x.value), label: x.label }))} />
+          {cut.segments.length > 0 && <label className="check inline"><input type="checkbox" checked={rescan} onChange={e => setRescan(e.target.checked)} /><span>Scan the footage again (after changing FROM/TO)</span></label>}
+        </div>
+        {cut.segments.length > 0 && <>
+          <p className="muted small">{cut.segments.length} scenes found · {described} watched. If the AI stopped early, these buttons finish single steps:</p>
+          <div className="button-row">
+            <button className="button primary" disabled={!!busy || running.has("describe")} onClick={() => void start("describe", { overwrite: overwriteDescriptions })}>
+              {running.has("describe") ? "Describing…" : "Describe scenes with AI"}
+            </button>
+            <label className="check inline"><input type="checkbox" checked={overwriteDescriptions} onChange={e => setOverwriteDescriptions(e.target.checked)} /><span>Redo existing descriptions</span></label>
+          </div>
+          {renderLive(cutJobs.find(j => j.kind === "describe"))}
+          <div className="button-row">
+            <button className="button secondary" disabled={!!busy || !cut.script.trim() || !described} onClick={() => void matchScript()}>{busy === "match" ? "Matching…" : "Only re-match clips (keep scenes and cast)"}</button>
+          </div>
+        </>}
+      </details>
+    </>
+  );
+
+  const renderVisualsStep = () => (
+    <div className="stack">
+      <span className="field-label">WHERE DO THE CLIPS COME FROM?</span>
+      <div className="chip-select" role="radiogroup" aria-label="Where the clips come from">
+        <button type="button" className={`chip${stockMode ? " on" : ""}`} aria-pressed={stockMode} onClick={() => editCut(c => { c.mode = "stock"; }, "Switched a production to clips from the internet")}>Clips from the internet</button>
+        <button type="button" className={`chip${scriptMode ? " on" : ""}`} aria-pressed={scriptMode} onClick={() => editCut(c => { c.mode = "script"; }, "Switched a production to my own footage")}>My own footage</button>
+      </div>
+      {stockMode ? renderStockSearch() : renderOwnFootage()}
+
+      {(cut.lines.length > 0 || (scriptMode && cut.segments.length > 0)) && <>
+        <h4 className="sub-title">Clips for your lines <small className="muted">{cut.lines.length} lines · {withClip.length} with a clip · about {formatTime(estVideo)} of video</small></h4>
+        {cut.lines.length > 0 && <p className="muted small">{stockMode
+          ? "Click a picture to play the clip. Click a small thumbnail to use that clip instead, search with your own words, or make an AI picture for the line."
+          : "Click a picture to play exactly the part that goes into the video. ◀ Earlier / Later ▶ moves it within the scene. Click a small thumbnail to swap in another suggestion, or “Choose scene…” to browse every scene."}</p>}
+        {renderWeakLineTools()}
+        {cut.lines.length > 0 && <div className="scene-cut-list">{cut.lines.map((l, i) => stockMode ? renderStockLine(l, i, cut) : renderLine(l, i, cut))}</div>}
+        {scriptMode && cut.segments.length > 0 && <details className="scene-library">
+          <summary>AI-detected scene library ({cut.segments.length} scenes): review and fix descriptions</summary>
+          <div className="scene-cut-list">{cut.segments.map((s, i) => renderSegment(s, i, cut, true))}</div>
+        </details>}
+        {renderScenePicker(cut)}
+      </>}
+    </div>
+  );
+
+  const renderSoundStep = () => (
+    <div className="stack">
+      <p className="muted small">The AI editor picks music and sound effects from this project&apos;s audio files to match your edit direction in Plan. Import music and effects you&apos;re allowed to use (for example from YouTube&apos;s Audio Library); Wonderboy doesn&apos;t download them.</p>
+      <div className="button-row">
+        <Dropdown ariaLabel="Audio files AI can match" value={kdenliveMusicChoice} onChange={setKdenliveMusicChoice}
+          options={[
+            { value: "auto", label: `AI picks from all project audio (${audioAssets.length})` },
+            { value: "selected", label: `AI picks from chosen files (${availableMusicCandidateIds.length})` },
+          ]} />
+        {kdenliveMusicChoice === "selected" && <button type="button" className="button secondary" onClick={() => setPickMusicCandidates(true)}>Choose files</button>}
+        <UploadButton label="Import audio" accept="audio/*" onFiles={files => ws.uploadFiles(files, undefined, "Imported audio for a production")} />
+      </div>
+      {audioAssets.length === 0 && <small className="muted">No audio files yet. Import your music and sound effects first; without them the edit has narration only.</small>}
+      <label className="check inline">
+        <input type="checkbox" checked={kdenliveAnalyzeAudio} onChange={e => setKdenliveAnalyzeAudio(e.target.checked)} />
+        <span>Listen to the audio files to match them (local, free)</span>
+      </label>
+      <small className="muted">{kdenliveAnalyzeAudio
+        ? "A local model listens to each file once (saved for next time) and matches cues by how they sound and by their file names and tags. Files of 25 s or longer count as music, shorter ones as sound effects (tag a file “music” or “sfx” to override); voices made in Wonderboy are skipped. A cue with no convincing match is left out and listed as missing, so descriptive file names help. First use downloads about 160 MB; up to 80 files."
+        : "Uses file names, tags and notes only; the audio itself is not analyzed."}</small>
+      <label>ORIGINAL CLIP SOUND UNDER THE VOICE {Math.round(cut.filmVolume * 100)}%
+        <input className="range" type="range" min={0} max={1} step={0.05} value={cut.filmVolume}
+          onChange={e => editCut(c => { c.filmVolume = Number(e.target.value); }, "Changed the clip sound level")} />
+      </label>
+      {pickMusicCandidates && <AssetPicker kinds={["audio"]} selected={availableMusicCandidateIds} onPick={setKdenliveMusicCandidates} onClose={() => setPickMusicCandidates(false)} title="Choose audio files for AI matching" />}
+    </div>
+  );
+
+  const renderEditStep = () => (
+    <div className="stack">
+      {lineMode && <p className="muted small">The AI editor follows your edit direction from <button className="text-button" onClick={() => goStep("plan")}>Plan</button> and the audio from <button className="text-button" onClick={() => goStep("sound")}>Sound</button>, reviews each line&apos;s clip, then builds an editable Kdenlive project (it opens by itself when ready).</p>}
+      <div className={`button-row${lineMode ? " story-kdenlive-actions" : ""}`}>
+        {lineMode && <button className="button primary" disabled={!!busy || running.has("kdenlive") || running.has("check") || running.has("auto") || !renderable || tools?.ok === false || (kdenliveMusicChoice === "selected" && !availableMusicCandidateIds.length)}
+          onClick={() => void start("kdenlive", { skipVoice: skipKdenliveVoice, aiEdit: true, analyzeAudio: kdenliveAnalyzeAudio, editPrompt: cut.editPrompt, musicChoice: kdenliveMusicChoice, musicCandidates: availableMusicCandidateIds, recheckClips: kdenliveRecheckClips })}>
+          {running.has("kdenlive") ? "AI editing…" : "AI edit & open in Kdenlive"}
+        </button>}
+        <button className={`button ${lineMode ? "secondary" : "primary"}`} disabled={!!busy || running.has("render") || !renderable || tools?.ok === false} onClick={() => void start("render")}>
+          {running.has("render") ? "Rendering…" : "Render MP4"}
+        </button>
+        <button className="button secondary" disabled={!!busy || running.has("kdenlive") || !renderable || tools?.ok === false} onClick={() => void start("kdenlive", { skipVoice: skipKdenliveVoice })}
+          title={skipKdenliveVoice ? "Builds a Kdenlive project without generating narration; clip timing is estimated from the script." : "Builds the same edit as the MP4 render (no AI, no music) and opens it in Kdenlive."}>
+          {running.has("kdenlive") ? "Building the Kdenlive project…" : "Plain Kdenlive project"}
+        </button>
+        {kdenliveJob?.status === "succeeded" && <button className="tiny-button" onClick={() => void openKdenlive(kdenliveJob.id)}>Open the last Kdenlive project again</button>}
+      </div>
+      {!renderable && <p className="warn-text small">{lineMode ? "No line has a clip yet: find clips in Visuals first." : "No scenes to use yet."}</p>}
+      {renderLive(cutJobs.find(j => j.kind === "render"))}
+      {renderLive(kdenliveJob)}
+      {kdenliveJob?.status === "succeeded" && kdenliveJob.notes && <p className="muted small">Kdenlive project: {kdenliveJob.notes}</p>}
+      <p className="muted small">
+        Output: 1920×1080, 30 fps. About {formatTime(estVideo)} long. On this laptop the voice takes roughly {Math.max(1, Math.round(estVoice * 3 / 60))} min
+        and the MP4 about {Math.max(1, Math.round(estVideo / 60))} min to render, in the background. “Render MP4” is the quick version: clips and narration only.
+      </p>
+      <label className="check inline">
+        <input type="checkbox" checked={skipKdenliveVoice} onChange={e => setSkipKdenliveVoice(e.target.checked)} />
+        <span>Kdenlive without narration <small className="muted">(clips only; timing is estimated from the script)</small></span>
+      </label>
+      {lineMode && <>
+        <label className="check inline">
+          <input type="checkbox" checked={kdenliveRecheckClips} onChange={e => setKdenliveRecheckClips(e.target.checked)} />
+          <span>Review all clips again</span>
+        </label>
+        <small className="muted">{kdenliveRecheckClips
+          ? "The AI looks at the frames of every line's clip options again, using your edit direction (slow: a few minutes per 10 lines)."
+          : "Clips already checked are kept; the AI only reviews new lines and lines whose clip or text you changed."}</small>
+      </>}
+      {outputs.length > 0 && <>
+        <span className="field-label">LATEST RENDER</span>
+        <div className="stack story-outputs">
+          <div className="story-output"><video src={fileUrl(project.id, outputs[0]!.id)} controls preload="metadata" /></div>
+        </div>
+      </>}
+    </div>
+  );
+
+  const renderReviewStep = () => {
+    const rated = cut.lines.filter(l => l.fit && l.text.trim());
+    const count = (fit: "good" | "loose" | "poor") => rated.filter(l => l.fit === fit).length;
+    return (
+      <div className="stack">
+        {outputList || <p className="muted small">No MP4 yet. Render one in <button className="text-button" onClick={() => goStep("edit")}>Edit</button>, or review the Kdenlive project in Kdenlive.</p>}
+        {lineMode && <>
+          <span className="field-label">HOW WELL THE CLIPS FIT</span>
+          {rated.length
+            ? <p className="small">{count("good")} good · {count("loose")} loose · {count("poor")} poor · {cut.lines.filter(l => l.text.trim()).length - rated.length} not checked yet</p>
+            : <p className="muted small">No clip has been checked yet. “Check clips with AI” in Visuals (or the AI edit) rates each one.</p>}
+          {rated.filter(l => l.fit !== "good").length > 0 && <ol className="review-list">
+            {cut.lines.map((l, i) => l.fit && l.fit !== "good" && l.text.trim() ? (
+              <li key={l.id}>
+                <span className={`fit-badge ${l.fit}`}>{FIT_LABEL[l.fit]}</span> <b>Line {i + 1}:</b> “{l.text.trim()}”
+                {l.fitNote && <small className="muted"> {l.fitNote}</small>}
+              </li>
+            ) : null)}
+          </ol>}
+          {rated.some(l => l.fit !== "good") && <button className="button secondary" onClick={() => goStep("visuals")}>Fix weak clips in Visuals</button>}
+          <p className="muted small">Next update: a scene-by-scene review where the AI explains each choice and you ask for changes to one scene at a time.</p>
+        </>}
+      </div>
+    );
+  };
+
+  const renderPublishStep = () => {
+    const credits = lineMode ? stockCredits(cut) : "";
+    const latest = outputs[0];
+    return (
+      <div className="stack">
+        {latest
+          ? <div className="button-row"><a className="button primary" href={fileUrl(project.id, latest.id)} download={latest.name}>Download the latest MP4</a><small className="muted">{latest.name}</small></div>
+          : <p className="muted small">No MP4 yet: render one in <button className="text-button" onClick={() => goStep("edit")}>Edit</button>, or render from Kdenlive.</p>}
+        {kdenliveJob?.status === "succeeded" && <p className="muted small">Captions for YouTube: the <code>.srt</code> file is saved next to the Kdenlive project. In YouTube Studio, open the video → Subtitles → Upload file.</p>}
+        <span className="field-label">CREDITS FOR YOUR VIDEO DESCRIPTION</span>
+        {credits
+          ? <>
+              <pre className="code-block">{credits}</pre>
+              <button className="tiny-button" onClick={() => { void navigator.clipboard?.writeText(credits); notify("Credits copied."); }}>Copy credits</button>
+            </>
+          : <p className="muted small">No stock clips need a credit. Pixabay and Pexels don&apos;t require one, but crediting creators is appreciated.</p>}
+        <p className="muted small">Next update: the AI drafts the title, description, chapters and tags.</p>
+      </div>
+    );
+  };
+
+  function renderStep(id: ProductionStepId) {
+    switch (id) {
+      case "brief": return renderBriefStep();
+      case "script": return renderScriptStep();
+      case "plan": return renderPlanStep();
+      case "voice": return renderVoiceStep();
+      case "visuals": return renderVisualsStep();
+      case "sound": return renderSoundStep();
+      case "edit": return renderEditStep();
+      case "review": return renderReviewStep();
+      case "publish": return renderPublishStep();
+    }
+  }
+
+  /* -- "start from my footage": the original single-page flow --------------- */
+
+  const renderFromFootage = () => (
+    <>
+      <div className="panel">
+        <h3 className="step-title"><span className="step-num">1</span> Source footage</h3>
+        <p className="muted small">
+          Use footage you&apos;re allowed to monetize: free stock clips (Pexels, Pixabay) or public-domain films (check each film&apos;s status).
+          Clips from copyrighted movies are usually claimed by YouTube&apos;s Content ID.
+        </p>
+        {cut.sources.length === 0 && <p className="small">Add one long film or several stock clips.</p>}
+        {sourceList}
+        <div className="button-row">
+          <Dropdown ariaLabel="Scene sensitivity" value={String(sensitivity)} onChange={v => setSensitivity(Number(v))}
+            options={SENSITIVITY.map(s => ({ value: String(s.value), label: s.label }))} />
+          <button className="button primary" disabled={!cut.sources.length || !!busy || running.has("detect") || tools?.ok === false} onClick={detect}>
+            {running.has("detect") ? "Finding scenes…" : cut.segments.length ? "Detect scenes again" : "Detect scenes"}
+          </button>
+        </div>
+        {renderLive(cutJobs.find(j => j.kind === "detect"))}
+        <p className="muted small">Long films take a few minutes on this laptop. Set FROM/TO (e.g. 12:30) to use only part of a film.</p>
+      </div>
+
+      {cut.segments.length > 0 && (
+        <div className="panel">
+          <h3 className="step-title"><span className="step-num">2</span> AI scene breakdown <small className="muted">{cut.segments.length} scenes · {described} described · {formatTime(cut.segments.reduce((n, x) => n + segmentLength(x), 0))} of footage</small></h3>
+          <p className="muted small">The AI sees 1–2 still frames per scene, so it can misread an action or a feeling. Fix descriptions where needed: the story is written from them.</p>
+          <div className="button-row">
+            <button className="button primary" disabled={!!busy || running.has("describe")} onClick={() => void start("describe", { overwrite: overwriteDescriptions })}>
+              {running.has("describe") ? "Describing…" : "Describe scenes with AI"}
+            </button>
+            <label className="check inline"><input type="checkbox" checked={overwriteDescriptions} onChange={e => setOverwriteDescriptions(e.target.checked)} /><span>Redo existing descriptions</span></label>
+          </div>
+          {renderLive(cutJobs.find(j => j.kind === "describe"))}
+          <h3 className="step-title"><span className="step-num">3</span> Story</h3>
+          <div className="form-grid">
+            <label>STYLE
+              <Dropdown value={cut.style} onChange={v => editCut(c => { c.style = v; }, "Changed story cut style")}
+                options={STORY_STYLES.map(s => ({ value: s.id, label: `${s.label} — ${s.footage}` }))} />
+            </label>
+            <label>YOUR DIRECTION (OPTIONAL)
+              <textarea className="field textarea-small" value={cut.instructions} placeholder="e.g. The old man is the narrator's father. Set in Mumbai. End with forgiveness."
+                onChange={e => editCut(c => { c.instructions = e.target.value; }, "Edited story cut direction")} />
+            </label>
+          </div>
+          {style.prompt && <p className="muted small">{style.prompt}</p>}
+          <div className="button-row">
+            <button className="button primary" disabled={!!busy || !described} onClick={() => void writeStory()}>{busy === "story" ? "Writing…" : "Write story with AI"}</button>
+            <small className="muted">{narrationWords} words of narration · about {formatTime(estVideo)} of video</small>
+          </div>
+          <div className="scene-cut-list">{cut.segments.map((s, i) => renderSegment(s, i, cut))}</div>
+        </div>
+      )}
+
+      {cut.segments.length > 0 && <>
+        <div className="panel">
+          <h3 className="step-title"><span className="step-num">4</span> Voice</h3>
+          {renderVoiceStep()}
+          <label>FILM SOUND UNDER THE VOICE {Math.round(cut.filmVolume * 100)}%
+            <input className="range" type="range" min={0} max={1} step={0.05} value={cut.filmVolume}
+              onChange={e => editCut(c => { c.filmVolume = Number(e.target.value); }, "Changed story cut film volume")} />
+          </label>
+        </div>
+        <div className="panel">
+          <h3 className="step-title"><span className="step-num">5</span> Edit</h3>
+          {renderEditStep()}
+          {outputs.length > 1 && <details className="advanced"><summary>All renders ({outputs.length})</summary>{outputList}</details>}
+        </div>
+      </>}
+    </>
+  );
+
+  return (
+    <div className="content productions">
+      <div className="panel production-bar">
+        <button className="button secondary" onClick={closeProduction}>← All {noun.many}</button>
+        <input className="field production-title" aria-label="Title" value={cut.title} onChange={e => editCut(c => { c.title = e.target.value; }, `Renamed a ${noun.one}`)} />
+        {toolsPill}
+        {lineMode && <button className={`button secondary${askOpen ? " is-on" : ""}`} aria-pressed={askOpen} onClick={() => toggleAsk(!askOpen)}>✳ Ask AI</button>}
+        <button className={`button secondary${runningCount ? " is-running" : ""}`} aria-expanded={drawer} onClick={() => setDrawer(d => !d)}>
+          Activity{runningCount ? ` · ${runningCount} running` : ""}
+        </button>
+        <span className="more-menu">
+          <button className="button secondary" aria-haspopup="menu" aria-expanded={moreOpen} aria-label={`More for this ${noun.one}`} title="More" onClick={() => setMoreOpen(o => !o)}>⋯</button>
+          {moreOpen && <>
+            <span className="menu-backdrop" aria-hidden="true" onClick={() => setMoreOpen(false)} />
+            <span className="more-menu-list" role="menu">
+              <button role="menuitem" className="text-button danger-text" onClick={() => { setMoreOpen(false); deleteProduction(cut); }}>Delete this {noun.one}…</button>
+            </span>
+          </>}
+        </span>
+      </div>
+      {toolsNote}
+
+      {lineMode ? <>
+        <nav className="step-bar" aria-label="Production steps">
+          {PRODUCTION_STEPS.map((s, i) => (
+            <button key={s.id} type="button" title={s.hint} aria-current={s.id === step ? "step" : undefined}
+              className={`step-chip ${states[s.id]}${s.id === step ? " active" : ""}`} onClick={() => goStep(s.id)}>
+              <span className="step-chip-mark" aria-hidden="true">{states[s.id] === "done" ? "✓" : i === 0 ? "★" : i}</span>
+              <span>{s.label}</span>
+              {states[s.id] === "done" && <span className="sr-only"> (done)</span>}
+            </button>
+          ))}
+        </nav>
+        <div className={`production-body${askOpen ? " with-ai" : ""}`}>
+        <section className="panel step-panel" aria-labelledby="production-step-title">
+          <div className="step-head">
+            <span className="eyebrow">{stepIndex === 0 ? "ONCE PER PROJECT" : `STEP ${stepIndex} OF ${PRODUCTION_STEPS.length - 1}`}</span>
+            <h3 id="production-step-title">{stepInfo.label}</h3>
+            <p className="muted">{stepInfo.hint}</p>
+          </div>
+          {renderStep(stepInfo.id)}
+          <div className="step-footer">
+            {prevStep ? <button className="button secondary" onClick={() => goStep(prevStep.id)}>← {prevStep.label}</button> : <span />}
+            {nextStep && <button className="button primary" onClick={() => goStep(nextStep.id)}>Next: {nextStep.label} →</button>}
+          </div>
+        </section>
+        {askOpen && (
+          <ProductionAi projectId={project.id} cutId={cut.id} step={step} llmReady={!ai.providers || !!ai.providers.activeLlm}
+            values={{ title: cut.title, script: cut.script, editPrompt: cut.editPrompt, logline: project.logline, style: project.style }}
+            onApply={applyAsk} onClose={() => toggleAsk(false)} />
+        )}
+        </div>
+      </> : renderFromFootage()}
+
+      {drawer && <div className="drawer-backdrop" aria-hidden="true" onClick={() => setDrawer(false)} />}
+      {drawer && (
+        <aside className="activity-drawer" aria-label="Activity">
+          <div className="panel-head">
+            <h3>Activity</h3>
+            <span className="row-actions">
+              <button className="text-button" onClick={() => void refresh()}>Refresh</button>
+              <button className="tiny-button" onClick={() => setDrawer(false)} aria-label="Close activity">✕</button>
+            </span>
+          </div>
+          {cutJobs.length
+            ? <div className="stack">{cutJobs.slice(0, 8).map(renderJob)}</div>
+            : <p className="muted small">Nothing has run for this {noun.one} yet.</p>}
+        </aside>
+      )}
+    </div>
+  );
+}

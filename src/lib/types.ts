@@ -204,15 +204,21 @@ export interface StoryCut {
   /** Script mode with several videos: spread the picks evenly across them (instead of the best match wherever it is). */
   mix: boolean;
   segments: StoryCutSegment[]; // array order = edit order
+  /** The edit direction the AI editor follows (music, sound effects, look, text). Saved with the production. */
+  editPrompt: string;
   outputAssetIds: ID[]; // rendered videos, newest last
   createdAt: string;
   updatedAt: string;
 }
 
+/** What a project is: wording only ("New video" / "New episode" / "New cut"). */
+export type ProjectKind = "channel" | "series" | "film";
+
 export interface Project {
   schemaVersion: number;
   id: ID;
   name: string;
+  kind: ProjectKind;
   logline: string;
   style: string; // style bible
   revision: number; // incremented by the server on every save
@@ -233,8 +239,9 @@ export interface Project {
 export interface ProjectSummary {
   id: ID;
   name: string;
+  kind: ProjectKind;
   logline: string;
   updatedAt: string;
   createdAt: string;
-  counts: { scripts: number; scenes: number; shots: number; characters: number; locations: number; assets: number };
+  counts: { productions: number; scripts: number; scenes: number; shots: number; characters: number; locations: number; assets: number };
 }

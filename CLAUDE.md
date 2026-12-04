@@ -19,10 +19,12 @@ The AI engine (all server-side, provider-independent):
 
 See `docs/PROVIDERS.md` for setup, costs and per-integration status.
 
-**Product direction (decided Nov 2026):** the output is for a **monetized YouTube channel** on a **$50/month budget**. Prefer free tiers. For real generation, the plan is to **rent a GPU (RunPod) and run open, commercially licensed models via ComfyUI** (Z-Image Turbo, Qwen-Image-Edit, Wan 2.2), paying only for GPU time. **Step 1 is built:** ComfyUI image providers that talk to a pod the user starts themselves (address pasted in Settings). Video on the GPU and in-app start/stop/cost controls are not built yet; see the roadmap in `docs/PROGRESS.md`. Rules that follow from it:
+**Product direction (decided Nov 2026, budget updated Dec 2026):** the output is for a **monetized YouTube channel** on a **$20/month budget**. Prefer free tiers. For real generation, the plan is to **rent a GPU (RunPod) and run open, commercially licensed models via ComfyUI** (Z-Image Turbo, Qwen-Image-Edit, Wan 2.2), paying only for GPU time. **Step 1 is built:** ComfyUI image providers that talk to a pod the user starts themselves (address pasted in Settings). Video on the GPU and in-app start/stop/cost controls are not built yet; see the roadmap in `docs/PROGRESS.md`. Rules that follow from it:
 - Only use models whose licences allow commercial use for production features. Flag anything else.
 - Never start a paid GPU or paid job without an explicit user action, with the price shown. GPU features must include idle auto-stop and respect the budget cap.
 - Paid per-call APIs (Gemini image/Omni, fal.ai) stay as optional fallbacks, not the default path.
+
+**Workflow (Dec 2026):** a project is a **channel, series or film** (`project.kind`, wording only). Each video is a **Production** (stored as a story cut; the tab used to be "Story Cuts"), made in film order with a step bar: **Brief → Script → Plan → Voice → Visuals → Sound → Edit → Review → Publish** (`src/lib/production.ts`). Each production has an **Ask AI** panel (`ProductionAi.tsx`) that knows the step and suggests new text for the fields that step owns (`STEP_AI` in `production.ts`: Brief → style brief + description, Script → script + title, Plan/Sound/Edit → edit direction, Publish → title; other steps advise only). The Brief step edits the project's description (`logline`) and style brief (`style`). The structured AI scene plan, director's review and the publish kit are next. Footage priority: Pexels (only with an existing key: new keys are paused) → Pixabay → Envato (manual download + import only; its terms forbid bots) → AI visuals. **YouTube clips are not part of the main workflow** (kept under "Other sources").
 
 Other docs: `docs/PROGRESS.md` (feature status; update it after meaningful changes) and `docs/ARCHITECTURE.md` (continuity design).
 
@@ -65,7 +67,7 @@ npm start
 ```
 src/
   app/
-    page.tsx                         Shell: sidebar (project switcher, nav), topbar (save state), banner, view routing
+    page.tsx                         Shell: sidebar (project switcher, nav grouped as Studio / Library / Tools via `TAB_GROUPS`; old tab names in localStorage map through `RENAMED_TABS`, e.g. Settings → App settings), topbar (save state), banner, view routing
     globals.css                      All styles
     api/
       projects/route.ts              GET list · POST create
@@ -82,6 +84,7 @@ src/
       library/search/                POST {query, youtube?, archive?, ccOnly?} → {results, errors} (search only)
       library/downloads/             GET {downloads (+live progress), ytdlp status} (?check=1 re-checks) · POST {action: start|cancel|retry|install-ytdlp}
       projects/[id]/storycuts/kdenlive/ POST {jobId} → opens that export in Kdenlive
+      projects/[id]/storycuts/ask/   GET ?cutId → {messages} · POST {cutId, step, message} → {messages, provider} (Ask AI; nothing applied server-side) · DELETE ?cutId
       projects/[id]/storycuts/footage/ POST {cutId, notes?} → {searches, links, by} (AI search plan)
       projects/[id]/library/         POST {action: import, videoIds} → assets (hard links) · {action: save, assetIds, collectionId?} → links
   components/
@@ -91,13 +94,16 @@ src/
     ScriptStudio.tsx, ScriptAssistant.tsx
     ShotPlanner.tsx, ContinuityPicker.tsx, CharacterLibrary.tsx, LocationLibrary.tsx, AssetLibrary.tsx
     GenerationStudio.tsx             Image/Video Studio: provider, shot/refs, source/start frame, settings, jobs
-    VideoLibrary.tsx                 Video Library tab (collections, tags, licence, upload with progress) + LibraryPickButton (used by Story Cuts)
+    VideoLibrary.tsx                 Footage tab (the shared Video Library: collections, tags, licence, upload with progress) + LibraryPickButton (used by Productions)
     FootageFinder.tsx                Find footage online (Story Cuts script mode): AI searches → YouTube/Archive results → downloads; DownloadList, YtdlpSetup, LinkDownloader, useDownloadImports
-    StoryCutStudio.tsx               Story Cuts: footage → scenes → AI descriptions → AI story → voice + MP4 render
+    ProductionAi.tsx                 Ask AI panel beside a production's steps (one conversation per production, step-aware; suggested field texts with Apply + Undo; confirms before replacing text)
+    ProductionStudio.tsx             Productions tab: list of productions (cards, "New video" with start-from-script/footage) → one production with the step bar (one step per screen, Back/Next, Activity drawer; open production + step remembered per project in localStorage). Start-from-footage (mode `story`) keeps the single-page footage → scenes → AI story flow
     NowPlaying.tsx                   Bottom-right "Now playing" card (mounted in page.tsx): every playing <video>/<audio> (capture-phase media events + a rAF-batched MutationObserver) and open YouTube/Archive preview iframes, with Show (opens collapsed <details>, scrolls, flashes) and Pause; detached `new Audio()` registers via `trackMedia`
     VoicePreview.tsx                 ▶ Preview button for a voice (Voice Studio, Story Cuts): plays the cached sample, nothing is saved to the project
     VoiceStudio.tsx                  Text-to-speech: engine/voice, speed or style, text from scenes, shot link, history
-    DashboardView.tsx, ProjectsView.tsx, SettingsView.tsx (incl. AI providers panel)
+    DashboardView.tsx, ProjectsView.tsx (cards open the project's Productions; "⚙ Settings" on a card opens Project settings)
+    ProjectSettingsView.tsx          Project settings (not in the sidebar): name, type, description, style brief, export JSON, delete (type the name to confirm)
+    SettingsView.tsx                 "App settings" tab (sidebar): AI providers + ComfyUI/GPU, shared by all projects
     Dropdown.tsx                     Styled <select> replacement (combobox + listbox, keyboard support)
   lib/
     types.ts                         Domain types
@@ -105,6 +111,7 @@ src/
     continuity.ts                    PURE: ContinuityBundle + prompt text for a shot / manual selection
     library.ts                       PURE: Video Library types (LibraryVideo, scans, collections), LICENSES, helpers
     storyCut.ts                      PURE: story styles, word budget (2.4 words/s × speed), StoryJob types
+    production.ts                    PURE: Ask AI types (`AskField`, `ASK_FIELDS`, `AskMessage`, `STEP_AI`), project kinds + wording (`productionNoun`), default/legacy edit direction, `PRODUCTION_STEPS`, `stepStates` (from saved data only) and `currentStep`
     audioMatch.ts                    PURE: AI edit audio matching rules (music vs SFX by length/tags, name keywords, CLAP score centred on a baseline prompt bank, calibrated thresholds, cue assignment). No imports, so `node src/lib/audioMatch.ts`-style checks work
     proposals.ts                     PURE: Proposal types, normalizeProposal(s), applyProposal, chat-block parsing
     ai/types.ts                      Shared AI types (caps, provider info, GenerationRequest/Record, Conversation)
@@ -120,6 +127,7 @@ src/
     server/ai/image.ts               Cloudflare FLUX.2 klein/dev, FLUX.1 schnell, Gemini image (Interactions API)
     server/ai/comfyui.ts             ComfyUI on your GPU: Z-Image Turbo + Qwen-Image-Edit workflows, /object_info model check, upload/queue/history/view, status check
     server/media.ts                  ffmpeg/ffprobe via spawn (no shell): probe, scene detection, keyframes, 1080p render + concat
+    server/productionAi.ts           Ask AI: production context (project brief, script, edit direction, lines with clip kind + fit, audio names), step-aware system prompt (what the AI editor can do, never rewrite narration unless asked), JSON {reply, changes[]} limited to `STEP_AI[step].fields`; conversations in production-chats.json
     server/storycut.ts               Story Cut jobs (detect/describe/render, one at a time), writeStory, keyframe paths
     server/library.ts                Video Library storage: streamed upload, probe + thumbnail, hard-link import/save, collections, scene-scan cache (cachedScan/storeScan/storeDescriptions)
     server/kdenlive.ts               Kdenlive export: buildKdenlive (MLT XML in Kdenlive's 1.04 format, which Kdenlive upgrades on open; no `kdenlive:projectTractor` on the last tractor or the timeline loads empty; every bin clip and its timeline copies share a `kdenlive:control_uuid`, which current Kdenlive uses to link them; tracks A1 film sound + volume effect, A2 voice, V1 clips; guides per line), buildSrt, openInKdenlive (KDENLIVE_CMD → kdenlive → flatpak org.kde.kdenlive, detached)
@@ -148,6 +156,7 @@ data/projects/<id>/files/<assetId>.<ext> uploaded and generated files
 data/projects/<id>/generations.json      generation job records (server-owned)
 data/projects/<id>/conversations.json    AI conversations (server-owned)
 data/projects/<id>/storycuts.json        Story Cut job records (server-owned)
+data/projects/<id>/production-chats.json Ask AI conversations per production (server-owned; deleted productions are dropped on the next write)
 data/projects/<id>/cache/                keyframes/thumbnails, cached voice lines, downloads and render temp (derived; safe to delete)
 data/library/library.json                Video Library: videos + collections + cached scene scans (server-owned, locked writes)
 data/library/files/<id>.<ext>            library videos (projects use them through hard links)
@@ -170,7 +179,7 @@ data/cache/clap/<sha1>.json              CLAP sound analysis per audio file (key
 
 - Story cuts: `footageNotes` (what to look for online; links in it are offered as downloads). `project.storyCuts[]` with `mode` (`stock`, shown as "My script + clips from the internet": user script → lines with a stock-site `query` and found `stock` options; `onlineSource` picks where (`runOnline` in `storycut.ts`): `pixabay` = first Pixabay result per line, `youtube` = `planScriptLines` + `youtubeClipsForLines` for every line, `mixed` (default) = Pixabay, then `checkClips` (6 lines/request) and YouTube for lines rated poor or with nothing found (a failing YouTube step keeps the Pixabay results); check/restock/imagine/ytclips work in stock mode too, and each stock line card has From YouTube / AI picture buttons (`lineIds`); the import keeps `mode: "stock"` (it used to flip to script); the chosen clip is downloaded as a `stock`-tagged asset + segment, unused ones are deleted on swap/re-run (`dropUnusedStock`); `story`: AI writes narration per scene; `script`, the default: user script → `cast` + `lines[]` each pointing at a chosen scene with AI `options`; the `auto` job runs detect → describe → cast → match → check in one go and stores partial results on the job (it scans only when asked, on the first run, or for videos added since — `scanPlan` ignores a file added twice, which never gets scenes of its own); failed jobs show **Resume**, which restarts the step with finished work skipped (`check` takes `resume: true` + `retrySourceJobId` and skips only the lines that interrupted check rated (`job.checkedIds`), so older ratings are redone; without a source job it skips lines that have a `fit`; a new check skips rated lines unless `recheckAll` ("Re-check all lines"), stored on the job so Resume keeps the scope; older jobs without the field count as full); `check` (also its own job, script mode only) extracts ~1 frame/1.5 s of each line's scene and up to 2 alternatives (same video when mixing), and the vision model picks the best scene, the start second (`line.offset`) and a `fit` rating (good/loose/poor); `linePiece()` in `storyCut.ts` is the shared rule for which part of the scene a line uses; `mix` (default on) with several videos: scenes are labelled `[video N]`, the AI is told to spread picks evenly, casting is skipped, and `matchFor` balances picks per video, using a random unused scene from the least-used video when every suggestion is from an overused one), `sources` (video assets + optional range), `segments` (array order = edit order; start/end in the source, keyframes, description, narration, skip), voice settings, `filmVolume`, `outputAssetIds`. Job results (scenes, descriptions, renders) are imported by `useStoryCuts` once, tracked in `importedGenerationIds`.
 - Video Library: shared by all projects, outside `project.json`. A project asset with `libraryId` is a hard link to a library video (`importToProject`, falls back to a copy across file systems), so removing either side never breaks the other. `detectSegments` reuses a library video's `LibraryScan` when the whole video is used at the same threshold (and the scan wasn't truncated below this run's per-video limit), copying its keyframes into the project cache; fresh whole-video scans and new descriptions are written back (`storeScan`, `storeDescriptions`, matched by start/end).
-- Project: `scripts`, `scenes` (array order = scene order per script), `shots` (array order = shot order per scene), `characters` (+ `variations`), `locations` (+ `angles`), `assets`, `activity`, `importedGenerationIds`.
+- Project: `kind` (`channel`|`series`|`film`, default channel), `storyCuts` = productions (each has `editPrompt`, the saved edit direction from the Plan step; older cuts with lines got the first Brain Glitch direction, `LEGACY_EDIT_PROMPT`), `scripts`, `scenes` (array order = scene order per script), `shots` (array order = shot order per scene), `characters` (+ `variations`), `locations` (+ `angles`), `assets`, `activity`, `importedGenerationIds`.
 - Shot: camera fields, `characters: {characterId, variationId}[]`, `locationId`, `locationAngleId`, `assetIds` (references), and `generatedAssetIds` (AI takes).
 - Shot and scene numbers are derived (`shotNumber`, `sceneNumber`). Never store them.
 

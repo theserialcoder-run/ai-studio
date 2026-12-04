@@ -4,8 +4,9 @@ import {
   SCHEMA_VERSION, SHOT_STATUSES,
   type Asset, type AssetKind, type Character, type CharacterVariation, type ID, type Location, type LocationAngle,
   type Project, type ProjectSummary, type Scene, type Script, type Shot, type ShotCharacterRef, type ShotStatus,
-  type StoryCut,
+  type ProjectKind, type StoryCut,
 } from "./types";
+import { DEFAULT_EDIT_PROMPT, LEGACY_EDIT_PROMPT } from "./production";
 
 export const DEFAULT_STYLE =
   "Warm vintage 1970s film still, natural light, muted earthy colours, subtle film grain, grounded cinematic realism. No text or logos.";
@@ -71,18 +72,22 @@ export function makeAngle(partial: Partial<LocationAngle> = {}): LocationAngle {
 export function makeStoryCut(partial: Partial<StoryCut> = {}): StoryCut {
   const t = nowIso();
   return {
-    id: newId(), title: "Untitled story", mode: "script", onlineSource: "mixed", script: "", footageNotes: "", cast: [], lines: [], sources: [], style: "life-lesson", instructions: "",
-    voice: { providerId: "kokoro", voice: "af_heart", speed: 1 }, filmVolume: 0.15, mix: true, segments: [], outputAssetIds: [],
+    id: newId(), title: "Untitled story", mode: "script", onlineSource: "pixabay", script: "", footageNotes: "", cast: [], lines: [], sources: [], style: "life-lesson", instructions: "",
+    voice: { providerId: "kokoro", voice: "af_heart", speed: 1 }, filmVolume: 0.15, mix: true, segments: [], editPrompt: DEFAULT_EDIT_PROMPT, outputAssetIds: [],
     createdAt: t, updatedAt: t, ...partial,
   };
 }
 
-export function makeProject(input: { id?: ID; name?: string; logline?: string; style?: string; starter?: boolean }): Project {
+const PROJECT_KIND_IDS: ProjectKind[] = ["channel", "series", "film"];
+export const projectKind = (v: unknown): ProjectKind => PROJECT_KIND_IDS.find(k => k === v) ?? "channel";
+
+export function makeProject(input: { id?: ID; name?: string; kind?: ProjectKind; logline?: string; style?: string; starter?: boolean }): Project {
   const t = nowIso();
   const project: Project = {
     schemaVersion: SCHEMA_VERSION,
     id: input.id ?? newId(),
     name: input.name?.trim() || "Untitled film",
+    kind: projectKind(input.kind),
     logline: input.logline ?? "",
     style: input.style ?? DEFAULT_STYLE,
     revision: 0,
@@ -145,6 +150,7 @@ export function normalizeProject(raw: unknown): Project {
     schemaVersion: SCHEMA_VERSION,
     id: id(r.id),
     name: str(r.name, "Untitled film") || "Untitled film",
+    kind: projectKind(r.kind),
     logline: str(r.logline),
     style: str(r.style, DEFAULT_STYLE),
     revision: typeof r.revision === "number" ? r.revision : 0,
@@ -273,6 +279,8 @@ export function normalizeProject(raw: unknown): Project {
           description: str(s.description), narration: str(s.narration), skip: s.skip === true,
         };
       }),
+      // Saved since Dec 2026; before that the direction lived only in the page (older cuts with lines used this one).
+      editPrompt: typeof c.editPrompt === "string" ? c.editPrompt.slice(0, 12000) : arr(c.lines).length ? LEGACY_EDIT_PROMPT : DEFAULT_EDIT_PROMPT,
       outputAssetIds: keep(strArr(c.outputAssetIds)),
       createdAt: str(c.createdAt, t), updatedAt: str(c.updatedAt, t),
     } satisfies StoryCut;
@@ -282,9 +290,9 @@ export function normalizeProject(raw: unknown): Project {
 
 export function summarize(p: Project): ProjectSummary {
   return {
-    id: p.id, name: p.name, logline: p.logline, updatedAt: p.updatedAt, createdAt: p.createdAt,
+    id: p.id, name: p.name, kind: p.kind, logline: p.logline, updatedAt: p.updatedAt, createdAt: p.createdAt,
     counts: {
-      scripts: p.scripts.length, scenes: p.scenes.length, shots: p.shots.length,
+      productions: p.storyCuts.length, scripts: p.scripts.length, scenes: p.scenes.length, shots: p.shots.length,
       characters: p.characters.length, locations: p.locations.length, assets: p.assets.length,
     },
   };

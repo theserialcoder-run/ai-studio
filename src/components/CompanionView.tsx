@@ -194,7 +194,7 @@ export function CompanionView() {
           <div className="setup-note">
             <strong>Connect a text AI provider to chat.</strong>
             <p>Add <code>GEMINI_API_KEY</code> (Google AI Studio, free tier) to <code>.env.local</code> and restart the server. Other options are in Settings → AI providers.</p>
-            <button className="text-button" onClick={() => go("Settings")}>Open provider settings ↗</button>
+            <button className="text-button" onClick={() => go("App settings")}>Open provider settings ↗</button>
           </div>
         )}
 

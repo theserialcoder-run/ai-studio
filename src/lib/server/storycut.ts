@@ -223,7 +223,7 @@ export async function startStoryJob(projectId: string, body: { kind?: unknown; c
     const project = await readProject(projectId);
     if (!project.assets.some(a => a.id === musicChoice && a.kind === "audio")) bad("Choose an audio file from this project's asset library.");
   }
-  if (aiEdit && cut.mode !== "script") bad("AI clip selection is available for script cuts.");
+  if (aiEdit && cut.mode !== "script" && cut.mode !== "stock") bad("The AI edit works on script lines (your own footage or clips from the internet).");
   if (aiEdit && !cut.lines.some(l => l.sceneId && l.text.trim())) bad("Find clips for your script before using AI edit.");
   if (aiEdit && !activeLlm()) bad("AI clip selection needs an AI text model that can see images. Configure Gemini or an OpenAI-compatible vision model, then restart Wonderboy.");
   if (kind === "render" || kind === "kdenlive") {
