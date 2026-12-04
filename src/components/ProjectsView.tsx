@@ -11,8 +11,6 @@ export function ProjectsView({ ws, notify, onOpened }: { ws: Workspace; notify: 
   const [name, setName] = useState("");
   const [logline, setLogline] = useState("");
   const [kind, setKind] = useState<ProjectKind>("channel");
-  const [renaming, setRenaming] = useState<string | null>(null);
-  const [renameValue, setRenameValue] = useState("");
   const [busy, setBusy] = useState(false);
 
   async function run(fn: () => Promise<unknown>, done?: string) {
@@ -43,36 +41,24 @@ export function ProjectsView({ ws, notify, onOpened }: { ws: Workspace; notify: 
           {ws.projects.map(p => {
             const active = ws.project?.id === p.id;
             return (
-              <div key={p.id} className={`panel project-card${active ? " active" : ""}`}>
-                <div className="project-card-main">
-                  {renaming === p.id ? (
-                    <form className="inline-form" onSubmit={e => { e.preventDefault(); void run(async () => { await ws.renameProject(p.id, renameValue); setRenaming(null); }, "Project renamed."); }}>
-                      <input className="field" autoFocus value={renameValue} onChange={e => setRenameValue(e.target.value)} />
-                      <button className="button primary" disabled={!renameValue.trim()}>Save</button>
-                      <button type="button" className="button secondary" onClick={() => setRenaming(null)}>Cancel</button>
-                    </form>
-                  ) : (
-                    <h3>{p.name}{active && <span className="badge">Open</span>}</h3>
-                  )}
-                  <p className="muted">{p.logline || "No logline yet."}</p>
-                  <div className="meta-row">
+              <button key={p.id} type="button" className={`panel project-card${active ? " active" : ""}`} disabled={busy}
+                title={active ? "Go to this project" : "Open this project"}
+                onClick={() => void run(async () => { if (!active) await ws.openProject(p.id); onOpened(); })}>
+                <span className="project-card-main">
+                  <span className="project-card-name">{p.name}{active && <span className="badge">Open</span>}</span>
+                  <span className="muted project-card-logline">{p.logline || "No logline yet."}</span>
+                  <span className="meta-row">
                     <span>{PROJECT_KINDS.find(k => k.id === p.kind)?.label}</span>
                     <span>{p.counts.productions} {p.counts.productions === 1 ? productionNoun(p.kind).one : productionNoun(p.kind).many}</span>
                     {p.counts.scenes > 0 && <span>{p.counts.scenes} scenes</span>}{p.counts.shots > 0 && <span>{p.counts.shots} shots</span>}<span>{p.counts.characters} characters</span>
                     <span>{p.counts.locations} locations</span><span>{p.counts.assets} files</span><span>Updated {timeAgo(p.updatedAt)}</span>
-                  </div>
-                </div>
-                <div className="project-card-actions">
-                  {!active && <button className="button primary" disabled={busy} onClick={() => void run(async () => { await ws.openProject(p.id); onOpened(); })}>Open</button>}
-                  <button className="button secondary" disabled={busy} onClick={() => { setRenaming(p.id); setRenameValue(p.name); }}>Rename</button>
-                  <button className="tiny-button danger-text" disabled={busy}
-                    onClick={() => { if (confirm(`Delete “${p.name}” and all of its uploaded files? This cannot be undone.`)) void run(() => ws.deleteProject(p.id), "Project deleted."); }}>
-                    Delete
-                  </button>
-                </div>
-              </div>
+                  </span>
+                </span>
+                <span className="project-card-go" aria-hidden="true">→</span>
+              </button>
             );
           })}
+          {ws.projects.length > 0 && <p className="muted small">Rename or delete a project in Settings → Project settings, after opening it.</p>}
         </div>
       </div>
     </div>

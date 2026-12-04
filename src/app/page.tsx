@@ -1,6 +1,6 @@
 "use client";
 
-import { useCallback, useEffect, useMemo, useState } from "react";
+import { useCallback, useEffect, useMemo, useRef, useState } from "react";
 import { useWorkspace } from "@/lib/client/useWorkspace";
 import { NowPlaying } from "@/components/NowPlaying";
 import { useAi } from "@/lib/client/useAi";
@@ -33,18 +33,35 @@ export default function Home() {
   const ai = useAi(ws);
   const [tab, setTab] = useState<Tab>("Home");
   const [tabRestored, setTabRestored] = useState(false);
+  const tabRef = useRef<Tab>("Home");
+  useEffect(() => { tabRef.current = tab; }, [tab]);
   const [notice, setNotice] = useState("Workspace · projects are saved on this computer");
   const [focusShotId, setFocusShotId] = useState<ID | null>(null);
   const [focusSceneId, setFocusSceneId] = useState<ID | null>(null);
   const [pendingSourceId, setPendingSourceId] = useState<ID | null>(null);
 
   useEffect(() => {
+    let start: Tab = "Home";
+    // A reload keeps the history entry, so prefer the tab it names.
+    const fromHistory = (window.history.state as { tab?: string } | null)?.tab;
+    const inHistory = TABS.find(candidate => candidate === fromHistory);
     try {
       const stored = localStorage.getItem(ACTIVE_TAB_KEY) ?? "";
       const saved = TABS.find(candidate => candidate === stored) ?? RENAMED_TABS[stored];
-      if (saved) setTab(saved);
+      if (saved) start = saved;
     } catch { /* local storage may be unavailable */ }
+    if (inHistory) start = inHistory;
+    setTab(start);
+    window.history.replaceState({ ...(window.history.state ?? {}), tab: start }, "");
     setTabRestored(true);
+    // Browser Back/Forward (and the mouse's back button) move between tabs. Productions keeps its own
+    // open production and step in the same history entries.
+    const onPop = (e: PopStateEvent) => {
+      const t = TABS.find(candidate => candidate === (e.state as { tab?: string } | null)?.tab);
+      if (t) setTab(t);
+    };
+    window.addEventListener("popstate", onPop);
+    return () => window.removeEventListener("popstate", onPop);
   }, []);
 
   useEffect(() => {
@@ -53,6 +70,7 @@ export default function Home() {
   }, [tab, tabRestored]);
 
   const selectTab = useCallback((next: Tab) => {
+    if (tabRef.current !== next) window.history.pushState({ tab: next }, "");
     setTab(next);
     try { localStorage.setItem(ACTIVE_TAB_KEY, next); } catch { /* local storage may be unavailable */ }
   }, []);

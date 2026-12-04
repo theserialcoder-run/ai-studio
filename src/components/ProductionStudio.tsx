@@ -39,6 +39,15 @@ const stillUrl = (projectId: ID, assetId: ID, time: number) => `/api/projects/${
 const FIT_LABEL = { good: "good fit", loose: "loose fit", poor: "poor fit" } as const;
 
 /** The production and step last open in this project (if that production still exists). */
+/** The production and step the current browser history entry points at, if it belongs to this tab. */
+function historyPlace(ids: ID[]): { id: ID | null; step: ProductionStepId } | null {
+  if (typeof window === "undefined") return null;
+  const s = (window.history.state ?? {}) as { tab?: string; production?: ID | null; step?: ProductionStepId };
+  if (s.tab !== "Productions" || !("production" in s)) return null;
+  const id = s.production && ids.includes(s.production) ? s.production : null;
+  return { id, step: s.step && PRODUCTION_STEPS.some(x => x.id === s.step) ? s.step : "script" };
+}
+
 function readRecent(key: string, ids: ID[]): { id: ID; step: ProductionStepId } | null {
   try {
     const saved = JSON.parse(localStorage.getItem(key) ?? "null") as { id?: unknown; step?: unknown } | null;
@@ -63,8 +72,10 @@ export function ProductionStudio() {
   useDownloadImports(ws, project, downloads.downloads, notify);
   // The open production and step are remembered per project, so switching tabs comes back to the same place.
   const recentKey = `wonderboy.production.${project.id}`;
-  const [openId, setOpenId] = useState<ID | null>(() => readRecent(recentKey, project.storyCuts.map(c => c.id))?.id ?? null);
-  const [step, setStep] = useState<ProductionStepId>(() => readRecent(recentKey, project.storyCuts.map(c => c.id))?.step ?? "script");
+  // Browser history wins (Back/Forward), then the last place remembered for this project.
+  const [initial] = useState(() => historyPlace(project.storyCuts.map(c => c.id)) ?? readRecent(recentKey, project.storyCuts.map(c => c.id)));
+  const [openId, setOpenId] = useState<ID | null>(initial?.id ?? null);
+  const [step, setStep] = useState<ProductionStepId>(initial?.step ?? "script");
   const [creating, setCreating] = useState(false);
   const [newTitle, setNewTitle] = useState("");
   const [newFrom, setNewFrom] = useState<"script" | "footage">("script");
@@ -121,6 +132,47 @@ export function ProductionStudio() {
   /** An MP4 render or a Kdenlive project exists for this production. */
   const wasEdited = (c: StoryCut) => c.outputAssetIds.length > 0 || jobs.some(j => j.cutId === c.id && j.kind === "kdenlive" && j.status === "succeeded");
 
+  // Every history entry of this tab says which production and step it shows, so Back returns there.
+  useEffect(() => {
+    const st = (window.history.state ?? {}) as Record<string, unknown>;
+    if (!("production" in st)) window.history.replaceState({ ...st, tab: "Productions", production: openId, step }, "");
+    const onPop = (e: PopStateEvent) => {
+      const s = (e.state ?? {}) as { tab?: string; production?: ID | null; step?: ProductionStepId };
+      if (s.tab !== "Productions" || !("production" in s)) return;
+      const id = s.production && project.storyCuts.some(c => c.id === s.production) ? s.production : null;
+      const at = s.step && PRODUCTION_STEPS.some(x => x.id === s.step) ? s.step : "script";
+      setOpenId(id);
+      setStep(at);
+      setDrawer(false);
+      remember(id, at);
+    };
+    window.addEventListener("popstate", onPop);
+    return () => window.removeEventListener("popstate", onPop);
+    // Registered once per mount; the handler only reads ids from the event.
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+  }, []);
+
+  // Escape closes the Activity panel (a click outside it closes it too, via the backdrop).
+  useEffect(() => {
+    if (!drawer) return;
+    const onKey = (e: KeyboardEvent) => { if (e.key === "Escape") setDrawer(false); };
+    window.addEventListener("keydown", onKey);
+    return () => window.removeEventListener("keydown", onKey);
+  }, [drawer]);
+
+  // An open "⋯" menu closes when you click anywhere else.
+  useEffect(() => {
+    const onClick = (e: MouseEvent) => {
+      document.querySelectorAll("details.more-menu[open]").forEach(d => { if (!d.contains(e.target as Node)) d.removeAttribute("open"); });
+    };
+    document.addEventListener("click", onClick);
+    return () => document.removeEventListener("click", onClick);
+  }, []);
+
+  function pushPlace(id: ID | null, at: ProductionStepId) {
+    window.history.pushState({ tab: "Productions", production: id, step: at }, "");
+  }
+
   function remember(id: ID | null, at: ProductionStepId) {
     try {
       if (id) localStorage.setItem(recentKey, JSON.stringify({ id, step: at }));
@@ -136,6 +188,7 @@ export function ProductionStudio() {
     setStep(target);
     setDrawer(false);
     remember(id, target);
+    pushPlace(id, target);
     scrollToTop();
   }
 
@@ -143,12 +196,14 @@ export function ProductionStudio() {
     setOpenId(null);
     setDrawer(false);
     remember(null, "script");
+    pushPlace(null, "script");
     scrollToTop();
   }
 
   function goStep(next: ProductionStepId) {
     setStep(next);
     remember(openId, next);
+    pushPlace(openId, next);
     scrollToTop();
   }
 
@@ -162,6 +217,7 @@ export function ProductionStudio() {
     setOpenId(c.id);
     setStep("script");
     remember(c.id, "script");
+    pushPlace(c.id, "script");
     scrollToTop();
   }
 
@@ -793,20 +849,14 @@ export function ProductionStudio() {
     const fromFootage = c.mode === "story";
     const at = PRODUCTION_STEPS.find(s => s.id === currentStep(stepStates(project, c, wasEdited(c))));
     return (
-      <article key={c.id} className="production-card">
-        <button type="button" className="production-open" onClick={() => openProduction(c.id)}>
-          <span className="eyebrow">{fromFootage ? "STARTED FROM FOOTAGE" : `AT STEP · ${(at?.label ?? "").toUpperCase()}`}</span>
-          <b className="production-name">{c.title || "Untitled"}</b>
-          <small className="muted">{fromFootage ? `${c.segments.length} scene${c.segments.length === 1 ? "" : "s"}` : `${c.lines.length} line${c.lines.length === 1 ? "" : "s"} · ${linesWithClip(c).length} with a clip`}
-            {c.outputAssetIds.length ? ` · ${c.outputAssetIds.length} render${c.outputAssetIds.length === 1 ? "" : "s"}` : ""}</small>
-          <small className="muted">Changed {new Date(c.updatedAt).toLocaleDateString()}</small>
-          {runningJob && <small className="production-running">● {KIND_LABEL[runningJob.kind]}…</small>}
-        </button>
-        <div className="row-actions">
-          <button className="button secondary" onClick={() => openProduction(c.id)}>Open</button>
-          <button className="tiny-button danger-text" onClick={() => deleteProduction(c)}>Delete</button>
-        </div>
-      </article>
+      <button key={c.id} type="button" className="production-card" onClick={() => openProduction(c.id)}>
+        <span className="eyebrow">{fromFootage ? "STARTED FROM FOOTAGE" : `AT STEP · ${(at?.label ?? "").toUpperCase()}`}</span>
+        <b className="production-name">{c.title || "Untitled"}</b>
+        <small className="muted">{fromFootage ? `${c.segments.length} scene${c.segments.length === 1 ? "" : "s"}` : `${c.lines.length} line${c.lines.length === 1 ? "" : "s"} · ${linesWithClip(c).length} with a clip`}
+          {c.outputAssetIds.length ? ` · ${c.outputAssetIds.length} render${c.outputAssetIds.length === 1 ? "" : "s"}` : ""}</small>
+        <small className="muted">Changed {new Date(c.updatedAt).toLocaleDateString()}</small>
+        {runningJob && <small className="production-running">● {KIND_LABEL[runningJob.kind]}…</small>}
+      </button>
     );
   }
 
@@ -1350,13 +1400,18 @@ export function ProductionStudio() {
   return (
     <div className="content productions">
       <div className="panel production-bar">
-        <button className="text-button" onClick={closeProduction}>← All {noun.many}</button>
+        <button className="button secondary" onClick={closeProduction}>← All {noun.many}</button>
         <input className="field production-title" aria-label="Title" value={cut.title} onChange={e => editCut(c => { c.title = e.target.value; }, `Renamed a ${noun.one}`)} />
         {toolsPill}
         <button className={`button secondary${runningCount ? " is-running" : ""}`} aria-expanded={drawer} onClick={() => setDrawer(d => !d)}>
           Activity{runningCount ? ` · ${runningCount} running` : ""}
         </button>
-        <button className="tiny-button danger-text" onClick={() => deleteProduction(cut)}>Delete</button>
+        <details className="more-menu">
+          <summary className="button secondary" aria-label={`More for this ${noun.one}`} title="More">⋯</summary>
+          <div className="more-menu-list">
+            <button className="text-button danger-text" onClick={e => { (e.currentTarget.closest("details") as HTMLDetailsElement | null)?.removeAttribute("open"); deleteProduction(cut); }}>Delete this {noun.one}…</button>
+          </div>
+        </details>
       </div>
       {toolsNote}
 
@@ -1385,6 +1440,7 @@ export function ProductionStudio() {
         </section>
       </> : renderFromFootage()}
 
+      {drawer && <div className="drawer-backdrop" aria-hidden="true" onClick={() => setDrawer(false)} />}
       {drawer && (
         <aside className="activity-drawer" aria-label="Activity">
           <div className="panel-head">
