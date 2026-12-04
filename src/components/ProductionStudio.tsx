@@ -9,7 +9,7 @@ import { aiApi } from "@/lib/client/ai";
 import { dropUnusedStock, useStoryCuts } from "@/lib/client/useStoryCuts";
 import { DEFAULT_IMAGE_STYLE, IMAGE_STYLE_PRESETS, STORY_IMAGE_PROVIDERS, STORY_STYLES, countWords, formatTime, linePiece, segmentLength, speakSeconds, styleById, wordBudget, type StoryJobView } from "@/lib/storyCut";
 import { newId } from "@/lib/projectModel";
-import type { ID, StoryCut, StoryCutLine, StoryCutSegment } from "@/lib/types";
+import type { Asset, ID, StoryCut, StoryCutLine, StoryCutSegment } from "@/lib/types";
 import { Dropdown } from "./Dropdown";
 import { AssetPicker, EmptyState, Modal, UploadButton, useStudio } from "./studio";
 import { LibraryPickButton } from "./VideoLibrary";
@@ -422,7 +422,7 @@ export function ProductionStudio() {
       {cut.visualScenes.length > 0 && <small className="muted">Pictures use {model?.info.label ?? "the picture model below"}. For stock lines the AI searches twice, looks at up to 8 clips and picks one only if it really shows the line; otherwise the line is switched to a picture. Progress shows below.</small>}
 
       {cut.visualScenes.length > 0 && <details className="scene-plan-details">
-        <summary>{cut.visualScenes.length} scenes: edit places and outfits</summary>
+        <summary>Show the {cut.visualScenes.length} scenes (where each one happens and what the character wears; you can edit them)</summary>
         <div className="scene-plan-list">
           {cut.visualScenes.map((s, k) => {
             const nums = s.lineIds.map(id => lineNo.get(id) ?? 0).filter(Boolean);
@@ -440,6 +440,77 @@ export function ProductionStudio() {
         </div>
       </details>}
     </section>;
+  }
+
+  /** Seconds of a video file, read by the browser (0 if it can't tell). */
+  function videoSeconds(url: string): Promise<number> {
+    return new Promise(resolve => {
+      const v = document.createElement("video");
+      const done = (n: number) => { v.removeAttribute("src"); v.load(); resolve(n); };
+      v.preload = "metadata";
+      v.onloadedmetadata = () => done(isFinite(v.duration) ? v.duration : 0);
+      v.onerror = () => done(0);
+      v.src = url;
+      setTimeout(() => done(0), 15000);
+    });
+  }
+
+  /** Puts the creator's own video or picture on one line. The old clip stays as an alternative; checks never switch it. */
+  async function putOwnClip(lineId: ID, asset: Asset) {
+    if (asset.kind !== "video" && asset.kind !== "image") { notify("Choose a video or a picture."); return; }
+    const seconds = asset.kind === "video" ? await videoSeconds(fileUrl(project.id, asset.id)) : 0;
+    editCut(c => {
+      const l = c.lines.find(x => x.id === lineId);
+      if (!l) return;
+      const seg: StoryCutSegment = {
+        id: newId(), assetId: asset.id, start: 0,
+        end: asset.kind === "video" ? Math.max(1, seconds || 10) : Math.max(6, Math.ceil(speakSeconds(l.text, c.voice.speed) + 1)),
+        frames: [], description: `My own ${asset.kind === "image" ? "picture" : "clip"}: ${asset.name}`, narration: "", skip: false,
+      };
+      c.segments.push(seg);
+      l.options = [seg.id, ...(l.sceneId ? [l.sceneId] : []), ...l.options.filter(o => o !== l.sceneId)].slice(0, 5);
+      l.sceneId = seg.id;
+      l.offset = 0;
+      l.fit = "";
+      delete l.fitNote;
+    }, "Used my own clip for a line");
+    setPreviewId(null);
+  }
+
+  async function uploadOwnClip(lineId: ID, file: File) {
+    setBusy(`line:${lineId}`);
+    try {
+      const [asset] = await ws.uploadFiles([file], (_d, assets) => { for (const a of assets) if (!a.tags.includes("own-clip")) a.tags.push("own-clip"); }, "Uploaded my own clip for a line");
+      if (asset) await putOwnClip(lineId, { ...asset, tags: [...new Set([...asset.tags, "own-clip"])] });
+    } catch (e) {
+      notify(e instanceof Error ? e.message : String(e));
+    } finally {
+      setBusy("");
+    }
+  }
+
+  async function libraryOwnClip(lineId: ID, videoIds: ID[]) {
+    let picked: Asset | undefined;
+    await ws.importFromLibrary(videoIds.slice(0, 1), (_d, all) => {
+      picked = all[0];
+      if (picked && !picked.tags.includes("own-clip")) picked.tags.push("own-clip");
+    }, "Added my own clip from Footage");
+    if (picked) await putOwnClip(lineId, picked);
+  }
+
+  /** Every line can take the creator's own clip or picture (upload, or a video from Footage). */
+  function renderOwnClipRow(l: StoryCutLine) {
+    return <div className="own-clip-row">
+      <span className="field-label">USE MY OWN CLIP OR PICTURE FOR THIS LINE</span>
+      <div className="button-row">
+        <label className={`button secondary${busy ? " disabled" : ""}`}>
+          {busy === `line:${l.id}` ? "Uploading…" : "Upload a video or picture…"}
+          <input type="file" accept="video/*,image/*" hidden disabled={!!busy} onChange={e => { const f = e.target.files?.[0]; e.target.value = ""; if (f) void uploadOwnClip(l.id, f); }} />
+        </label>
+        <LibraryPickButton label="Pick from Footage" onPick={ids => libraryOwnClip(l.id, ids)} />
+      </div>
+      <small className="muted">It replaces this line&apos;s clip only; the old one stays as an alternative. “Check clips with AI” rates it but never swaps it.</small>
+    </div>;
   }
 
   /** The line window's plan: its scene, the planned shot (editable), picture or stock. */
@@ -488,6 +559,7 @@ export function ProductionStudio() {
                   <span>Re-check all lines</span>
                 </label>}
               </div>
+              <small className="warn-text">⚠ The check can switch a line to one of its listed alternatives from the same video and moves where each clip starts. It never downloads anything, and clips you uploaded yourself are only rated, never switched.</small>
               {renderLive(cutJobs.find(j => j.kind === "check"))}
               {!running.has("check") && <small className="muted">The AI looks at frames from each line&apos;s clip and its alternatives, keeps the one that shows the line best, starts it at the right moment and rates the fit strictly: “poor” means the pictures don&apos;t show what the line is about. Lines that already have a rating are skipped unless you tick “Re-check all lines”; replacing a clip or editing a line clears its rating. About 1–3 minutes for 30 lines.</small>}
               <div className="button-row">
@@ -1219,6 +1291,7 @@ export function ProductionStudio() {
         <button className="button primary big" disabled={!cut.script.trim() || !!busy || running.has("stock") || (cut.onlineSource !== "youtube" && !!tools && !tools.stock)} onClick={findStock}>
           {running.has("stock") ? "Finding clips…" : cut.lines.length ? "Find clips again" : "Find clips for my script"}
         </button>
+        {cut.lines.length > 0 && !running.has("stock") && <small className="warn-text">⚠ Find clips again starts over: every line gets a new clip, and the clips you picked, uploaded or drew for single lines are removed from this video (the files stay in the project). To fix only some lines, open them in the storyboard instead.</small>}
         {renderLive(stockJob)}
         {!running.has("stock") && <small className="muted">Clips are 5–30 MB each. A 2–3 minute script takes a few minutes.</small>}
       </div>
@@ -1285,6 +1358,7 @@ export function ProductionStudio() {
         <button className="button primary big" disabled={!cut.sources.length || !cut.script.trim() || !!busy || running.has("auto") || running.has("detect") || running.has("describe") || tools?.ok === false} onClick={findClips}>
           {running.has("auto") ? "Analyzing footage…" : cut.lines.length ? "Analyze footage again" : "Analyze footage & match script"}
         </button>
+        {cut.lines.length > 0 && !running.has("auto") && <small className="warn-text">⚠ Analyzing again matches every line again: the clips you picked, uploaded or got from stock are replaced by new picks from your footage.</small>}
         {renderLive(autoJob)}
         {!running.has("auto") && <small className="muted">The AI scans your videos, watches every scene, picks a clip for each line, then looks closely at each pick and starts it at the right moment. A 15-minute stretch of film takes about 5–15 minutes on this laptop.</small>}
       </div>
@@ -1318,7 +1392,7 @@ export function ProductionStudio() {
     if (!seg) return null;
     const asset = assetById(project, seg.assetId);
     if (asset?.kind === "video" && !stockMode) return stillUrl(project.id, seg.assetId, seg.start + l.offset);
-    return seg.frames[0] ? frameUrl(project.id, seg.frames[0]) : asset?.kind === "video" ? stillUrl(project.id, seg.assetId, seg.start) : null;
+    return seg.frames[0] ? frameUrl(project.id, seg.frames[0]) : asset?.kind === "video" ? stillUrl(project.id, seg.assetId, seg.start + l.offset) : asset?.kind === "image" ? fileUrl(project.id, seg.assetId) : null;
   }
 
   const isWeak = (l: StoryCutLine) => l.fit === "poor" || l.fit === "loose";
@@ -1366,6 +1440,7 @@ export function ProductionStudio() {
         <Modal title={`Line ${openIndex + 1} of ${cut.lines.length}`} wide onClose={closeLine}>
           {renderPlannedShot(openLine)}
           {stockMode ? renderStockLine(openLine, openIndex, cut) : renderLine(openLine, openIndex, cut)}
+          {renderOwnClipRow(openLine)}
           <div className="step-footer">
             <button className="button secondary" disabled={openIndex <= 0} onClick={() => moveTo(openIndex - 1)}>← Line {openIndex}</button>
             <button className="button primary" disabled={openIndex >= cut.lines.length - 1} onClick={() => moveTo(openIndex + 1)}>Line {openIndex + 2} →</button>

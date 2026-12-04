@@ -16,7 +16,7 @@ import { planSearches, searchFootage } from "./footage";
 import { imagineLines, requireStoryImageProvider } from "./imagine";
 import { youtubeClipsForLines } from "./youtubeClips";
 import { fetchStock, planScriptLines, restockLines, runStockSearch, searchStock, secondsFor, stockConfigured } from "./stock";
-import { detectScenes, extractFrame, extractFreezeFrame, extractFramesEvery, mediaTools, probe, probeAudioDuration, renderParts, type Probe, type RenderPart } from "./media";
+import { detectScenes, extractFrame, extractFreezeFrame, extractFramesEvery, mediaTools, probe, probeAudioDuration, renderParts, shrinkImage, type Probe, type RenderPart } from "./media";
 import { processState } from "./processState";
 import { buildKdenlive, buildSrt, FPS, kdenliveLumaDir, openInKdenlive, type KdenliveAudioCue, type KdenliveClip, type KdenliveOverlayCue } from "./kdenlive";
 import { cachedScan, copyLibraryFrame, storeDescriptions, storeScan } from "./library";
@@ -826,6 +826,8 @@ async function checkClips(projectId: string, cut: StoryCut, input: StoryCutLine[
   const checkedIds: ID[] = skip instanceof Set ? [...skip] : [];
   if (!todo.length) bad("No line has a clip to check yet. Find clips for your script first.");
   const mix = mixing(cut);
+  // Clips the creator put on a line themselves are only rated: never switched, and their start stays.
+  const ownAssets = new Set((await readProject(projectId)).assets.filter(a => a.tags.includes("own-clip")).map(a => a.id));
   const files = new Map<ID, { path: string; still: boolean }>();
   const fileFor = async (assetId: ID) => {
     if (!files.has(assetId)) {
@@ -849,7 +851,7 @@ async function checkClips(projectId: string, cut: StoryCut, input: StoryCutLine[
       const candidates: StoryCutSegment[][] = [];
       for (const [k, l] of batch.entries()) {
         const chosen = segById.get(l.sceneId!)!;
-        const others = l.options.map(o => segById.get(o))
+        const others = ownAssets.has(chosen.assetId) ? [] : l.options.map(o => segById.get(o))
           .filter((s): s is StoryCutSegment => !!s && s.id !== chosen.id && (includeAllOptions || !mix || s.assetId === chosen.assetId));
         const list = [chosen, ...others].slice(0, CHECK_CANDIDATES);
         candidates.push(list);
@@ -861,8 +863,13 @@ async function checkClips(projectId: string, cut: StoryCut, input: StoryCutLine[
           const src = await fileFor(s.assetId);
           // A picture (AI or stock photo) is one frame: its thumbnail.
           const thumb = src.still && s.frames[0] ? framePath(projectId, s.frames[0]) : null;
+          let still: string | null = thumb && existsSync(thumb) ? thumb : null;
+          if (src.still && !still) { // the creator's own picture has no thumbnail: send a small copy
+            still = path.join(dir, `${b}-${k}-${c}-still.jpg`);
+            await shrinkImage(src.path, still, 640, signal);
+          }
           const frames = src.still
-            ? (thumb && existsSync(thumb) ? [{ path: thumb, time: 0 }] : [])
+            ? (still ? [{ path: still, time: 0 }] : [])
             : await extractFramesEvery(src.path, s.start, len, count, dir, `${b}-${k}-${c}`, signal);
           const first = images.length + 1;
           for (const fr of frames) images.push({ mimeType: "image/jpeg", data: (await fs.readFile(fr.path)).toString("base64") });
@@ -911,7 +918,7 @@ async function checkClips(projectId: string, cut: StoryCut, input: StoryCutLine[
           l.sceneId = s.id;
           switched++;
         }
-        l.offset = linePiece(isFinite(start) ? start : 0, segmentLength(s), l.text, cut.voice.speed).from;
+        if (!ownAssets.has(s.assetId)) l.offset = linePiece(isFinite(start) ? start : 0, segmentLength(s), l.text, cut.voice.speed).from;
         l.fit = a.fit === "good" || a.fit === "loose" || a.fit === "poor" ? a.fit : "";
         const subject = typeof a.subject === "string" ? a.subject.trim().slice(0, 120) : "";
         const shows = typeof a.shows === "string" ? a.shows.trim().slice(0, 160) : "";
@@ -1072,7 +1079,7 @@ async function scanPlan(projectId: string, cut: StoryCut, rescan: boolean, signa
   if (rescan || !cut.segments.length) return { all: true, missing: [], dropped: [] };
   const sourceIds = new Set(cut.sources.map(s => s.assetId));
   // Scenes of removed source videos are dropped; stock clips, AI pictures and YouTube clips added for weak lines stay.
-  const stockIds = new Set((await readProject(projectId)).assets.filter(a => ["stock", "ai-image", "online-clip"].some(t => a.tags.includes(t))).map(a => a.id));
+  const stockIds = new Set((await readProject(projectId)).assets.filter(a => ["stock", "ai-image", "online-clip", "own-clip"].some(t => a.tags.includes(t))).map(a => a.id));
   const dropped = cut.segments.filter(s => !sourceIds.has(s.assetId) && !stockIds.has(s.assetId));
   const keyOf = async (src: StoryCut["sources"][number]) => {
     const f = await findFile(projectId, src.assetId);
