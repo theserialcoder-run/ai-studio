@@ -80,6 +80,7 @@ export function ProductionStudio() {
   const [newTitle, setNewTitle] = useState("");
   const [newFrom, setNewFrom] = useState<"script" | "footage">("script");
   const [drawer, setDrawer] = useState(false);
+  const [moreOpen, setMoreOpen] = useState(false);
   const [busy, setBusy] = useState("");
   const [sensitivity, setSensitivity] = useState(0.3);
   const [overwriteDescriptions, setOverwriteDescriptions] = useState(false);
@@ -152,22 +153,13 @@ export function ProductionStudio() {
     // eslint-disable-next-line react-hooks/exhaustive-deps
   }, []);
 
-  // Escape closes the Activity panel (a click outside it closes it too, via the backdrop).
+  // Escape closes the Activity panel and the ⋯ menu (a click outside closes them too, via their backdrops).
   useEffect(() => {
-    if (!drawer) return;
-    const onKey = (e: KeyboardEvent) => { if (e.key === "Escape") setDrawer(false); };
+    if (!drawer && !moreOpen) return;
+    const onKey = (e: KeyboardEvent) => { if (e.key === "Escape") { setDrawer(false); setMoreOpen(false); } };
     window.addEventListener("keydown", onKey);
     return () => window.removeEventListener("keydown", onKey);
-  }, [drawer]);
-
-  // An open "⋯" menu closes when you click anywhere else.
-  useEffect(() => {
-    const onClick = (e: MouseEvent) => {
-      document.querySelectorAll("details.more-menu[open]").forEach(d => { if (!d.contains(e.target as Node)) d.removeAttribute("open"); });
-    };
-    document.addEventListener("click", onClick);
-    return () => document.removeEventListener("click", onClick);
-  }, []);
+  }, [drawer, moreOpen]);
 
   function pushPlace(id: ID | null, at: ProductionStepId) {
     window.history.pushState({ tab: "Productions", production: id, step: at }, "");
@@ -1406,12 +1398,15 @@ export function ProductionStudio() {
         <button className={`button secondary${runningCount ? " is-running" : ""}`} aria-expanded={drawer} onClick={() => setDrawer(d => !d)}>
           Activity{runningCount ? ` · ${runningCount} running` : ""}
         </button>
-        <details className="more-menu">
-          <summary className="button secondary" aria-label={`More for this ${noun.one}`} title="More">⋯</summary>
-          <div className="more-menu-list">
-            <button className="text-button danger-text" onClick={e => { (e.currentTarget.closest("details") as HTMLDetailsElement | null)?.removeAttribute("open"); deleteProduction(cut); }}>Delete this {noun.one}…</button>
-          </div>
-        </details>
+        <span className="more-menu">
+          <button className="button secondary" aria-haspopup="menu" aria-expanded={moreOpen} aria-label={`More for this ${noun.one}`} title="More" onClick={() => setMoreOpen(o => !o)}>⋯</button>
+          {moreOpen && <>
+            <span className="menu-backdrop" aria-hidden="true" onClick={() => setMoreOpen(false)} />
+            <span className="more-menu-list" role="menu">
+              <button role="menuitem" className="text-button danger-text" onClick={() => { setMoreOpen(false); deleteProduction(cut); }}>Delete this {noun.one}…</button>
+            </span>
+          </>}
+        </span>
       </div>
       {toolsNote}
 

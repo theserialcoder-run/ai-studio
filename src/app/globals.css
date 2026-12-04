@@ -1077,10 +1077,9 @@ button.stat-card:hover { border-color: var(--gold); box-shadow: var(--glow-gold)
 .drawer-backdrop { position: fixed; inset: 0; z-index: 39; }
 .activity-drawer { overflow-x: hidden; overflow-wrap: anywhere; }
 .activity-drawer .gen-card { min-width: 0; max-width: 100%; }
-.more-menu { position: relative; }
-.more-menu > summary { list-style: none; cursor: pointer; }
-.more-menu > summary::-webkit-details-marker { display: none; }
-.more-menu-list { position: absolute; right: 0; top: calc(100% + 6px); z-index: 30; min-width: 220px; padding: 8px; border: 1px solid var(--line); border-radius: 7px; background: var(--panel2); box-shadow: 0 12px 30px rgba(0, 0, 0, 0.5); }
+.more-menu { position: relative; display: inline-flex; }
+.menu-backdrop { position: fixed; inset: 0; z-index: 29; }
+.more-menu-list { display: block; position: absolute; right: 0; top: calc(100% + 6px); z-index: 30; min-width: 220px; padding: 8px; border: 1px solid var(--line); border-radius: 7px; background: var(--panel2); box-shadow: 0 12px 30px rgba(0, 0, 0, 0.5); }
 .more-menu-list .text-button { width: 100%; padding: 8px 10px; text-align: left; }
 .activity-drawer .panel-head { display: flex; align-items: center; justify-content: space-between; margin-bottom: 10px; }
 .sr-only { position: absolute; width: 1px; height: 1px; overflow: hidden; clip: rect(0 0 0 0); white-space: nowrap; }
