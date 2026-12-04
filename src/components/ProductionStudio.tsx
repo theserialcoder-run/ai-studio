@@ -3,6 +3,7 @@
 // Brief → Script → Plan → Voice → Visuals → Sound → Edit → Review → Publish (see lib/production.ts).
 // "Start from my footage" productions (mode "story") keep their single-page flow: footage → scenes → AI story.
 import { useEffect, useState } from "react";
+import { createPortal } from "react-dom";
 import { assetById, fileUrl, makeStoryCut, nowIso } from "@/lib/projectModel";
 import { aiApi } from "@/lib/client/ai";
 import { dropUnusedStock, useStoryCuts } from "@/lib/client/useStoryCuts";
@@ -167,6 +168,10 @@ export function ProductionStudio() {
     window.addEventListener("keydown", onKey);
     return () => window.removeEventListener("keydown", onKey);
   }, [drawer, moreOpen]);
+
+  // The Ask AI button sits in the app's top bar (page.tsx renders an empty #topbar-slot there).
+  const [topbarSlot, setTopbarSlot] = useState<HTMLElement | null>(null);
+  useEffect(() => { setTopbarSlot(document.getElementById("topbar-slot")); }, []);
 
   function toggleAsk(open: boolean) {
     setAskOpen(open);
@@ -1492,7 +1497,6 @@ export function ProductionStudio() {
         <button className="button secondary" onClick={closeProduction}>← All {noun.many}</button>
         <input className="field production-title" aria-label="Title" value={cut.title} onChange={e => editCut(c => { c.title = e.target.value; }, `Renamed a ${noun.one}`)} />
         {toolsPill}
-        {lineMode && <button className={`button secondary${askOpen ? " is-on" : ""}`} aria-pressed={askOpen} onClick={() => toggleAsk(!askOpen)}>✳ Ask AI</button>}
         <button className={`button secondary${runningCount ? " is-running" : ""}`} aria-expanded={drawer} onClick={() => setDrawer(d => !d)}>
           Activity{runningCount ? ` · ${runningCount} running` : ""}
         </button>
@@ -1536,11 +1540,9 @@ export function ProductionStudio() {
             values={{ title: cut.title, script: cut.script, editPrompt: cut.editPrompt, logline: project.logline, style: project.style }}
             onApply={applyAsk} onClose={() => toggleAsk(false)} />
         )}
-        {!askOpen && (
-          <button type="button" className="ask-ai-tab" onClick={() => toggleAsk(true)} title="Open Ask AI" aria-label="Open Ask AI">
-            <span aria-hidden="true">✳</span><span className="ask-ai-tab-label">Ask AI</span>
-          </button>
-        )}
+        {topbarSlot && createPortal(
+          <button type="button" className={`button ${askOpen ? "primary" : "secondary"} topbar-ask`} aria-pressed={askOpen} onClick={() => toggleAsk(!askOpen)}>✳ Ask AI</button>,
+          topbarSlot)}
       </> : renderFromFootage()}
 
       {drawer && <div className="drawer-backdrop" aria-hidden="true" onClick={() => setDrawer(false)} />}

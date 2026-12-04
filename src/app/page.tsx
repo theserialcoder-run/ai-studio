@@ -127,6 +127,8 @@ export default function Home() {
         <header className="topbar">
           <div><span className="eyebrow">{project ? project.name.toUpperCase() : "YOUR CREATIVE WORKSPACE"}</span><h1>{view}</h1></div>
           <div className="top-actions">
+            {/* Views put their own buttons here with a portal (Productions: Ask AI). */}
+            <span id="topbar-slot" className="topbar-slot" />
             {project && <span className={`save-state ${ws.saveState}`} title={ws.saveError || undefined}>{saveLabel}</span>}
           </div>
         </header>
