@@ -143,7 +143,7 @@ export default function Home() {
         {ws.status === "loading" && <div className="content"><p className="muted">Loading your workspace…</p></div>}
         {ws.status === "error" && <div className="content"><div className="empty-state">Could not load projects: {ws.loadError}. Check that the dev server is running, then refresh.</div></div>}
 
-        {ws.status === "ready" && view === "Projects" && <ProjectsView ws={ws} notify={setNotice} onOpened={() => selectTab("Home")} />}
+        {ws.status === "ready" && view === "Projects" && <ProjectsView ws={ws} notify={setNotice} onOpened={() => selectTab("Productions")} />}
 
         {ws.status === "ready" && ctx && (
           <StudioContext.Provider value={ctx}>

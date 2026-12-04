@@ -42,7 +42,7 @@ export function ProjectsView({ ws, notify, onOpened }: { ws: Workspace; notify: 
             const active = ws.project?.id === p.id;
             return (
               <button key={p.id} type="button" className={`panel project-card${active ? " active" : ""}`} disabled={busy}
-                title={active ? "Go to this project" : "Open this project"}
+                title={active ? "Go to this project's productions" : "Open this project's productions"}
                 onClick={() => void run(async () => { if (!active) await ws.openProject(p.id); onOpened(); })}>
                 <span className="project-card-main">
                   <span className="project-card-name">{p.name}{active && <span className="badge">Open</span>}</span>
