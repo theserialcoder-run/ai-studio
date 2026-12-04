@@ -521,7 +521,14 @@ export function ProductionStudio() {
   function findStock() {
     if (!cut) return;
     const source = cut.onlineSource;
-    if (cut.lines.length && !confirm(source === "youtube"
+    // Lines showing scenes from the creator's own videos lose them: the search replaces every scene in this production.
+    const ownLines = cut.lines.filter(l => {
+      const seg = cut.segments.find(s => s.id === l.sceneId);
+      const tags = seg ? project.assets.find(a => a.id === seg.assetId)?.tags ?? [] : null;
+      return tags !== null && !["stock", "online-clip", "ai-image"].some(t => tags.includes(t));
+    }).length;
+    if (ownLines && !confirm(`Find clips again? ${ownLines} of your ${cut.lines.length} lines use scenes from your own uploaded videos. This search replaces them: every line gets a ${source === "youtube" ? "YouTube" : tools?.stock ?? "Pixabay"} clip instead, and the scenes and clip choices you made are removed from this ${noun.one}.\n\nYour uploaded videos are not deleted: they stay in the project and in Footage.\n\nTo keep your footage and use stock clips only where it is weak, press Cancel, switch back to “My own footage” and use “Replace weak clips with stock footage” instead.`)) return;
+    if (!ownLines && cut.lines.length && !confirm(source === "youtube"
       ? "Find clips again? Every line is planned and searched on YouTube again."
       : "Find clips again? Lines whose text and search are unchanged keep their Pixabay clip; the rest are searched again.")) return;
     if (source !== "pixabay" && !ytCcOnly && !confirm("YouTube clips from ordinary videos stay their owners' property. On a monetized channel they can bring Content ID claims (the owner takes that video's ad money) or a reused-content review. Each clip's notes record its source. Continue?")) return;
