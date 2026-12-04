@@ -10,20 +10,21 @@ export const TABS = [
   "Home", "Projects", "Productions",
   "Characters", "Locations", "Footage", "Assets",
   "AI Companion", "Image Studio", "Video Studio", "Voice Studio", "Script", "Shots",
-  "Settings",
+  "App settings", "Project settings",
 ] as const;
 export type Tab = (typeof TABS)[number];
 
-/** Sidebar groups, in order. A null title = no heading (Settings sits on its own at the end). */
+/** Sidebar groups, in order. A null title = no heading (App settings sits on its own at the end).
+ *  Project settings is not in the list: it opens from the "⚙ Settings" button on each card in Projects. */
 export const TAB_GROUPS: { title: string | null; tabs: Tab[] }[] = [
   { title: "STUDIO", tabs: ["Home", "Projects", "Productions"] },
   { title: "LIBRARY", tabs: ["Characters", "Locations", "Footage", "Assets"] },
   { title: "TOOLS", tabs: ["AI Companion", "Image Studio", "Video Studio", "Voice Studio", "Script", "Shots"] },
-  { title: null, tabs: ["Settings"] },
+  { title: null, tabs: ["App settings"] },
 ];
 
 /** Tab names saved by earlier versions (the last open tab is remembered in the browser). */
-export const RENAMED_TABS: Record<string, Tab> = { Overview: "Home", "Story Cuts": "Productions", "Video Library": "Footage" };
+export const RENAMED_TABS: Record<string, Tab> = { Overview: "Home", "Story Cuts": "Productions", "Video Library": "Footage", Settings: "App settings" };
 
 export interface StudioCtx {
   ws: Workspace;

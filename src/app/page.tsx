@@ -13,7 +13,8 @@ import { GenerationStudio } from "@/components/GenerationStudio";
 import { LocationLibrary } from "@/components/LocationLibrary";
 import { ProjectsView } from "@/components/ProjectsView";
 import { ScriptStudio } from "@/components/ScriptStudio";
-import { SettingsView, exportProjectJson } from "@/components/SettingsView";
+import { SettingsView } from "@/components/SettingsView";
+import { ProjectSettingsView } from "@/components/ProjectSettingsView";
 import { ShotPlanner } from "@/components/ShotPlanner";
 import { ProductionStudio } from "@/components/ProductionStudio";
 import { VideoLibrary } from "@/components/VideoLibrary";
@@ -24,7 +25,7 @@ import { RENAMED_TABS, StudioContext, TAB_GROUPS, TABS, type StudioCtx, type Tab
 
 const ICONS: Record<Tab, string> = {
   Home: "◫", Projects: "▦", Productions: "✂", "AI Companion": "✳", Script: "≡", Shots: "▤", Characters: "◉", Locations: "⌂",
-  Assets: "◈", Footage: "▣", "Image Studio": "▧", "Video Studio": "▷", "Voice Studio": "♪", Settings: "⚙",
+  Assets: "◈", Footage: "▣", "Image Studio": "▧", "Video Studio": "▷", "Voice Studio": "♪", "App settings": "⚙", "Project settings": "⚙",
 };
 const ACTIVE_TAB_KEY = "wonderboy.activeTab";
 
@@ -109,7 +110,7 @@ export default function Home() {
           }))} />
         <nav>
           {TAB_GROUPS.map(group => (
-            <div key={group.title ?? "end"} className={group.title ? "nav-group" : "nav-group nav-group-end"} role="group" aria-label={group.title ?? "Settings"}>
+            <div key={group.title ?? "end"} className={group.title ? "nav-group" : "nav-group nav-group-end"} role="group" aria-label={group.title ?? "App settings"}>
               {group.title && <span className="nav-group-title">{group.title}</span>}
               {group.tabs.map(n => (
                 <button key={n} className={view === n ? "nav-item active" : "nav-item"} onClick={() => selectTab(n)} disabled={!project && n !== "Projects"}>
@@ -127,7 +128,6 @@ export default function Home() {
           <div><span className="eyebrow">{project ? project.name.toUpperCase() : "YOUR CREATIVE WORKSPACE"}</span><h1>{view}</h1></div>
           <div className="top-actions">
             {project && <span className={`save-state ${ws.saveState}`} title={ws.saveError || undefined}>{saveLabel}</span>}
-            {project && <button className="button secondary" onClick={() => exportProjectJson(project)}>Export project</button>}
           </div>
         </header>
 
@@ -143,7 +143,7 @@ export default function Home() {
         {ws.status === "loading" && <div className="content"><p className="muted">Loading your workspace…</p></div>}
         {ws.status === "error" && <div className="content"><div className="empty-state">Could not load projects: {ws.loadError}. Check that the dev server is running, then refresh.</div></div>}
 
-        {ws.status === "ready" && view === "Projects" && <ProjectsView ws={ws} notify={setNotice} onOpened={() => selectTab("Productions")} />}
+        {ws.status === "ready" && view === "Projects" && <ProjectsView ws={ws} notify={setNotice} onOpened={t => selectTab(t)} />}
 
         {ws.status === "ready" && ctx && (
           <StudioContext.Provider value={ctx}>
@@ -159,7 +159,8 @@ export default function Home() {
             {view === "Video Studio" && <GenerationStudio key={`vid-${ctx.project.id}`} mode="video" />}
             {view === "Voice Studio" && <VoiceStudio key={`voice-${ctx.project.id}`} />}
             {view === "Productions" && <ProductionStudio key={`story-${ctx.project.id}`} />}
-            {view === "Settings" && <SettingsView />}
+            {view === "App settings" && <SettingsView />}
+            {view === "Project settings" && <ProjectSettingsView key={`settings-${ctx.project.id}`} />}
           </StudioContext.Provider>
         )}
 

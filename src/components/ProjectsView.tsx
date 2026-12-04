@@ -7,7 +7,7 @@ import type { Workspace } from "@/lib/client/useWorkspace";
 import { EmptyState } from "./studio";
 
 /** Project management. Works even when no project is open, so it doesn't use the studio context. */
-export function ProjectsView({ ws, notify, onOpened }: { ws: Workspace; notify: (m: string) => void; onOpened: () => void }) {
+export function ProjectsView({ ws, notify, onOpened }: { ws: Workspace; notify: (m: string) => void; onOpened: (tab: "Productions" | "Project settings") => void }) {
   const [name, setName] = useState("");
   const [logline, setLogline] = useState("");
   const [kind, setKind] = useState<ProjectKind>("channel");
@@ -22,7 +22,7 @@ export function ProjectsView({ ws, notify, onOpened }: { ws: Workspace; notify: 
     <div className="content">
       <div className="section-head"><div><span className="eyebrow">CHANNELS, SERIES AND FILMS</span><h3>Projects</h3><p>A project is a YouTube channel, a series or a film. It keeps its own productions, characters, locations and files.</p></div></div>
       <div className="projects-layout">
-        <form className="panel" onSubmit={e => { e.preventDefault(); if (!name.trim()) return; void run(async () => { await ws.createProject({ name, kind, logline }); setName(""); setLogline(""); setKind("channel"); onOpened(); }, "Project created."); }}>
+        <form className="panel" onSubmit={e => { e.preventDefault(); if (!name.trim()) return; void run(async () => { await ws.createProject({ name, kind, logline }); setName(""); setLogline(""); setKind("channel"); onOpened("Productions"); }, "Project created."); }}>
           <div className="panel-head"><h3>New project</h3></div>
           <span className="field-label">WHAT IS IT?</span>
           <div className="chip-select" role="radiogroup" aria-label="Project type">
@@ -41,9 +41,10 @@ export function ProjectsView({ ws, notify, onOpened }: { ws: Workspace; notify: 
           {ws.projects.map(p => {
             const active = ws.project?.id === p.id;
             return (
-              <button key={p.id} type="button" className={`panel project-card${active ? " active" : ""}`} disabled={busy}
+              <div key={p.id} className="project-card-wrap">
+              <button type="button" className={`panel project-card${active ? " active" : ""}`} disabled={busy}
                 title={active ? "Go to this project's productions" : "Open this project's productions"}
-                onClick={() => void run(async () => { if (!active) await ws.openProject(p.id); onOpened(); })}>
+                onClick={() => void run(async () => { if (!active) await ws.openProject(p.id); onOpened("Productions"); })}>
                 <span className="project-card-main">
                   <span className="project-card-name">{p.name}{active && <span className="badge">Open</span>}</span>
                   <span className="muted project-card-logline">{p.logline || "No logline yet."}</span>
@@ -56,9 +57,11 @@ export function ProjectsView({ ws, notify, onOpened }: { ws: Workspace; notify: 
                 </span>
                 <span className="project-card-go" aria-hidden="true">→</span>
               </button>
+              <button type="button" className="project-card-gear" disabled={busy} title={`Settings for ${p.name}`} aria-label={`Settings for ${p.name}`}
+                onClick={() => void run(async () => { if (!active) await ws.openProject(p.id); onOpened("Project settings"); })}>⚙ Settings</button>
+              </div>
             );
           })}
-          {ws.projects.length > 0 && <p className="muted small">Rename or delete a project in Settings → Project settings, after opening it.</p>}
         </div>
       </div>
     </div>

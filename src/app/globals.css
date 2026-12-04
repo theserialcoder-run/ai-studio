@@ -692,6 +692,13 @@ code { font-family: var(--font-mono); font-size: 0.9em; color: #d6d2c8; }
 .project-card-name { display: flex; align-items: center; gap: 10px; font-size: var(--fs-lg); font-weight: 600; }
 .project-card-logline { margin-bottom: 4px; }
 .project-card-go { flex-shrink: 0; color: var(--gold); font-size: var(--fs-lg); }
+.project-card-wrap { position: relative; }
+.project-card-wrap .project-card { padding-right: 130px; }
+.project-card-gear { position: absolute; top: 14px; right: 16px; padding: 4px 10px; border: 1px solid var(--line); border-radius: 6px; background: var(--panel); color: var(--teal); font: inherit; font-size: var(--fs-xs); cursor: pointer; }
+.project-card-gear:hover:not(:disabled), .project-card-gear:focus-visible { border-color: var(--teal); }
+.project-settings { display: grid; gap: 16px; max-width: 860px; }
+.project-settings .panel { margin: 0; }
+.panel.danger-panel { border-color: rgba(209, 141, 125, 0.4); }
 
 /* Dashboard */
 .stats-grid.six { grid-template-columns: repeat(6, 1fr); }

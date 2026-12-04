@@ -126,7 +126,7 @@ export function VoiceStudio() {
               <strong>{provider.caps.languages.join(" · ")}</strong>
               <span>{provider.conditioning}</span>
               <small>{provider.costNote}</small>
-              {!provider.configured && <small className="warn-text">Needs {provider.requirements.join(", ")}. <button className="text-button" onClick={() => go("Settings")}>Setup ↗</button></small>}
+              {!provider.configured && <small className="warn-text">Needs {provider.requirements.join(", ")}. <button className="text-button" onClick={() => go("App settings")}>Setup ↗</button></small>}
             </div>
           )}
           {hindiOnEnglishEngine && (

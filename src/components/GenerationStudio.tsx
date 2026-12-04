@@ -193,7 +193,7 @@ export function GenerationStudio({ mode }: { mode: Mode }) {
               <strong>{(provider.kind === "image" ? provider.caps.maxReferences : provider.caps.maxReferences + (provider.caps.imageToVideo ? 1 : 0)) > 0 ? "Reference-conditioned" : "Text-only"}</strong>
               <span>{provider.conditioning}</span>
               <small>{costLine}</small>
-              {!provider.configured && <small className="warn-text">Needs {provider.requirements.join(", ")}. <button className="text-button" onClick={() => go("Settings")}>Setup ↗</button></small>}
+              {!provider.configured && <small className="warn-text">Needs {provider.requirements.join(", ")}. <button className="text-button" onClick={() => go("App settings")}>Setup ↗</button></small>}
             </div>
           )}
 

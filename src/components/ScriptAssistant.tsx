@@ -55,7 +55,7 @@ export function ScriptAssistant({ scriptId }: { scriptId: ID }) {
   return (
     <div className="panel">
       <div className="panel-head"><div><h3>AI script assistant</h3><p className="muted">Suggestions are never applied automatically — review each one first.</p></div></div>
-      {!ready && ai.providers && <div className="setup-note"><strong>No text AI provider configured.</strong> <button className="text-button" onClick={() => go("Settings")}>Set one up ↗</button></div>}
+      {!ready && ai.providers && <div className="setup-note"><strong>No text AI provider configured.</strong> <button className="text-button" onClick={() => go("App settings")}>Set one up ↗</button></div>}
       <div className="form-grid">
         <label>TASK
           <Dropdown value={task} onChange={v => setTask(v)} options={TASKS.map(t => ({ value: t.id, label: t.label }))} />

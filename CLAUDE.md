@@ -67,7 +67,7 @@ npm start
 ```
 src/
   app/
-    page.tsx                         Shell: sidebar (project switcher, nav grouped as Studio / Library / Tools via `TAB_GROUPS`; old tab names in localStorage map through `RENAMED_TABS`), topbar (save state), banner, view routing
+    page.tsx                         Shell: sidebar (project switcher, nav grouped as Studio / Library / Tools via `TAB_GROUPS`; old tab names in localStorage map through `RENAMED_TABS`, e.g. Settings → App settings), topbar (save state), banner, view routing
     globals.css                      All styles
     api/
       projects/route.ts              GET list · POST create
@@ -101,7 +101,9 @@ src/
     NowPlaying.tsx                   Bottom-right "Now playing" card (mounted in page.tsx): every playing <video>/<audio> (capture-phase media events + a rAF-batched MutationObserver) and open YouTube/Archive preview iframes, with Show (opens collapsed <details>, scrolls, flashes) and Pause; detached `new Audio()` registers via `trackMedia`
     VoicePreview.tsx                 ▶ Preview button for a voice (Voice Studio, Story Cuts): plays the cached sample, nothing is saved to the project
     VoiceStudio.tsx                  Text-to-speech: engine/voice, speed or style, text from scenes, shot link, history
-    DashboardView.tsx, ProjectsView.tsx, SettingsView.tsx (incl. AI providers panel)
+    DashboardView.tsx, ProjectsView.tsx (cards open the project's Productions; "⚙ Settings" on a card opens Project settings)
+    ProjectSettingsView.tsx          Project settings (not in the sidebar): name, type, description, style brief, export JSON, delete (type the name to confirm)
+    SettingsView.tsx                 "App settings" tab (sidebar): AI providers + ComfyUI/GPU, shared by all projects
     Dropdown.tsx                     Styled <select> replacement (combobox + listbox, keyboard support)
   lib/
     types.ts                         Domain types
