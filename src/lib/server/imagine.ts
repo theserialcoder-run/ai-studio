@@ -86,6 +86,7 @@ export async function imagineLines(projectId: string, cut: StoryCut, lineIds: st
   await fs.mkdir(tmpDir, { recursive: true });
   await fs.mkdir(framesDir, { recursive: true });
   let stopped = "";
+  const refused: number[] = [];
   try {
     for (const [i, line] of targets.entries()) {
       throwIfAborted(signal);
@@ -96,8 +97,16 @@ export async function imagineLines(projectId: string, cut: StoryCut, lineIds: st
         out = await provider.generate({ prompt: `${prompt}\n\nStyle: ${style}`, negativePrompt: "", settings: { aspectRatio, ...(size ? { size } : {}), count: 1 }, references: [], source: null }, progress);
       } catch (e) {
         if (signal?.aborted) throw e;
+        // A safety filter refusing one prompt (Cloudflare flags harmless lines such as "regret being born")
+        // only skips that line; quota and other errors stop the job.
+        const msg = e instanceof Error ? e.message : String(e);
+        if (/nsfw|safety|flagged|content polic|blocked/i.test(msg) && !/quota|limit|429/i.test(msg)) {
+          refused.push(i + 1);
+          progress(`Picture ${i + 1} of ${targets.length} was refused by ${info.label}'s safety filter; skipping that line.`);
+          continue;
+        }
         if (!result.lines.length) throw e;
-        stopped = ` Stopped after ${result.lines.length} of ${targets.length} pictures: ${e instanceof Error ? e.message : String(e)}`;
+        stopped =` Stopped after ${result.lines.length} of ${targets.length} pictures: ${e instanceof Error ? e.message : String(e)}`;
         break;
       }
       const img = out.images[0];
@@ -133,6 +142,8 @@ export async function imagineLines(projectId: string, cut: StoryCut, lineIds: st
   }
   result.notes = `Made ${result.lines.length} AI picture${result.lines.length === 1 ? "" : "s"} with ${info.label} (prompts by ${promptsBy}${character ? "; one recurring person" : ""}).`
     + " The old scene stays as an alternative; run “Check clips with AI” to compare them. Pictures can still show the person differently from line to line: consistency is improved, not guaranteed."
+    + (refused.length ? ` The safety filter refused picture${refused.length === 1 ? "" : "s"} ${refused.join(", ")} (of this run's lines); try those lines again or pick a clip.` : "")
     + stopped;
+  if (!result.lines.length && refused.length) throw new ProviderError(`${info.label}'s safety filter refused every picture. Try again (the prompts change each time) or pick clips instead.`, 400);
   return result;
 }
