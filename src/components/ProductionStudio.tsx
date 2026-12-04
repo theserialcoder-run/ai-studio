@@ -84,7 +84,7 @@ export function ProductionStudio() {
   const [drawer, setDrawer] = useState(false);
   const [moreOpen, setMoreOpen] = useState(false);
   // The Ask AI panel beside the steps: open unless the creator closed it (remembered on this computer).
-  const [askOpen, setAskOpen] = useState(() => { try { return localStorage.getItem(ASK_AI_KEY) !== "closed"; } catch { return true; } });
+  const [askOpen, setAskOpen] = useState(() => { try { return localStorage.getItem(ASK_AI_KEY) === "open"; } catch { return false; } });
   const [busy, setBusy] = useState("");
   const [sensitivity, setSensitivity] = useState(0.3);
   const [overwriteDescriptions, setOverwriteDescriptions] = useState(false);
@@ -1519,7 +1519,6 @@ export function ProductionStudio() {
             </button>
           ))}
         </nav>
-        <div className={`production-body ${askOpen ? "with-ai" : "ai-closed"}`}>
         <section className="panel step-panel" aria-labelledby="production-step-title">
           <div className="step-head">
             <span className="eyebrow">{stepIndex === 0 ? "ONCE PER PROJECT" : `STEP ${stepIndex} OF ${PRODUCTION_STEPS.length - 1}`}</span>
@@ -1538,11 +1537,10 @@ export function ProductionStudio() {
             onApply={applyAsk} onClose={() => toggleAsk(false)} />
         )}
         {!askOpen && (
-          <button type="button" className="ask-ai-rail" onClick={() => toggleAsk(true)} title="Open Ask AI" aria-label="Open Ask AI">
-            <span aria-hidden="true">✳</span><span className="ask-ai-rail-label">Ask AI</span>
+          <button type="button" className="ask-ai-tab" onClick={() => toggleAsk(true)} title="Open Ask AI" aria-label="Open Ask AI">
+            <span aria-hidden="true">✳</span><span className="ask-ai-tab-label">Ask AI</span>
           </button>
         )}
-        </div>
       </> : renderFromFootage()}
 
       {drawer && <div className="drawer-backdrop" aria-hidden="true" onClick={() => setDrawer(false)} />}
