@@ -180,7 +180,7 @@ export function dataRoot() {
 }
 
 /* ------------------------------------------------------- side documents */
-type SideFile = "generations" | "conversations" | "storycuts";
+type SideFile = "generations" | "conversations" | "storycuts" | "production-chats";
 // Small JSON files next to project.json that the server owns (the client never
 // PUTs them), so they don't conflict with the client's revision-checked saves.
 

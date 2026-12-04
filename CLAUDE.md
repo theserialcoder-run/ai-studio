@@ -24,7 +24,7 @@ See `docs/PROVIDERS.md` for setup, costs and per-integration status.
 - Never start a paid GPU or paid job without an explicit user action, with the price shown. GPU features must include idle auto-stop and respect the budget cap.
 - Paid per-call APIs (Gemini image/Omni, fal.ai) stay as optional fallbacks, not the default path.
 
-**Workflow (Dec 2026):** a project is a **channel, series or film** (`project.kind`, wording only). Each video is a **Production** (stored as a story cut; the tab used to be "Story Cuts"), made in film order with a step bar: **Brief → Script → Plan → Voice → Visuals → Sound → Edit → Review → Publish** (`src/lib/production.ts`). Brief, the AI scene plan, director's review and the publish kit are the next steps. Footage priority: Pexels (only with an existing key: new keys are paused) → Pixabay → Envato (manual download + import only; its terms forbid bots) → AI visuals. **YouTube clips are not part of the main workflow** (kept under "Other sources").
+**Workflow (Dec 2026):** a project is a **channel, series or film** (`project.kind`, wording only). Each video is a **Production** (stored as a story cut; the tab used to be "Story Cuts"), made in film order with a step bar: **Brief → Script → Plan → Voice → Visuals → Sound → Edit → Review → Publish** (`src/lib/production.ts`). Each production has an **Ask AI** panel (`ProductionAi.tsx`) that knows the step and suggests new text for the fields that step owns (`STEP_AI` in `production.ts`: Brief → style brief + description, Script → script + title, Plan/Sound/Edit → edit direction, Publish → title; other steps advise only). The Brief step edits the project's description (`logline`) and style brief (`style`). The structured AI scene plan, director's review and the publish kit are next. Footage priority: Pexels (only with an existing key: new keys are paused) → Pixabay → Envato (manual download + import only; its terms forbid bots) → AI visuals. **YouTube clips are not part of the main workflow** (kept under "Other sources").
 
 Other docs: `docs/PROGRESS.md` (feature status; update it after meaningful changes) and `docs/ARCHITECTURE.md` (continuity design).
 
@@ -84,6 +84,7 @@ src/
       library/search/                POST {query, youtube?, archive?, ccOnly?} → {results, errors} (search only)
       library/downloads/             GET {downloads (+live progress), ytdlp status} (?check=1 re-checks) · POST {action: start|cancel|retry|install-ytdlp}
       projects/[id]/storycuts/kdenlive/ POST {jobId} → opens that export in Kdenlive
+      projects/[id]/storycuts/ask/   GET ?cutId → {messages} · POST {cutId, step, message} → {messages, provider} (Ask AI; nothing applied server-side) · DELETE ?cutId
       projects/[id]/storycuts/footage/ POST {cutId, notes?} → {searches, links, by} (AI search plan)
       projects/[id]/library/         POST {action: import, videoIds} → assets (hard links) · {action: save, assetIds, collectionId?} → links
   components/
@@ -95,6 +96,7 @@ src/
     GenerationStudio.tsx             Image/Video Studio: provider, shot/refs, source/start frame, settings, jobs
     VideoLibrary.tsx                 Footage tab (the shared Video Library: collections, tags, licence, upload with progress) + LibraryPickButton (used by Productions)
     FootageFinder.tsx                Find footage online (Story Cuts script mode): AI searches → YouTube/Archive results → downloads; DownloadList, YtdlpSetup, LinkDownloader, useDownloadImports
+    ProductionAi.tsx                 Ask AI panel beside a production's steps (one conversation per production, step-aware; suggested field texts with Apply + Undo; confirms before replacing text)
     ProductionStudio.tsx             Productions tab: list of productions (cards, "New video" with start-from-script/footage) → one production with the step bar (one step per screen, Back/Next, Activity drawer; open production + step remembered per project in localStorage). Start-from-footage (mode `story`) keeps the single-page footage → scenes → AI story flow
     NowPlaying.tsx                   Bottom-right "Now playing" card (mounted in page.tsx): every playing <video>/<audio> (capture-phase media events + a rAF-batched MutationObserver) and open YouTube/Archive preview iframes, with Show (opens collapsed <details>, scrolls, flashes) and Pause; detached `new Audio()` registers via `trackMedia`
     VoicePreview.tsx                 ▶ Preview button for a voice (Voice Studio, Story Cuts): plays the cached sample, nothing is saved to the project
@@ -107,7 +109,7 @@ src/
     continuity.ts                    PURE: ContinuityBundle + prompt text for a shot / manual selection
     library.ts                       PURE: Video Library types (LibraryVideo, scans, collections), LICENSES, helpers
     storyCut.ts                      PURE: story styles, word budget (2.4 words/s × speed), StoryJob types
-    production.ts                    PURE: project kinds + wording (`productionNoun`), default/legacy edit direction, `PRODUCTION_STEPS`, `stepStates` (from saved data only) and `currentStep`
+    production.ts                    PURE: Ask AI types (`AskField`, `ASK_FIELDS`, `AskMessage`, `STEP_AI`), project kinds + wording (`productionNoun`), default/legacy edit direction, `PRODUCTION_STEPS`, `stepStates` (from saved data only) and `currentStep`
     audioMatch.ts                    PURE: AI edit audio matching rules (music vs SFX by length/tags, name keywords, CLAP score centred on a baseline prompt bank, calibrated thresholds, cue assignment). No imports, so `node src/lib/audioMatch.ts`-style checks work
     proposals.ts                     PURE: Proposal types, normalizeProposal(s), applyProposal, chat-block parsing
     ai/types.ts                      Shared AI types (caps, provider info, GenerationRequest/Record, Conversation)
@@ -123,6 +125,7 @@ src/
     server/ai/image.ts               Cloudflare FLUX.2 klein/dev, FLUX.1 schnell, Gemini image (Interactions API)
     server/ai/comfyui.ts             ComfyUI on your GPU: Z-Image Turbo + Qwen-Image-Edit workflows, /object_info model check, upload/queue/history/view, status check
     server/media.ts                  ffmpeg/ffprobe via spawn (no shell): probe, scene detection, keyframes, 1080p render + concat
+    server/productionAi.ts           Ask AI: production context (project brief, script, edit direction, lines with clip kind + fit, audio names), step-aware system prompt (what the AI editor can do, never rewrite narration unless asked), JSON {reply, changes[]} limited to `STEP_AI[step].fields`; conversations in production-chats.json
     server/storycut.ts               Story Cut jobs (detect/describe/render, one at a time), writeStory, keyframe paths
     server/library.ts                Video Library storage: streamed upload, probe + thumbnail, hard-link import/save, collections, scene-scan cache (cachedScan/storeScan/storeDescriptions)
     server/kdenlive.ts               Kdenlive export: buildKdenlive (MLT XML in Kdenlive's 1.04 format, which Kdenlive upgrades on open; no `kdenlive:projectTractor` on the last tractor or the timeline loads empty; every bin clip and its timeline copies share a `kdenlive:control_uuid`, which current Kdenlive uses to link them; tracks A1 film sound + volume effect, A2 voice, V1 clips; guides per line), buildSrt, openInKdenlive (KDENLIVE_CMD → kdenlive → flatpak org.kde.kdenlive, detached)
@@ -151,6 +154,7 @@ data/projects/<id>/files/<assetId>.<ext> uploaded and generated files
 data/projects/<id>/generations.json      generation job records (server-owned)
 data/projects/<id>/conversations.json    AI conversations (server-owned)
 data/projects/<id>/storycuts.json        Story Cut job records (server-owned)
+data/projects/<id>/production-chats.json Ask AI conversations per production (server-owned; deleted productions are dropped on the next write)
 data/projects/<id>/cache/                keyframes/thumbnails, cached voice lines, downloads and render temp (derived; safe to delete)
 data/library/library.json                Video Library: videos + collections + cached scene scans (server-owned, locked writes)
 data/library/files/<id>.<ext>            library videos (projects use them through hard links)

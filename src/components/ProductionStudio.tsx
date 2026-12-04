@@ -12,9 +12,10 @@ import type { ID, StoryCut, StoryCutLine, StoryCutSegment } from "@/lib/types";
 import { Dropdown } from "./Dropdown";
 import { AssetPicker, EmptyState, Modal, UploadButton, useStudio } from "./studio";
 import { LibraryPickButton } from "./VideoLibrary";
+import { ProductionAi } from "./ProductionAi";
 import { VoicePreview } from "./VoicePreview";
 import { FootageFinder, useDownloadImports } from "./FootageFinder";
-import { DEFAULT_EDIT_PROMPT, PRODUCTION_STEPS, currentStep, linesWithClip, productionNoun, stepStates, type ProductionStepId } from "@/lib/production";
+import { DEFAULT_EDIT_PROMPT, PRODUCTION_STEPS, currentStep, linesWithClip, productionNoun, stepStates, type AskField, type ProductionStepId } from "@/lib/production";
 import { useDownloads } from "@/lib/client/library";
 
 const SENSITIVITY = [
@@ -63,6 +64,7 @@ function scrollToTop() {
   document.querySelector(".main-area")?.scrollTo({ top: 0 });
   window.scrollTo({ top: 0 });
 }
+const ASK_AI_KEY = "wonderboy.askAi";
 const NUDGE = 0.5; // seconds per "earlier / later" click
 
 export function ProductionStudio() {
@@ -81,6 +83,8 @@ export function ProductionStudio() {
   const [newFrom, setNewFrom] = useState<"script" | "footage">("script");
   const [drawer, setDrawer] = useState(false);
   const [moreOpen, setMoreOpen] = useState(false);
+  // The Ask AI panel beside the steps: open unless the creator closed it (remembered on this computer).
+  const [askOpen, setAskOpen] = useState(() => { try { return localStorage.getItem(ASK_AI_KEY) !== "closed"; } catch { return true; } });
   const [busy, setBusy] = useState("");
   const [sensitivity, setSensitivity] = useState(0.3);
   const [overwriteDescriptions, setOverwriteDescriptions] = useState(false);
@@ -160,6 +164,11 @@ export function ProductionStudio() {
     window.addEventListener("keydown", onKey);
     return () => window.removeEventListener("keydown", onKey);
   }, [drawer, moreOpen]);
+
+  function toggleAsk(open: boolean) {
+    setAskOpen(open);
+    try { localStorage.setItem(ASK_AI_KEY, open ? "open" : "closed"); } catch { /* local storage may be unavailable */ }
+  }
 
   function pushPlace(id: ID | null, at: ProductionStepId) {
     window.history.pushState({ tab: "Productions", production: id, step: at }, "");
@@ -987,17 +996,26 @@ export function ProductionStudio() {
 
   /* -- steps ------------------------------------------------------------- */
 
+  /** Applies (or undoes) a suggestion from the Ask AI panel. */
+  function applyAsk(field: AskField, value: string) {
+    if (field === "logline") ws.mutate(d => { d.logline = value; }, "Applied the AI's project description");
+    else if (field === "style") ws.mutate(d => { d.style = value; }, "Applied the AI's style brief");
+    else editCut(c => { c[field] = value; }, field === "script" ? "Applied the AI's script" : field === "title" ? "Applied the AI's title" : "Applied the AI's edit direction");
+  }
+
   const renderBriefStep = () => (
     <div className="stack">
-      <p>The brief describes what every {noun.one} of <b>{project.name}</b> shares: the look, the kind of music and sound, the on-screen text style and the recurring characters. You write it once; every new {noun.one} starts from it.</p>
-      <div className="setup-note">
-        <strong>Coming in the next update.</strong>
-        <p>Until then, the project&apos;s style lives in Settings, recurring characters in Characters, and each {noun.one}&apos;s edit direction in the Plan step.</p>
-      </div>
-      <div className="button-row">
-        <button className="button secondary" onClick={() => go("Settings")}>Project style in Settings ↗</button>
-        <button className="button secondary" onClick={() => go("Characters")}>Characters ↗</button>
-      </div>
+      <p className="muted small">What every {noun.one} of <b>{project.name}</b> shares. Written once for the whole project: the AI reads it in every step (and Ask AI can write it for you).</p>
+      <label>ONE-LINE DESCRIPTION
+        <input className="field" maxLength={500} value={project.logline} placeholder="e.g. Sarcastic, warm comedy videos about the everyday glitches of an anxious brain"
+          onChange={e => ws.mutate(d => { d.logline = e.target.value; }, "Edited the project description")} />
+      </label>
+      <label>STYLE BRIEF
+        <textarea className="field plan-box" rows={14} maxLength={4000} value={project.style}
+          placeholder={"LOOK: warm vintage film colours, soft grain…\nTONE: cinematic comedy, sarcastic but kind…\nMUSIC: playful lo-fi for jokes, calm piano for the ending…\nTEXT: short punchy words that pop in…\nCHARACTERS: an animated brain detective who appears in every video…"}
+          onChange={e => ws.mutate(d => { d.style = e.target.value; }, "Edited the style brief")} />
+      </label>
+      <small className="muted">{project.style.length.toLocaleString()} / 4,000 characters · also used in image prompts. Recurring characters with pictures live in <button className="text-button" onClick={() => go("Characters")}>Characters ↗</button></small>
     </div>
   );
 
@@ -1008,9 +1026,7 @@ export function ProductionStudio() {
       <small className="muted">{countWords(cut.script)} words · about {formatTime(countWords(cut.script) / (2.4 * cut.voice.speed))} of narration at {cut.voice.speed.toFixed(2)}× speed</small>
       {stockMode && <p className="muted small">Optional: put the clips or pictures you want in brackets, e.g. <code>(Clips: man spills coffee on shirt, bus driving away)</code> or <code>(Images: empty wallet)</code>. Movie and TV references are turned into similar generic shots, because stock sites don&apos;t have them.</p>}
       {cut.lines.length > 0 && <p className="muted small">Your script is already split into {cut.lines.length} lines (in Visuals). Changes here are used the next time you find clips; edit single lines in Visuals.</p>}
-      <div className="button-row">
-        <button className="button secondary" onClick={() => go("AI Companion")}>Ask the AI Companion for ideas or a draft ↗</button>
-      </div>
+      {!askOpen && <div className="button-row"><button className="button secondary" onClick={() => toggleAsk(true)}>✳ Ask AI for ideas or a draft</button></div>}
     </div>
   );
 
@@ -1026,7 +1042,7 @@ export function ProductionStudio() {
           onClick={() => { if (!cut.editPrompt.trim() || confirm("Replace your edit direction with the default one?")) editCut(c => { c.editPrompt = DEFAULT_EDIT_PROMPT; }, "Reset the edit direction"); }}>Reset to the default direction</button>
         <small className="muted">{cut.editPrompt.length.toLocaleString()} / 12,000 characters</small>
       </div>
-      <p className="muted small">Next update: the AI turns your script and the brief into a scene-by-scene plan (visual idea, footage to search, camera, text, music, sound effects and the reason for each choice) that you review here before anything is downloaded.</p>
+      {!askOpen && <div className="button-row"><button className="button secondary" onClick={() => toggleAsk(true)}>✳ Ask AI to write or improve the direction</button></div>}
     </div>
   );
 
@@ -1395,6 +1411,7 @@ export function ProductionStudio() {
         <button className="button secondary" onClick={closeProduction}>← All {noun.many}</button>
         <input className="field production-title" aria-label="Title" value={cut.title} onChange={e => editCut(c => { c.title = e.target.value; }, `Renamed a ${noun.one}`)} />
         {toolsPill}
+        {lineMode && <button className={`button secondary${askOpen ? " is-on" : ""}`} aria-pressed={askOpen} onClick={() => toggleAsk(!askOpen)}>✳ Ask AI</button>}
         <button className={`button secondary${runningCount ? " is-running" : ""}`} aria-expanded={drawer} onClick={() => setDrawer(d => !d)}>
           Activity{runningCount ? ` · ${runningCount} running` : ""}
         </button>
@@ -1421,6 +1438,7 @@ export function ProductionStudio() {
             </button>
           ))}
         </nav>
+        <div className={`production-body${askOpen ? " with-ai" : ""}`}>
         <section className="panel step-panel" aria-labelledby="production-step-title">
           <div className="step-head">
             <span className="eyebrow">{stepIndex === 0 ? "ONCE PER PROJECT" : `STEP ${stepIndex} OF ${PRODUCTION_STEPS.length - 1}`}</span>
@@ -1433,6 +1451,12 @@ export function ProductionStudio() {
             {nextStep && <button className="button primary" onClick={() => goStep(nextStep.id)}>Next: {nextStep.label} →</button>}
           </div>
         </section>
+        {askOpen && (
+          <ProductionAi projectId={project.id} cutId={cut.id} step={step} llmReady={!ai.providers || !!ai.providers.activeLlm}
+            values={{ title: cut.title, script: cut.script, editPrompt: cut.editPrompt, logline: project.logline, style: project.style }}
+            onApply={applyAsk} onClose={() => toggleAsk(false)} />
+        )}
+        </div>
       </> : renderFromFootage()}
 
       {drawer && <div className="drawer-backdrop" aria-hidden="true" onClick={() => setDrawer(false)} />}

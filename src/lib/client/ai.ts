@@ -1,6 +1,7 @@
 // Browser-side helpers for the AI routes.
 import { fileUrl } from "../projectModel";
 import type { Proposal } from "../proposals";
+import type { AskMessage, ProductionStepId } from "../production";
 import type { StoryDraft, StoryJob, StoryJobView } from "../storyCut";
 import type { Asset, ID, StockOption, StoryCutLine, StoryCutSegment } from "../types";
 import type { ComfyStatus, Conversation, GenerationRecord, GenerationRequest, ProvidersResponse, ReferenceInput } from "../ai/types";
@@ -37,6 +38,10 @@ export const aiApi = {
     call<{ asset: Asset; segment: StoryCutSegment }>(`/api/projects/${pid}/storycuts/stock`, post({ action: "swap", cutId, lineId, optionId })),
   stockSearch: (pid: ID, cutId: ID, lineId: ID, query: string, kind: "video" | "photo") =>
     call<{ options: StockOption[]; query: string }>(`/api/projects/${pid}/storycuts/stock`, post({ action: "search", cutId, lineId, query, kind })),
+  askHistory: (pid: ID, cutId: ID) => call<{ messages: AskMessage[] }>(`/api/projects/${pid}/storycuts/ask?cutId=${encodeURIComponent(cutId)}`).then(d => d.messages),
+  ask: (pid: ID, body: { cutId: ID; step: ProductionStepId; message: string }, signal?: AbortSignal) =>
+    call<{ messages: AskMessage[]; provider: string }>(`/api/projects/${pid}/storycuts/ask`, { ...post(body), signal }),
+  askClear: (pid: ID, cutId: ID) => call<{ ok: true }>(`/api/projects/${pid}/storycuts/ask?cutId=${encodeURIComponent(cutId)}`, { method: "DELETE" }),
   openKdenlive: (pid: ID, jobId: ID) => call<{ ok: true }>(`/api/projects/${pid}/storycuts/kdenlive`, post({ jobId })),
   comfyStatus: (check: boolean) => call<ComfyStatus>(`/api/comfyui${check ? "?check=1" : ""}`),
   saveComfy: (body: { url: string; authHeader?: string; clearAuth?: boolean }) => call<ComfyStatus>("/api/comfyui", post(body, "PUT")),
