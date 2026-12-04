@@ -346,6 +346,15 @@ export async function fitImage(input: string, output: string, width: number, hei
   if (r.code !== 0) throw ffError("Preparing the image", r.stderrTail);
 }
 
+/** Writes `input` as a JPEG no larger than `maxSide` on its longest side (aspect kept): reference images for image models. */
+export async function shrinkImage(input: string, output: string, maxSide: number, signal?: AbortSignal): Promise<void> {
+  await requireTools();
+  const r = await run(ffmpegBin(), ["-hide_banner", "-loglevel", "error", "-y", "-i", input,
+    "-vf", `scale='min(${maxSide},iw)':'min(${maxSide},ih)':force_original_aspect_ratio=decrease:flags=lanczos,setsar=1`,
+    "-frames:v", "1", "-q:v", "3", output], { timeoutMs: 60_000, signal });
+  if (r.code !== 0) throw ffError("Preparing a reference image", r.stderrTail);
+}
+
 /** Cuts a w×h rectangle at x,y out of an image (e.g. one thumbnail of a YouTube storyboard sheet) into a JPEG. */
 export async function cropImage(input: string, x: number, y: number, w: number, h: number, output: string, signal?: AbortSignal): Promise<void> {
   await requireTools();

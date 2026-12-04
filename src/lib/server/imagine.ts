@@ -6,10 +6,12 @@ import { promises as fs } from "node:fs";
 import path from "node:path";
 import { DEFAULT_IMAGE_STYLE, STORY_IMAGE_PROVIDERS } from "../storyCut";
 import type { Asset, StoryCut, StoryCutLine, StoryCutSegment } from "../types";
+import type { ReferenceInput } from "../ai/types";
 import { ProviderError, throwIfAborted } from "./ai/http";
 import { imageProvider } from "./ai/image";
 import { activeLlm, chat } from "./ai/llm";
-import { fitImage } from "./media";
+import { findFile, readProject } from "./storage";
+import { fitImage, shrinkImage } from "./media";
 import { secondsFor } from "./stock";
 import { projectCacheDir, saveGeneratedFileFromPath } from "./storage";
 
@@ -37,7 +39,7 @@ function parseJsonObject(text: string): Record<string, unknown> {
 /** Throws a clear error if `providerId` can't be used for story pictures. */
 export function requireStoryImageProvider(providerId: string) {
   const allowed = STORY_IMAGE_PROVIDERS.find(p => p.id === providerId);
-  if (!allowed) throw new ProviderError("Choose an image model that allows commercial use (Z-Image on your GPU, FLUX.1 schnell on Cloudflare, or Gemini).", 400);
+  if (!allowed) throw new ProviderError("Choose an image model that allows commercial use (FLUX.2 klein 4B or FLUX.1 schnell on Cloudflare, Z-Image on your GPU, or Gemini).", 400);
   const provider = imageProvider(providerId);
   if (!provider) throw new ProviderError("That image model isn't available.", 400);
   const info = provider.info();
@@ -57,18 +59,31 @@ export async function imagineLines(projectId: string, cut: StoryCut, lineIds: st
   if (!targets.length) return result;
   const style = styleText.trim().slice(0, 500) || DEFAULT_IMAGE_STYLE;
 
-  // 1. Picture prompts, written for all lines at once so they share one person and one look.
+  const project = await readProject(projectId);
+  const person = project.characters.find(c => c.id === cut.characterId) ?? null;
+  const sceneOf = new Map(cut.visualScenes.flatMap(s => s.lineIds.map(id => [id, s] as const)));
+  const planned = targets.every(l => l.shot?.trim() && sceneOf.has(l.id));
+
+  // 1. Picture prompts. With a scene plan they come from it (no AI call): the line's shot, its scene's place and
+  // outfit, and the main character's look. Otherwise the AI writes them for all lines at once (one person, one look).
   const prompts = new Map<string, string>(targets.map(l => [l.id, l.text.trim()]));
-  let character = "";
+  let character = person ? [person.appearance, person.clothing && `default clothing: ${person.clothing}`].filter(Boolean).join("; ") : "";
   let promptsBy = "the line text (no AI)";
-  if (activeLlm()) {
+  if (planned) {
+    for (const l of targets) {
+      const scene = sceneOf.get(l.id)!;
+      const who = `The main character: ${person?.appearance.trim() || "an ordinary young adult"}${scene.outfit ? `, wearing ${scene.outfit}` : ""}.`;
+      prompts.set(l.id, `${l.shot!.trim()}\nPlace: ${scene.place || scene.title}.\n${who}`.slice(0, 1500));
+    }
+    promptsBy = "the scene plan";
+  } else if (activeLlm()) {
     progress(`Designing pictures for ${targets.length} line${targets.length === 1 ? "" : "s"}…`);
     const r = await chat({
       system: PROMPT_SYSTEM, json: true, maxTokens: 4096, onRetry: progress, signal, judge: true,
-      messages: [{ role: "user", content: `SCRIPT:\n${cut.script.trim().slice(0, 15000)}\n\nPICTURE STYLE: ${style}\n\nLINES THAT NEED A PICTURE:\n${targets.map((l, i) => `${i + 1}. ${l.text.trim()}`).join("\n")}` }],
+      messages: [{ role: "user", content: `SCRIPT:\n${cut.script.trim().slice(0, 15000)}\n\nPICTURE STYLE: ${style}${person ? `\n\nTHE RECURRING PERSON (use this as "character"): ${character || person.name}` : ""}\n\nLINES THAT NEED A PICTURE:\n${targets.map((l, i) => `${i + 1}. ${l.text.trim()}`).join("\n")}` }],
     });
     const data = parseJsonObject(r.text);
-    character = typeof data.character === "string" ? data.character.trim().slice(0, 300) : "";
+    if (!person) character = typeof data.character === "string" ? data.character.trim().slice(0, 300) : "";
     for (const row of Array.isArray(data.lines) ? data.lines as { line?: unknown; prompt?: unknown }[] : []) {
       const target = targets[Number(row.line) - 1];
       const p = typeof row.prompt === "string" ? row.prompt.replace(/\s+/g, " ").trim().slice(0, 1200) : "";
@@ -87,6 +102,27 @@ export async function imagineLines(projectId: string, cut: StoryCut, lineIds: st
   await fs.mkdir(framesDir, { recursive: true });
   let stopped = "";
   const refused: number[] = [];
+
+  // The main character's reference photos (primary first), shrunk for the model, sent with every picture.
+  const references: ReferenceInput[] = [];
+  if (person && caps.maxReferences > 0) {
+    const ids = [...new Set([person.primaryAssetId, ...person.referenceAssetIds].filter((x): x is string => !!x))].slice(0, Math.min(3, caps.maxReferences));
+    for (const [k, assetId] of ids.entries()) {
+      const file = await findFile(projectId, assetId);
+      if (!file || !file.mimeType.startsWith("image/")) continue;
+      const small = path.join(tmpDir, `ref-${k}.jpg`);
+      await shrinkImage(file.filePath, small, caps.referenceMaxSide || 1024, signal);
+      references.push({ assetId, role: "character", label: `${person.name}, the main character (same face, hair and body)`, mimeType: "image/jpeg", data: (await fs.readFile(small)).toString("base64") });
+    }
+  }
+  /** One seed per scene keeps its pictures alike (where the model takes a seed). */
+  const seedFor = (lineId: string) => {
+    if (!caps.seed) return undefined;
+    const key = sceneOf.get(lineId)?.id ?? cut.id;
+    let h = 0;
+    for (const ch of key) h = (h * 31 + ch.charCodeAt(0)) >>> 0;
+    return h % 2_000_000_000;
+  };
   try {
     for (const [i, line] of targets.entries()) {
       throwIfAborted(signal);
@@ -94,7 +130,7 @@ export async function imagineLines(projectId: string, cut: StoryCut, lineIds: st
       progress(`Picture ${i + 1} of ${targets.length} with ${info.label}…`);
       let out;
       try {
-        out = await provider.generate({ prompt: `${prompt}\n\nStyle: ${style}`, negativePrompt: "", settings: { aspectRatio, ...(size ? { size } : {}), count: 1 }, references: [], source: null }, progress);
+        out = await provider.generate({ prompt: `${prompt}\n\nStyle: ${style}`, negativePrompt: "", settings: { aspectRatio, ...(size ? { size } : {}), count: 1, ...(seedFor(line.id) !== undefined ? { seed: seedFor(line.id) } : {}) }, references, source: null }, progress);
       } catch (e) {
         if (signal?.aborted) throw e;
         // A safety filter refusing one prompt (Cloudflare flags harmless lines such as "regret being born")
@@ -140,7 +176,7 @@ export async function imagineLines(projectId: string, cut: StoryCut, lineIds: st
   } finally {
     await fs.rm(tmpDir, { recursive: true, force: true }).catch(() => {});
   }
-  result.notes = `Made ${result.lines.length} AI picture${result.lines.length === 1 ? "" : "s"} with ${info.label} (prompts by ${promptsBy}${character ? "; one recurring person" : ""}).`
+  result.notes = `Made ${result.lines.length} AI picture${result.lines.length === 1 ? "" : "s"} with ${info.label} (prompts by ${promptsBy}${character ? "; one recurring person" : ""}${references.length ? `; ${references.length} reference photo${references.length === 1 ? "" : "s"} of ${person!.name}` : person && !caps.maxReferences ? `; this model can't use ${person.name}'s reference photos, only the description` : ""}).`
     + " The old scene stays as an alternative; run “Check clips with AI” to compare them. Pictures can still show the person differently from line to line: consistency is improved, not guaranteed."
     + (refused.length ? ` The safety filter refused picture${refused.length === 1 ? "" : "s"} ${refused.join(", ")} (of this run's lines); try those lines again or pick a clip.` : "")
     + stopped;

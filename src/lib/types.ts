@@ -176,6 +176,19 @@ export interface StoryCutLine {
   fitNote?: string; // script mode: the judge's reason, "line: … · clip: …" (absent for older checks)
   query: string; // stock mode: what to search for
   stock: StockOption[]; // stock mode: found clips, best first
+  /** Scene plan: what this line's picture shows (framing, action, expression), written by the AI, editable. */
+  shot?: string;
+  /** Scene plan: draw an AI picture, or look for a stock clip (real, concrete things stock sites have). */
+  visual?: "picture" | "stock";
+}
+
+/** Scene plan: neighbouring lines that share one place and one outfit, so their pictures stay consistent. */
+export interface VisualScene {
+  id: ID;
+  title: string;
+  place: string; // the setting, kept the same for every line in the scene
+  outfit: string; // what the main character wears in this scene
+  lineIds: ID[]; // in script order; every line belongs to exactly one scene
 }
 
 export interface StoryCastMember {
@@ -206,6 +219,10 @@ export interface StoryCut {
   segments: StoryCutSegment[]; // array order = edit order
   /** The edit direction the AI editor follows (music, sound effects, look, text). Saved with the production. */
   editPrompt: string;
+  /** The recurring person in this production's AI pictures (a Character; their reference images keep the face). */
+  characterId: ID | null;
+  /** Scene plan for the pictures (empty until planned). */
+  visualScenes: VisualScene[];
   outputAssetIds: ID[]; // rendered videos, newest last
   createdAt: string;
   updatedAt: string;

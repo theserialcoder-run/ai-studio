@@ -73,7 +73,7 @@ export function makeStoryCut(partial: Partial<StoryCut> = {}): StoryCut {
   const t = nowIso();
   return {
     id: newId(), title: "Untitled story", mode: "script", onlineSource: "pixabay", script: "", footageNotes: "", cast: [], lines: [], sources: [], style: "life-lesson", instructions: "",
-    voice: { providerId: "kokoro", voice: "af_heart", speed: 1 }, filmVolume: 0.15, mix: true, segments: [], editPrompt: DEFAULT_EDIT_PROMPT, outputAssetIds: [],
+    voice: { providerId: "kokoro", voice: "af_heart", speed: 1 }, filmVolume: 0.15, mix: true, segments: [], editPrompt: DEFAULT_EDIT_PROMPT, characterId: null, visualScenes: [], outputAssetIds: [],
     createdAt: t, updatedAt: t, ...partial,
   };
 }
@@ -265,6 +265,8 @@ export function normalizeProject(raw: unknown): Project {
           thumb: str(o.thumb), duration: Math.max(0, num(o.duration, 0)), width: Math.max(0, num(o.width, 0)), height: Math.max(0, num(o.height, 0)),
           pageUrl: httpsUrl(o.pageUrl), author: str(o.author).slice(0, 120), authorUrl: httpsUrl(o.authorUrl), fileUrl: httpsUrl(o.fileUrl), query: str(o.query).slice(0, 200),
         })).filter(o => o.id && /^[A-Za-z0-9_-]{1,80}\.jpg$/.test(o.thumb)).slice(0, 8),
+        ...(str(l.shot) ? { shot: str(l.shot).slice(0, 800) } : {}),
+        ...(l.visual === "picture" || l.visual === "stock" ? { visual: l.visual } : {}),
       })),
       sources: arr(c.sources).filter(s => assetIds.has(str(s.assetId))).map(s => ({ assetId: str(s.assetId), start: numOrNull(s.start), end: numOrNull(s.end) })),
       style: str(c.style, "life-lesson"), instructions: str(c.instructions),
@@ -281,6 +283,15 @@ export function normalizeProject(raw: unknown): Project {
       }),
       // Saved since Dec 2026; before that the direction lived only in the page (older cuts with lines used this one).
       editPrompt: typeof c.editPrompt === "string" ? c.editPrompt.slice(0, 12000) : arr(c.lines).length ? LEGACY_EDIT_PROMPT : DEFAULT_EDIT_PROMPT,
+      characterId: p.characters.some(ch => ch.id === c.characterId) ? str(c.characterId) : null,
+      visualScenes: (() => {
+        const lineIds = new Set(arr(c.lines).map(l => str(l.id)));
+        const seen = new Set<string>();
+        return arr(c.visualScenes).map(s => ({
+          id: id(s.id), title: str(s.title).slice(0, 120), place: str(s.place).slice(0, 600), outfit: str(s.outfit).slice(0, 400),
+          lineIds: strArr(s.lineIds).filter(x => lineIds.has(x) && !seen.has(x) && !!seen.add(x)),
+        })).filter(s => s.lineIds.length).slice(0, 60);
+      })(),
       outputAssetIds: keep(strArr(c.outputAssetIds)),
       createdAt: str(c.createdAt, t), updatedAt: str(c.updatedAt, t),
     } satisfies StoryCut;
@@ -387,6 +398,7 @@ export function removeCharacter(p: Project, characterId: ID) {
   p.characters = p.characters.filter(c => c.id !== characterId);
   for (const s of p.scenes) s.characterIds = s.characterIds.filter(c => c !== characterId);
   for (const s of p.shots) s.characters = s.characters.filter(c => c.characterId !== characterId);
+  for (const c of p.storyCuts) if (c.characterId === characterId) c.characterId = null;
 }
 
 export function removeVariation(p: Project, characterId: ID, variationId: ID) {

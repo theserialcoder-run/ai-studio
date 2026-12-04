@@ -90,6 +90,7 @@ export function ProductionStudio() {
   const [sensitivity, setSensitivity] = useState(0.3);
   const [overwriteDescriptions, setOverwriteDescriptions] = useState(false);
   const [previewId, setPreviewId] = useState<ID | null>(null);
+  const [planning, setPlanning] = useState(false);
   const [addId, setAddId] = useState("");
   const [pickLineId, setPickLineId] = useState<ID | null>(null);
   // Visuals: the storyboard filter and the line open in the editor window.
@@ -341,6 +342,126 @@ export function ProductionStudio() {
     const paid = model.info.billing === "paid";
     if (paid && !confirm(`${model.info.label} is paid. ${model.info.costNote}\n\nThis makes ${count} picture${count === 1 ? "" : "s"}. Continue?`)) return;
     void start("imagine", { imageProvider: providerId, imageStyle: style, ...(lineIds ? { lineIds } : { includeLoose }), ...(paid ? { approvedPaid: true } : {}) });
+  }
+
+  /** Asks the AI for a scene plan (scenes with a place and an outfit; a shot and picture-or-stock per line) and applies it. */
+  async function planScenes() {
+    if (!cut || planning) return;
+    if (cut.visualScenes.length && !confirm("Plan the scenes again? The AI writes new scenes and shots, replacing your edits to the current plan. Pictures and clips already made stay.")) return;
+    setPlanning(true);
+    try {
+      await ws.saveNow();
+      const r = await aiApi.planVisuals(project.id, cut.id);
+      editCut(c => {
+        c.visualScenes = r.scenes;
+        for (const x of r.lines) { const l = c.lines.find(y => y.id === x.id); if (l) { l.shot = x.shot; l.visual = x.visual; } }
+      }, "Planned the scenes with AI");
+      notify(`Planned ${r.scenes.length} scenes (${r.provider}).`);
+    } catch (e) {
+      notify(e instanceof Error ? e.message : String(e));
+    } finally {
+      setPlanning(false);
+    }
+  }
+
+  /** Draws the planned pictures (all picture lines, or the given ones) after saying how many. */
+  function drawPlanned(ids: ID[]) {
+    if (!cut || !ids.length) return;
+    if (ids.length > 1 && !confirm(`Draw ${ids.length} new pictures? Each line's current clip stays as an alternative. Free models use Cloudflare's daily allowance: if it runs out, the pictures made so far are kept and you can draw the rest tomorrow.`)) return;
+    imagine(undefined, undefined, undefined, ids);
+  }
+
+  function renderScenePlan() {
+    if (!cut || !cut.lines.length) return null;
+    const person = project.characters.find(c => c.id === cut.characterId) ?? null;
+    const refs = person ? [...new Set([person.primaryAssetId, ...person.referenceAssetIds].filter((x): x is string => !!x))] : [];
+    const lineNo = new Map(cut.lines.map((l, i) => [l.id, i + 1]));
+    const planned = new Set(cut.visualScenes.flatMap(s => s.lineIds));
+    const pictureIds = cut.lines.filter(l => l.text.trim() && planned.has(l.id) && l.visual === "picture").map(l => l.id);
+    const stockIds = cut.lines.filter(l => l.text.trim() && planned.has(l.id) && l.visual === "stock").map(l => l.id);
+    const model = storyImageModels().find(m => m.id === imageModelId());
+    const blocked = cutJobs.some(j => j.status === "running" && ["imagine", "restock", "check", "auto", "stock"].includes(j.kind));
+    const llm = !ai.providers || !!ai.providers.activeLlm;
+    const editScene = (id: ID, fn: (s: StoryCut["visualScenes"][number]) => void) => editCut(c => { const x = c.visualScenes.find(y => y.id === id); if (x) fn(x); }, "Edited a scene");
+    return <section className="scene-plan">
+      <h4 className="sub-title">Scenes and character <small className="muted">the AI plans the scenes first; every picture in a scene shares its place and outfit</small></h4>
+      <div className="scene-plan-character">
+        <label className="small">MAIN CHARACTER
+          <Dropdown ariaLabel="Main character" value={cut.characterId ?? ""} onChange={v => editCut(c => { c.characterId = v || null; }, "Chose the main character")}
+            options={[{ value: "", label: "None (the AI describes a person)" }, ...project.characters.map(ch => ({
+              value: ch.id, label: ch.name || "Unnamed character",
+              hint: `${new Set([ch.primaryAssetId, ...ch.referenceAssetIds].filter(Boolean)).size} photos`,
+            }))]} />
+        </label>
+        {refs.length > 0 && <span className="ref-strip">
+          {/* eslint-disable-next-line @next/next/no-img-element */}
+          {refs.slice(0, 3).map(id => <img key={id} src={fileUrl(project.id, id)} alt="" />)}
+        </span>}
+        <button type="button" className="text-button" onClick={() => go("Characters")}>{project.characters.length ? "Manage characters →" : "Add a character →"}</button>
+      </div>
+      <small className="muted">{!person
+        ? "Add your character in Characters with reference photos (a clear face, the full body, the hair) and a short Appearance text, then choose them here: every picture then shows the same person."
+        : !refs.length ? `${person.name} has no reference photos yet. In Characters → ${person.name}, add a clear face photo, a full-body photo and one that shows the hair.`
+        : model && !model.info.caps.maxReferences ? `${model.info.label} can't use reference photos: choose FLUX.2 [klein] 4B as the picture model (below) to keep ${person.name}'s face.`
+        : `The first ${Math.min(3, refs.length)} reference photo${refs.length === 1 ? "" : "s"} of ${person.name} go with every picture${person.appearance.trim() ? "" : " (also write their Appearance in Characters: it helps)"}. Much more consistent, not guaranteed.`}</small>
+
+      <div className="button-row">
+        <button className="button primary" disabled={planning || !llm || blocked} onClick={() => void planScenes()}>
+          {planning ? "Planning scenes… (up to a minute)" : cut.visualScenes.length ? "Plan scenes again" : "Plan scenes with AI"}
+        </button>
+        {cut.visualScenes.length > 0 && <>
+          <button className="button secondary" disabled={!!busy || blocked || !pictureIds.length || !model?.info.configured} onClick={() => drawPlanned(pictureIds)}>
+            Draw {pictureIds.length} picture{pictureIds.length === 1 ? "" : "s"}
+          </button>
+          <button className="button secondary" disabled={!!busy || blocked || !stockIds.length || (!!tools && !tools.stock)} onClick={() => void start("restock", { lineIds: stockIds })}>
+            Find clips for {stockIds.length} stock line{stockIds.length === 1 ? "" : "s"}
+          </button>
+        </>}
+      </div>
+      {!llm && <small className="warn-text">Planning needs an AI key (GEMINI_API_KEY in .env.local).</small>}
+      {cut.visualScenes.length > 0 && <small className="muted">Pictures use {model?.info.label ?? "the picture model below"}. For stock lines the AI searches twice, looks at up to 8 clips and picks one only if it really shows the line; otherwise the line is switched to a picture. Progress shows below.</small>}
+
+      {cut.visualScenes.length > 0 && <details className="scene-plan-details">
+        <summary>{cut.visualScenes.length} scenes: edit places and outfits</summary>
+        <div className="scene-plan-list">
+          {cut.visualScenes.map((s, k) => {
+            const nums = s.lineIds.map(id => lineNo.get(id) ?? 0).filter(Boolean);
+            const pics = s.lineIds.filter(id => cut.lines.find(l => l.id === id)?.visual === "picture").length;
+            return <div key={s.id} className="scene-plan-card">
+              <div className="scene-plan-head">
+                <b>Scene {k + 1}</b>
+                <input className="field" aria-label={`Scene ${k + 1} title`} value={s.title} onChange={e => editScene(s.id, x => { x.title = e.target.value; })} />
+                <small className="muted">Lines {nums[0]}{nums.length > 1 ? `–${nums[nums.length - 1]}` : ""} · {pics} picture{pics === 1 ? "" : "s"} · {nums.length - pics} stock</small>
+              </div>
+              <label className="small">PLACE<textarea className="field" rows={2} value={s.place} onChange={e => editScene(s.id, x => { x.place = e.target.value; })} /></label>
+              <label className="small">OUTFIT<input className="field" value={s.outfit} onChange={e => editScene(s.id, x => { x.outfit = e.target.value; })} /></label>
+            </div>;
+          })}
+        </div>
+      </details>}
+    </section>;
+  }
+
+  /** The line window's plan: its scene, the planned shot (editable), picture or stock. */
+  function renderPlannedShot(l: StoryCutLine) {
+    if (!cut) return null;
+    const k = cut.visualScenes.findIndex(s => s.lineIds.includes(l.id));
+    if (k < 0) return null;
+    const s = cut.visualScenes[k];
+    const blocked = cutJobs.some(j => j.status === "running" && ["imagine", "restock", "check", "auto", "stock"].includes(j.kind));
+    return <div className="planned-shot">
+      <small className="muted">Scene {k + 1}: {s.title}{s.place ? ` · ${s.place}` : ""}</small>
+      <label className="small">PLANNED SHOT
+        <textarea className="field" rows={2} value={l.shot ?? ""} onChange={e => editLine(l.id, x => { x.shot = e.target.value; }, "Edited a planned shot")} />
+      </label>
+      <div className="row-actions">
+        <div className="chip-select" role="radiogroup" aria-label="Picture or stock clip">
+          {(["picture", "stock"] as const).map(v => <button key={v} type="button" className={`chip${l.visual === v ? " on" : ""}`} aria-pressed={l.visual === v}
+            onClick={() => editLine(l.id, x => { x.visual = v; }, "Changed a line's visual")}>{v === "picture" ? "AI picture" : "Stock clip"}</button>)}
+        </div>
+        <button className="button secondary" disabled={!!busy || blocked || !l.shot?.trim()} onClick={() => imagine(undefined, undefined, undefined, [l.id])}>Draw this picture</button>
+      </div>
+    </div>;
   }
 
   /** YouTube clips for the weak lines (or the given lines); asks about rights unless Creative Commons only. */
@@ -1213,6 +1334,7 @@ export function ProductionStudio() {
     const openLine = openIndex >= 0 ? cut.lines[openIndex] : null;
     const closeLine = () => { setOpenLineId(null); setPreviewId(null); };
     const moveTo = (index: number) => { setPreviewId(null); setOpenLineId(cut.lines[index]?.id ?? null); };
+    const sceneNo = new Map(cut.visualScenes.flatMap((s, k) => s.lineIds.map(id => [id, k + 1] as const)));
     return <>
       <div className="storyboard-bar">
         <div className="chip-select" role="radiogroup" aria-label="Show lines">
@@ -1232,6 +1354,7 @@ export function ProductionStudio() {
                 {/* eslint-disable-next-line @next/next/no-img-element */}
                 {img ? <img src={img} alt="" loading="lazy" /> : <span className="muted">No clip yet</span>}
                 <span className="line-tile-num">{i + 1}</span>
+                {sceneNo.has(l.id) && <span className="line-tile-scene" title={`Scene ${sceneNo.get(l.id)}${l.visual ? ` · planned: ${l.visual === "picture" ? "AI picture" : "stock clip"}` : ""}`}>S{sceneNo.get(l.id)}{l.visual === "picture" ? " · pic" : l.visual === "stock" ? " · stock" : ""}</span>}
                 {l.fit && <span className={`fit-badge ${l.fit}`}>{FIT_LABEL[l.fit]}</span>}
               </span>
               <span className="line-tile-text">{l.text || <i className="muted">Empty line</i>}</span>
@@ -1241,6 +1364,7 @@ export function ProductionStudio() {
       </div>
       {openLine && (
         <Modal title={`Line ${openIndex + 1} of ${cut.lines.length}`} wide onClose={closeLine}>
+          {renderPlannedShot(openLine)}
           {stockMode ? renderStockLine(openLine, openIndex, cut) : renderLine(openLine, openIndex, cut)}
           <div className="step-footer">
             <button className="button secondary" disabled={openIndex <= 0} onClick={() => moveTo(openIndex - 1)}>← Line {openIndex}</button>
@@ -1272,6 +1396,7 @@ export function ProductionStudio() {
 
       {(cut.lines.length > 0 || (scriptMode && cut.segments.length > 0)) && <>
         <h4 className="sub-title">Clips for your lines <small className="muted">{cut.lines.length} lines · {withClip.length} with a clip · about {formatTime(estVideo)} of video</small></h4>
+        {renderScenePlan()}
         {renderWeakLineTools()}
         {cut.lines.length > 0 && renderStoryboard()}
         {scriptMode && cut.segments.length > 0 && <details className="scene-library">
