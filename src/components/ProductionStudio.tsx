@@ -1438,7 +1438,7 @@ export function ProductionStudio() {
             </button>
           ))}
         </nav>
-        <div className={`production-body${askOpen ? " with-ai" : ""}`}>
+        <div className={`production-body ${askOpen ? "with-ai" : "ai-closed"}`}>
         <section className="panel step-panel" aria-labelledby="production-step-title">
           <div className="step-head">
             <span className="eyebrow">{stepIndex === 0 ? "ONCE PER PROJECT" : `STEP ${stepIndex} OF ${PRODUCTION_STEPS.length - 1}`}</span>
@@ -1455,6 +1455,11 @@ export function ProductionStudio() {
           <ProductionAi projectId={project.id} cutId={cut.id} step={step} llmReady={!ai.providers || !!ai.providers.activeLlm}
             values={{ title: cut.title, script: cut.script, editPrompt: cut.editPrompt, logline: project.logline, style: project.style }}
             onApply={applyAsk} onClose={() => toggleAsk(false)} />
+        )}
+        {!askOpen && (
+          <button type="button" className="ask-ai-rail" onClick={() => toggleAsk(true)} title="Open Ask AI" aria-label="Open Ask AI">
+            <span aria-hidden="true">✳</span><span className="ask-ai-rail-label">Ask AI</span>
+          </button>
         )}
         </div>
       </> : renderFromFootage()}

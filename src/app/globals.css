@@ -1083,6 +1083,10 @@ button.stat-card:hover { border-color: var(--gold); box-shadow: var(--glow-gold)
 }
 .production-bar .button.is-on { border-color: var(--teal); color: var(--teal); }
 .production-body.with-ai { display: grid; grid-template-columns: minmax(0, 1fr) minmax(320px, 400px); gap: 16px; align-items: start; }
+.production-body.ai-closed { display: grid; grid-template-columns: minmax(0, 1fr) 48px; gap: 12px; align-items: start; }
+.ask-ai-rail { position: sticky; top: calc(var(--topbar-h) + 76px); display: flex; flex-direction: column; align-items: center; gap: 10px; padding: 14px 0; border: 1px solid var(--line); border-radius: 8px; background: var(--panel); color: var(--teal); font: inherit; cursor: pointer; transition: border-color 0.15s, box-shadow 0.15s; }
+.ask-ai-rail:hover, .ask-ai-rail:focus-visible { border-color: var(--teal); box-shadow: var(--glow-teal); }
+.ask-ai-rail-label { writing-mode: vertical-rl; font-family: var(--font-mono); font-size: var(--fs-micro); letter-spacing: 1px; }
 .production-body > .step-panel { min-width: 0; margin: 0; }
 .ask-ai { position: sticky; top: calc(var(--topbar-h) + 76px); display: flex; flex-direction: column; gap: 10px; max-height: calc(100vh - var(--topbar-h) - 96px); margin: 0; padding: 16px; }
 .ask-ai-head { display: flex; justify-content: space-between; align-items: flex-start; gap: 10px; }
@@ -1101,7 +1105,9 @@ button.stat-card:hover { border-color: var(--gold); box-shadow: var(--glow-gold)
 .ask-ai-compose { display: flex; gap: 8px; align-items: flex-end; }
 .ask-ai-compose textarea { flex: 1; min-height: 64px; resize: vertical; }
 @media (max-width: 1100px) {
-  .production-body.with-ai { grid-template-columns: 1fr; }
+  .production-body.with-ai, .production-body.ai-closed { grid-template-columns: 1fr; }
+  .ask-ai-rail { position: static; flex-direction: row; justify-content: center; padding: 10px; }
+  .ask-ai-rail-label { writing-mode: horizontal-tb; }
   .ask-ai { position: static; max-height: 80vh; }
 }
 .drawer-backdrop { position: fixed; inset: 0; z-index: 39; }
