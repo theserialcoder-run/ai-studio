@@ -10,7 +10,7 @@ import { api, ApiError } from "./api";
 import { libraryApi } from "./library";
 import { migrateLegacyProject } from "./legacy";
 import { logActivity, nowIso, summarize } from "../projectModel";
-import type { Asset, ID, Project, ProjectSummary } from "../types";
+import type { Asset, ID, Project, ProjectKind, ProjectSummary } from "../types";
 
 export type SaveState = "idle" | "saving" | "saved" | "error" | "conflict";
 export type Recipe = (draft: Project) => void;
@@ -175,7 +175,7 @@ export function useWorkspace() {
     return () => window.removeEventListener("beforeunload", onUnload);
   }, []);
 
-  const createProject = useCallback(async (input: { name: string; logline?: string; style?: string }) => {
+  const createProject = useCallback(async (input: { name: string; kind?: ProjectKind; logline?: string; style?: string }) => {
     await saveNow();
     const created = await api.create(input);
     setProjects(list => [summarize(created), ...list]);

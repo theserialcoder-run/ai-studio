@@ -15,22 +15,23 @@ import { ProjectsView } from "@/components/ProjectsView";
 import { ScriptStudio } from "@/components/ScriptStudio";
 import { SettingsView, exportProjectJson } from "@/components/SettingsView";
 import { ShotPlanner } from "@/components/ShotPlanner";
-import { StoryCutStudio } from "@/components/StoryCutStudio";
+import { ProductionStudio } from "@/components/ProductionStudio";
 import { VideoLibrary } from "@/components/VideoLibrary";
 import { VoiceStudio } from "@/components/VoiceStudio";
 import { Dropdown } from "@/components/Dropdown";
-import { StudioContext, TABS, type StudioCtx, type Tab } from "@/components/studio";
+import { productionNoun } from "@/lib/production";
+import { RENAMED_TABS, StudioContext, TAB_GROUPS, TABS, type StudioCtx, type Tab } from "@/components/studio";
 
 const ICONS: Record<Tab, string> = {
-  Overview: "◫", Projects: "▦", "AI Companion": "✳", Script: "≡", Shots: "▤", Characters: "◉", Locations: "⌂",
-  Assets: "◈", "Video Library": "▣", "Image Studio": "▧", "Video Studio": "▷", "Voice Studio": "♪", "Story Cuts": "✂", Settings: "⚙",
+  Home: "◫", Projects: "▦", Productions: "✂", "AI Companion": "✳", Script: "≡", Shots: "▤", Characters: "◉", Locations: "⌂",
+  Assets: "◈", Footage: "▣", "Image Studio": "▧", "Video Studio": "▷", "Voice Studio": "♪", Settings: "⚙",
 };
 const ACTIVE_TAB_KEY = "wonderboy.activeTab";
 
 export default function Home() {
   const ws = useWorkspace();
   const ai = useAi(ws);
-  const [tab, setTab] = useState<Tab>("Overview");
+  const [tab, setTab] = useState<Tab>("Home");
   const [tabRestored, setTabRestored] = useState(false);
   const [notice, setNotice] = useState("Workspace · projects are saved on this computer");
   const [focusShotId, setFocusShotId] = useState<ID | null>(null);
@@ -39,7 +40,8 @@ export default function Home() {
 
   useEffect(() => {
     try {
-      const saved = TABS.find(candidate => candidate === localStorage.getItem(ACTIVE_TAB_KEY));
+      const stored = localStorage.getItem(ACTIVE_TAB_KEY) ?? "";
+      const saved = TABS.find(candidate => candidate === stored) ?? RENAMED_TABS[stored];
       if (saved) setTab(saved);
     } catch { /* local storage may be unavailable */ }
     setTabRestored(true);
@@ -78,20 +80,25 @@ export default function Home() {
   return (
     <main className="shell">
       <aside className="sidebar">
-        <div className="brand"><span className="brand-mark">W</span><div><b>WONDERBOY</b><small>AI FILM STUDIO</small></div></div>
+        <div className="brand"><span className="brand-mark">W</span><div><b>WONDERBOY</b><small>AI PRODUCTION HOUSE</small></div></div>
         <div className="workspace-label">PROJECT</div>
         <Dropdown className="project-switcher" ariaLabel="Switch project" value={project?.id ?? ""} placeholder="No project open"
           leading={<span className="dot" />} disabled={ws.status !== "ready"} onChange={id => void switchProject(id)}
           options={ws.projects.map(p => ({
             value: p.id,
             label: (p.id === project?.id ? project.name : p.name) || "Untitled film",
-            hint: `${p.counts.scenes} scene${p.counts.scenes === 1 ? "" : "s"} · ${p.counts.shots} shot${p.counts.shots === 1 ? "" : "s"} · ${p.counts.assets} file${p.counts.assets === 1 ? "" : "s"}`,
+            hint: `${p.counts.productions} ${p.counts.productions === 1 ? productionNoun(p.kind).one : productionNoun(p.kind).many} · ${p.counts.assets} file${p.counts.assets === 1 ? "" : "s"}`,
           }))} />
         <nav>
-          {TABS.map(n => (
-            <button key={n} className={view === n ? "nav-item active" : "nav-item"} onClick={() => selectTab(n)} disabled={!project && n !== "Projects"}>
-              <span className="nav-icon">{ICONS[n]}</span>{n}
-            </button>
+          {TAB_GROUPS.map(group => (
+            <div key={group.title ?? "end"} className={group.title ? "nav-group" : "nav-group nav-group-end"} role="group" aria-label={group.title ?? "Settings"}>
+              {group.title && <span className="nav-group-title">{group.title}</span>}
+              {group.tabs.map(n => (
+                <button key={n} className={view === n ? "nav-item active" : "nav-item"} onClick={() => selectTab(n)} disabled={!project && n !== "Projects"}>
+                  <span className="nav-icon">{ICONS[n]}</span>{n}
+                </button>
+              ))}
+            </div>
           ))}
         </nav>
         <div className="sidebar-bottom"><div className="status-dot" /> Saved on this computer <small>{ws.projects.length} project{ws.projects.length === 1 ? "" : "s"} · provider connections optional</small></div>
@@ -118,22 +125,22 @@ export default function Home() {
         {ws.status === "loading" && <div className="content"><p className="muted">Loading your workspace…</p></div>}
         {ws.status === "error" && <div className="content"><div className="empty-state">Could not load projects: {ws.loadError}. Check that the dev server is running, then refresh.</div></div>}
 
-        {ws.status === "ready" && view === "Projects" && <ProjectsView ws={ws} notify={setNotice} onOpened={() => selectTab("Overview")} />}
+        {ws.status === "ready" && view === "Projects" && <ProjectsView ws={ws} notify={setNotice} onOpened={() => selectTab("Home")} />}
 
         {ws.status === "ready" && ctx && (
           <StudioContext.Provider value={ctx}>
-            {view === "Overview" && <DashboardView />}
+            {view === "Home" && <DashboardView />}
             {view === "AI Companion" && <CompanionView key={ctx.project.id} />}
             {view === "Script" && <ScriptStudio key={ctx.project.id} />}
             {view === "Shots" && <ShotPlanner key={ctx.project.id} />}
             {view === "Characters" && <CharacterLibrary key={ctx.project.id} />}
             {view === "Locations" && <LocationLibrary key={ctx.project.id} />}
             {view === "Assets" && <AssetLibrary key={ctx.project.id} />}
-            {view === "Video Library" && <VideoLibrary key={`lib-${ctx.project.id}`} />}
+            {view === "Footage" && <VideoLibrary key={`lib-${ctx.project.id}`} />}
             {view === "Image Studio" && <GenerationStudio key={`img-${ctx.project.id}`} mode="image" />}
             {view === "Video Studio" && <GenerationStudio key={`vid-${ctx.project.id}`} mode="video" />}
             {view === "Voice Studio" && <VoiceStudio key={`voice-${ctx.project.id}`} />}
-            {view === "Story Cuts" && <StoryCutStudio key={`story-${ctx.project.id}`} />}
+            {view === "Productions" && <ProductionStudio key={`story-${ctx.project.id}`} />}
             {view === "Settings" && <SettingsView />}
           </StudioContext.Provider>
         )}

@@ -3,6 +3,7 @@ import { useEffect, useState } from "react";
 import { billingLabel, type ComfyStatus, type ProviderInfo } from "@/lib/ai/types";
 import { aiApi } from "@/lib/client/ai";
 import { useStudio } from "./studio";
+import { PROJECT_KINDS } from "@/lib/production";
 
 function ProviderRow({ p, kind, active }: { p: ProviderInfo; kind: string; active?: boolean }) {
   return (
@@ -166,6 +167,13 @@ export function SettingsView() {
         <div className="panel">
           <h3>Project settings</h3>
           <label>PROJECT NAME<input className="field" value={project.name} onChange={e => ws.mutate(d => { d.name = e.target.value; }, "Edited project settings")} /></label>
+          <span className="field-label">PROJECT TYPE</span>
+          <div className="chip-select" role="radiogroup" aria-label="Project type">
+            {PROJECT_KINDS.map(k => (
+              <button key={k.id} type="button" title={k.hint} className={`chip${project.kind === k.id ? " on" : ""}`} aria-pressed={project.kind === k.id}
+                onClick={() => ws.mutate(d => { d.kind = k.id; }, `Made the project a ${k.label.toLowerCase()}`)}>{k.label}</button>
+            ))}
+          </div>
           <label>LOGLINE<input className="field" value={project.logline} onChange={e => ws.mutate(d => { d.logline = e.target.value; }, "Edited project settings")} placeholder="A one-sentence summary of your film" /></label>
           <label>VISUAL STYLE / STYLE BIBLE<textarea className="field textarea-small" value={project.style} onChange={e => ws.mutate(d => { d.style = e.target.value; }, "Edited the style bible")} /></label>
           <p className="muted small">The style bible is included in prepared image and video prompts.</p>
