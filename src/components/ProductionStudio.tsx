@@ -1132,7 +1132,11 @@ export function ProductionStudio() {
         </div>
       </details>
       <p className="muted small">Use footage you&apos;re allowed to monetize: your own videos, free stock clips or public-domain films. Clips from copyrighted movies are usually claimed by YouTube&apos;s Content ID.</p>
-      <FootageFinder cut={cut} dl={downloads} job={cutJobs.find(j => j.kind === "footage-search")} onFind={options => start("footage-search", options)} onCancel={cancelJob} />
+      <details className="advanced" open={cutJobs.some(j => j.kind === "footage-search" && j.status === "running")}>
+        <summary>Search YouTube and the Internet Archive for whole videos (optional)</summary>
+        <p className="muted small">Not needed for most videos: you can download a video yourself and upload it here or in Footage.</p>
+        <FootageFinder cut={cut} dl={downloads} job={cutJobs.find(j => j.kind === "footage-search")} onFind={options => start("footage-search", options)} onCancel={cancelJob} />
+      </details>
       <span className="field-label">VIDEOS IN THIS {noun.one.toUpperCase()}</span>
       {cut.sources.length === 0 && <p className="small">Upload your own videos or add some from Footage. One long film or several clips both work.</p>}
       {sourceList}
@@ -1176,9 +1180,12 @@ export function ProductionStudio() {
     <div className="stack">
       <span className="field-label">WHERE DO THE CLIPS COME FROM?</span>
       <div className="chip-select" role="radiogroup" aria-label="Where the clips come from">
-        <button type="button" className={`chip${stockMode ? " on" : ""}`} aria-pressed={stockMode} onClick={() => editCut(c => { c.mode = "stock"; }, "Switched a production to clips from the internet")}>Clips from the internet</button>
-        <button type="button" className={`chip${scriptMode ? " on" : ""}`} aria-pressed={scriptMode} onClick={() => editCut(c => { c.mode = "script"; }, "Switched a production to my own footage")}>My own footage</button>
+        <button type="button" className={`chip${stockMode ? " on" : ""}`} aria-pressed={stockMode} onClick={() => editCut(c => { c.mode = "stock"; }, "Switched a production to free stock clips")}>Free stock clips ({tools?.stock ?? "Pixabay"})</button>
+        <button type="button" className={`chip${scriptMode ? " on" : ""}`} aria-pressed={scriptMode} onClick={() => editCut(c => { c.mode = "script"; }, "Switched a production to my own footage")}>My own footage (uploaded)</button>
       </div>
+      <small className="muted">{stockMode
+        ? "Every line gets a free stock clip that is safe for monetized videos. Lines with no good clip can get an AI picture."
+        : "The AI picks a scene for every line from videos you upload or add from Footage. Lines with a weak scene can get a free stock clip or an AI picture."}</small>
       {stockMode ? renderStockSearch() : renderOwnFootage()}
 
       {(cut.lines.length > 0 || (scriptMode && cut.segments.length > 0)) && <>
