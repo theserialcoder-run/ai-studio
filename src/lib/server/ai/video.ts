@@ -26,10 +26,10 @@ const geminiOmni: VideoProvider = {
   info: () => ({
     kind: "video", id: "gemini-omni", label: "Gemini Omni Flash video", vendor: "Google AI Studio",
     model: env("GEMINI_VIDEO_MODEL") || "gemini-omni-1.2-flash",
-    configured: !!env("GEMINI_API_KEY"), billing: "paid",
+    configured: !!(env("GEMINI_VIDEO_API_KEY") || env("GEMINI_API_KEY")), billing: "paid",
     costNote: "Paid only (no free tier): about $0.023/s at 360p, $0.07/s at 720p, $0.104/s at 1080p, $0.209/s at 4K. Requires billing on the API key's project.",
-    requirements: ["GEMINI_API_KEY", "billing enabled in Google AI Studio"],
-    setup: "Same GEMINI_API_KEY as chat, with billing enabled. Optional GEMINI_VIDEO_MODEL.",
+    requirements: ["GEMINI_VIDEO_API_KEY (or GEMINI_API_KEY)", "billing enabled on that key's project (the free tier allows 0 Omni videos)"],
+    setup: "Best: a key from a second Google project with billing, in GEMINI_VIDEO_API_KEY, so chat stays on the free tier (billing on a project bills all its calls). Falls back to GEMINI_API_KEY. Optional GEMINI_VIDEO_MODEL.",
     conditioning: "Supports text-to-video, image-to-video (start frame) and reference-to-video with up to 6 reference images (max 3 per character, 2 characters). References improve but do not guarantee consistency.",
     caps: {
       textToVideo: true, imageToVideo: true, maxReferences: 6, durations: [3, 4, 5, 6, 8, 10, 12, 15],
@@ -42,8 +42,9 @@ const geminiOmni: VideoProvider = {
     return `≈ $${(rate * s.durationSec).toFixed(2)} for ${s.durationSec}s at ${s.resolution || "720p"}.`;
   },
   async generate(job, onProgress) {
-    const key = env("GEMINI_API_KEY");
-    if (!key) throw new ProviderError("Gemini is not configured. Add GEMINI_API_KEY to .env.local.", 400);
+    // A separate, billed key for video keeps chat on the free tier.
+    const key = env("GEMINI_VIDEO_API_KEY") || env("GEMINI_API_KEY");
+    if (!key) throw new ProviderError("Gemini is not configured. Add GEMINI_VIDEO_API_KEY (or GEMINI_API_KEY) to .env.local.", 400);
     const input: Record<string, unknown>[] = [];
     if (job.startImage) {
       input.push({ type: "image", mime_type: job.startImage.mimeType, data: job.startImage.data });
@@ -61,7 +62,8 @@ const geminiOmni: VideoProvider = {
     const { status, text } = await postJsonLong("https://generativelanguage.googleapis.com/v1beta/interactions",
       { "x-goog-api-key": key },
       {
-        model: geminiOmni.info().model, input, store: false,
+        // store: true is required with delivery "uri" (the API answers 400 otherwise; found on the first live call, Dec 2026).
+        model: geminiOmni.info().model, input, store: true,
         response_format: {
           type: "video", aspect_ratio: job.settings.aspectRatio || "16:9", resolution: job.settings.resolution || "720p",
           duration: `${Math.round(Math.min(15, Math.max(3, job.settings.durationSec)))}s`, delivery: "uri",

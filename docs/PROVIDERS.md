@@ -130,3 +130,7 @@ YouTube notes: realistic AI-generated content must be disclosed when uploading, 
 - **New video provider:** same, with `VideoProvider` in `src/lib/server/ai/video.ts`.
 - **New text provider:** add an `LlmProvider` in `src/lib/server/ai/llm.ts`.
 - Adapters receive references already downscaled to `caps.referenceMaxSide` / `caps.imageMaxSide` as base64 JPEG. They must return raw bytes; the job runner stores the files and links them to the project.
+
+
+## Gemini Omni video: separate billed key (Dec 2026)
+The free tier allows 0 Omni videos a day (429 `limit: 0`). Turning billing on for a Google project makes all of that project's Gemini calls billed, so create a second Google Cloud project with billing and a budget alert, make an API key there, and set `GEMINI_VIDEO_API_KEY`. Omni uses it (falling back to `GEMINI_API_KEY`); chat, planning and clip checks keep the free key. The Interactions request needs `store: true` when `delivery` is `uri` (400 otherwise; fixed after the first live call).
