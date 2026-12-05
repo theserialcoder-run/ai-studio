@@ -115,10 +115,11 @@ export async function imagineLines(projectId: string, cut: StoryCut, lineIds: st
       references.push({ assetId, role: "character", label: `${person.name}, the main character (same face, hair and body)`, mimeType: "image/jpeg", data: (await fs.readFile(small)).toString("base64") });
     }
   }
-  /** One seed per scene keeps its pictures alike (where the model takes a seed). */
+  /** Without reference photos, one seed per scene keeps its pictures alike (where the model takes a seed). With references
+   *  the photos carry the look, and a shared seed only made neighbouring shots copy one composition (Dec 2026), so each line gets its own. */
   const seedFor = (lineId: string) => {
     if (!caps.seed) return undefined;
-    const key = sceneOf.get(lineId)?.id ?? cut.id;
+    const key = (sceneOf.get(lineId)?.id ?? cut.id) + (references.length ? lineId : "");
     let h = 0;
     for (const ch of key) h = (h * 31 + ch.charCodeAt(0)) >>> 0;
     return h % 2_000_000_000;
