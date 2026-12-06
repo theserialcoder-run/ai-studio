@@ -18,7 +18,9 @@ import { countWords, wordBudget } from "../storyCut";
 import type { Asset, StockOption, StoryCut, StoryCutLine, StoryCutSegment } from "../types";
 import { env, explainHttpError, errorDetail, ProviderError, throwIfAborted } from "./ai/http";
 import { activeLlm, chat } from "./ai/llm";
-import { dataRoot, projectCacheDir, saveGeneratedFileFromPath } from "./storage";
+import { dataRoot, findFile, projectCacheDir, readProject, saveGeneratedFileFromPath } from "./storage";
+import { extractFrame, probe, shrinkImage } from "./media";
+import { MAX_TAKES } from "../projectModel";
 
 const API = "https://api.pexels.com/v1";
 const MAX_LINES = 150; // keeps a run well under the 200 requests/hour limit
@@ -447,20 +449,78 @@ export function secondsFor(text: string, speed: number) {
 
 const RESTOCK_QUERY_SYSTEM = `You find free stock footage for some lines of a narrated YouTube video whose own footage doesn't show them.
 You get the whole script (for its topic and tone) and the numbered lines that need a clip.
-For each numbered line write "query": 3–6 plain English words to search a stock-footage site (Pixabay), describing what should be literally visible while the line is spoken.
+For each numbered line write "query": 3–6 plain English words to search a stock-footage site (Pixabay), describing the SCENE that should be visible while the line is spoken: who is in it, what they are doing, where.
+- Search for the scene the line is about, never for the narration's own words: "your brain is a drama queen" → "man panicking in calm bedroom", not "brain drama queen".
 - Show the line's subject: e.g. a line about texting → "young man anxiously texting on phone"; about a waiter → "waiter serving food in restaurant".
 - Lines addressed to "you" show an ordinary young adult in an everyday place; keep that person type consistent across lines.
 - Abstract lines (thoughts, the brain, emotions) → a concrete visual that stock sites have: "man overthinking at night in bed", "brain illustration animation", "person facepalm embarrassed".
 - Read idioms by their meaning, never word by word: "drop a slightly too honest joke in the group chat" → "young man laughing while texting group chat", not anything about dropping; "regret being born" → "man cringing embarrassed at phone".
-- When a line comes with a planned shot, search for what that shot shows.
+- When a line comes with a planned shot, that shot IS the scene: search for what it shows (its person, action and place), and ignore the narration's wording.
 - No brands, celebrities, films or TV shows. Vary neighbouring queries.
 - "alt": a second, different search for the same moment (other words or a simpler angle), so there are more clips to choose from.
 Return JSON only: {"lines":[{"line":<number>,"query":"…","alt":"…"}]}`;
 
 const RESTOCK_PICK_SYSTEM = `You choose stock footage for lines of a narrated video. For each LINE you see thumbnails of candidate clips lettered A, B, C…
 Pick the candidate whose picture best shows what the line is about (its subject, action or situation). Read idioms by meaning ("drop a joke" = tell a joke), and never pick a clip that matches a word literally but shows a different activity (a landscape for a line about a person, a keyboard for a line about a phone). Avoid text overlays, logos, and anything that contradicts the line.
+Some candidates are marked as the creator's own file: when one of them shows the line as well as a stock clip does, pick the creator's file.
 If no candidate really shows the line, answer "none": the line then gets an AI picture instead, which is better than a wrong clip.
 Return JSON only: {"lines":[{"line":<number>,"pick":"A"}]}`;
+
+const MATCH_STOP = new Set(["the", "and", "with", "for", "his", "her", "their", "from", "into", "onto", "that", "this", "while", "who", "shot", "medium", "close", "wide", "camera", "video", "photo", "pixabay", "pexels", "free", "licence", "commercial", "use", "by", "on", "in", "of", "at", "to", "a", "an", "is", "are", "main", "character", "picture", "scene", "line", "image", "jpeg", "mp4", "jpg", "png"]);
+const matchWords = (text: string) => new Set(text.toLowerCase().replace(/[^a-z\s]/g, " ").split(/\s+/).filter(w => w.length > 2 && !MATCH_STOP.has(w)).map(w => w.replace(/(ing|ed|es|s)$/, "")).filter(w => w.length > 2));
+
+interface OwnCandidate { asset: Asset; segment: StoryCutSegment | null; thumb: string; duration: number }
+
+/**
+ * The project's own videos and pictures that may show a scene, ranked by how many of the scene's words appear in
+ * the file's name, tags, notes (stock notes keep their search) and scene descriptions. Skips files already on a
+ * line, FLUX pictures (old character designs) and copyrighted YouTube downloads. Returns up to 3 with a thumbnail in the frames dir.
+ */
+async function ownCandidates(projectId: string, project: Awaited<ReturnType<typeof readProject>>, cut: StoryCut, scene: string, onLines: Set<string>, signal?: AbortSignal): Promise<OwnCandidate[]> {
+  const want = matchWords(scene);
+  if (!want.size) return [];
+  const ranked = project.assets
+    // Copyrighted YouTube downloads stay out on a monetized channel (the creator can still pick one by hand).
+    .filter(a => (a.kind === "video" || a.kind === "image") && !onLines.has(a.id) && !a.tags.includes("ai-image") && !a.tags.includes("generated")
+      && !a.tags.includes("copyrighted") && !/youtube|^ytdown/i.test(a.name))
+    .map(a => {
+      const descs = cut.segments.filter(s => s.assetId === a.id).map(s => s.description).join(" ");
+      const have = matchWords(`${a.name} ${a.tags.join(" ")} ${a.notes} ${descs}`);
+      let score = 0;
+      for (const w of want) if (have.has(w)) score++;
+      return { a, score };
+    })
+    .filter(x => x.score >= 2)
+    .sort((x, y) => y.score - x.score)
+    .slice(0, 3);
+  const out: OwnCandidate[] = [];
+  for (const { a } of ranked) {
+    throwIfAborted(signal);
+    try {
+      const segment = cut.segments.find(s => s.assetId === a.id) ?? null;
+      const frame = segment?.frames.find(Boolean);
+      if (frame && await fs.stat(path.join(framesDir(projectId), frame)).then(() => true, () => false)) {
+        out.push({ asset: a, segment, thumb: frame, duration: segment!.end - segment!.start });
+        continue;
+      }
+      const file = await findFile(projectId, a.id);
+      if (!file) continue;
+      await fs.mkdir(framesDir(projectId), { recursive: true });
+      const thumb = `${randomUUID()}.jpg`;
+      const out_ = path.join(framesDir(projectId), thumb);
+      let duration = PHOTO_SECONDS;
+      if (a.kind === "image") await shrinkImage(file.filePath, out_, 480, signal);
+      else {
+        duration = Math.max(1, (await probe(file.filePath, signal)).duration || 10);
+        await extractFrame(file.filePath, Math.min(1, duration / 2), out_, signal);
+      }
+      out.push({ asset: a, segment, thumb, duration });
+    } catch (e) {
+      if (signal?.aborted) throw e; // a file that can't be read is just skipped
+    }
+  }
+  return out;
+}
 
 export interface RestockResult { lines: StoryCutLine[]; segments: StoryCutSegment[]; assets: Asset[]; notes: string }
 
@@ -478,7 +538,7 @@ export async function restockLines(projectId: string, cut: StoryCut, lineIds: st
   const useAi = !!activeLlm();
 
   // 1. Search words, written for all lines at once so they share one look.
-  const queries = new Map<string, string>(targets.map(l => [l.id, keywords(l.text)]));
+  const queries = new Map<string, string>(targets.map(l => [l.id, keywords(l.shot?.trim() || l.text)]));
   const alts = new Map<string, string>();
   let queriesBy = "keywords from each line";
   if (useAi) {
@@ -503,30 +563,40 @@ export async function restockLines(projectId: string, cut: StoryCut, lineIds: st
     }
   }
 
-  // 2. Search, let the vision model choose, download.
+  // 2. Search the project's own files and the stock site, let the vision model choose, download only stock picks.
   const used = new Set(cut.lines.flatMap(l => l.stock.map(o => o.id)));
-  let missing = 0, aiPicks = 0;
+  const project = await readProject(projectId).catch(() => null);
+  const onLines = new Set(cut.lines.map(l => cut.segments.find(s => s.id === l.sceneId)?.assetId).filter((x): x is string => !!x));
+  let missing = 0, aiPicks = 0, fromAssets = 0;
   const noMatch: number[] = [];
   for (const [i, line] of targets.entries()) {
     throwIfAborted(signal);
-    const query = queries.get(line.id) || keywords(line.text);
+    const query = queries.get(line.id) || keywords(line.shot?.trim() || line.text);
     progress(`Line ${i + 1} of ${targets.length}: searching ${stockProviderName()} for “${query}”…`);
-    const options = await searchStock(projectId, query, "video", secondsFor(line.text, cut.voice.speed), used, signal);
-    // A second search gives the picker more to choose from (up to 8 clips).
     const alt = alts.get(line.id);
+    // Up to 3 of the project's own videos/pictures whose names, notes or earlier searches match the scene.
+    const own = project ? await ownCandidates(projectId, project, cut, `${query} ${alt ?? ""} ${line.shot ?? ""}`, onLines, signal) : [];
+    if (own.length) progress(`Line ${i + 1} of ${targets.length}: ${own.length} of your files may fit; searching ${stockProviderName()} for “${query}”…`);
+    const options = await searchStock(projectId, query, "video", secondsFor(line.text, cut.voice.speed), used, signal);
+    // A second search gives the picker more to choose from (up to 8 clips with the creator's files).
     if (alt) {
       const more = await searchStock(projectId, alt, "video", secondsFor(line.text, cut.voice.speed), used, signal).catch(e => { if (signal?.aborted) throw e; return []; });
-      for (const o of more) if (options.length < 8 && !options.some(x => x.id === o.id)) options.push(o);
+      for (const o of more) if (options.length + own.length < 8 && !options.some(x => x.id === o.id)) options.push(o);
     }
-    if (!options.length) { missing++; continue; }
-    let choice = 0;
-    if (useAi && options.length > 1) {
+    if (!options.length && !own.length) { missing++; continue; }
+    // Candidates in letter order: the creator's files first (A, B…), then stock clips.
+    const thumbs = [...own.map(o => o.thumb), ...options.map(o => o.thumb)];
+    const total = thumbs.length;
+    let choice = own.length ? -1 : 0; // without an AI: the site's first result (own files need the AI to vouch for them)
+    if (!useAi && !options.length) { missing++; continue; }
+    if (useAi && (total > 1 || own.length > 0)) {
       try {
         const images: { mimeType: string; data: string }[] = [];
-        for (const o of options) images.push({ mimeType: "image/jpeg", data: (await fs.readFile(path.join(framesDir(projectId), o.thumb))).toString("base64") });
+        for (const t of thumbs) images.push({ mimeType: "image/jpeg", data: (await fs.readFile(path.join(framesDir(projectId), t))).toString("base64") });
+        const label = (k: number) => `image ${k + 1} = ${String.fromCharCode(65 + k)}${k < own.length ? " (the creator's own file)" : ""}`;
         const r = await chat({
           system: RESTOCK_PICK_SYSTEM, json: true, maxTokens: 256, onRetry: progress, signal, judge: true,
-          messages: [{ role: "user", content: `The images below are in order: ${options.map((_, k) => `image ${k + 1} = ${String.fromCharCode(65 + k)}`).join(", ")}.\nLINE 1: "${line.text.trim()}"${line.shot ? `\nPLANNED SHOT: ${line.shot.trim()}` : ""}`, images }],
+          messages: [{ role: "user", content: `The images below are in order: ${thumbs.map((_, k) => label(k)).join(", ")}.\nLINE 1: "${line.text.trim()}"${line.shot ? `\nPLANNED SHOT: ${line.shot.trim()}` : ""}`, images }],
         });
         const rows = parseJsonObject(r.text).lines;
         const pick = Array.isArray(rows) ? (rows[0] as { pick?: unknown } | undefined)?.pick : undefined;
@@ -538,26 +608,46 @@ export async function restockLines(projectId: string, cut: StoryCut, lineIds: st
           continue;
         }
         const k = typeof pick === "string" && /^[A-H]$/i.test(pick.trim()) ? pick.trim().toUpperCase().charCodeAt(0) - 65 : -1;
-        if (k >= 0 && k < options.length) { choice = k; aiPicks++; }
+        if (k >= 0 && k < total) { choice = k; aiPicks++; }
       } catch (e) {
         if (signal?.aborted) throw e; // otherwise keep the site's first result
       }
     }
+    if (choice < own.length && choice >= 0) {
+      // One of the creator's files: reuse it (no download). An existing scene of that file in this cut is shared.
+      const o = own[choice];
+      onLines.add(o.asset.id);
+      const segment = o.segment ?? { id: randomUUID(), assetId: o.asset.id, start: 0, end: o.duration, frames: [o.thumb], description: `From your assets: ${o.asset.name}`, narration: "", skip: false };
+      if (!o.segment) result.segments.push(segment);
+      fromAssets++;
+      result.lines.push({
+        ...line, sceneId: segment.id, offset: 0, fit: "", query,
+        options: [...(line.sceneId ? [line.sceneId] : []), ...line.options.filter(x => x !== line.sceneId && x !== segment.id)].slice(0, MAX_TAKES),
+        stock: options.length ? options : line.stock,
+      });
+      result.notes = `${result.lines.length} of ${targets.length} lines done.`;
+      await save(result);
+      continue;
+    }
+    if (choice < 0) choice = 0;
+    if (!options.length) { missing++; continue; }
+    const stockChoice = choice - own.length < 0 ? 0 : choice - own.length;
     progress(`Line ${i + 1} of ${targets.length}: downloading the clip…`);
-    const { asset, segment } = await fetchStock(projectId, options[choice], signal);
-    used.add(options[choice].id);
+    const { asset, segment } = await fetchStock(projectId, options[stockChoice], signal);
+    used.add(options[stockChoice].id);
+    onLines.add(asset.id);
     result.assets.push(asset);
     result.segments.push(segment);
     result.lines.push({
       ...line, sceneId: segment.id, offset: 0, fit: "", query,
-      options: [segment.id, ...(line.sceneId ? [line.sceneId] : []), ...line.options.filter(o => o !== line.sceneId)].slice(0, 5),
-      stock: [options[choice], ...options.filter((_, k) => k !== choice)],
+      options: [segment.id, ...(line.sceneId ? [line.sceneId] : []), ...line.options.filter(o => o !== line.sceneId)].slice(0, MAX_TAKES),
+      stock: [options[stockChoice], ...options.filter((_, k) => k !== stockChoice)],
     });
     result.notes = `${result.lines.length} of ${targets.length} lines done.`;
     await save(result);
   }
-  const replaced = result.lines.length - noMatch.length;
-  result.notes = `Replaced ${replaced} clip${replaced === 1 ? "" : "s"} with free ${stockProviderName()} footage (searches by ${queriesBy}${aiPicks ? `; the AI chose among the thumbnails for ${aiPicks}` : ""}).`
+  const replaced = result.lines.length - noMatch.length - fromAssets;
+  result.notes = `${fromAssets ? `Used ${fromAssets} of your own file${fromAssets === 1 ? "" : "s"} from Assets. ` : ""}Replaced ${replaced} clip${replaced === 1 ? "" : "s"} with free ${stockProviderName()} footage (searches by ${queriesBy}${aiPicks ? `; the AI chose among the thumbnails for ${aiPicks}` : ""}).`
     + `${missing ? ` ${missing} line${missing === 1 ? "" : "s"} found nothing.` : ""}${noMatch.length ? ` No clip really showed line${noMatch.length === 1 ? "" : "s"} ${noMatch.join(", ")}: marked for an AI picture.` : ""} The old scene stays as an alternative; run “Check clips with AI” to compare them. Stock licence: free for commercial use (credits in each clip's notes).`;
   return result;
 }
