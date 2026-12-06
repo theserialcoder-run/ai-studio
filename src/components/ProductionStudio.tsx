@@ -4,7 +4,7 @@
 // "Start from my footage" productions (mode "story") keep their single-page flow: footage → scenes → AI story.
 import { useEffect, useState } from "react";
 import { createPortal } from "react-dom";
-import { assetById, fileUrl, makeStoryCut, nowIso } from "@/lib/projectModel";
+import { MAX_TAKES, assetById, fileUrl, makeStoryCut, nowIso } from "@/lib/projectModel";
 import { aiApi } from "@/lib/client/ai";
 import { dropUnusedStock, useStoryCuts } from "@/lib/client/useStoryCuts";
 import { DEFAULT_IMAGE_STYLE, IMAGE_STYLE_PRESETS, STORY_IMAGE_PROVIDERS, STORY_STYLES, countWords, formatTime, linePiece, segmentLength, speakSeconds, styleById, wordBudget, type StoryJobView } from "@/lib/storyCut";
@@ -176,6 +176,7 @@ export function ProductionStudio() {
 
   // A take shown big (picture or the clip's part), above the line window.
   const [fullView, setFullView] = useState<StoryCutSegment | null>(null);
+  const [pickAssetFor, setPickAssetFor] = useState<ID | null>(null);
   // ← / → step through lines while the line window is open (not while typing).
   useEffect(() => {
     if (!openLineId || !cut || fullView) return;
@@ -488,7 +489,7 @@ export function ProductionStudio() {
         frames: [], description: `My own ${asset.kind === "image" ? "picture" : "clip"}: ${asset.name}`, narration: "", skip: false,
       };
       c.segments.push(seg);
-      l.options = [seg.id, ...(l.sceneId ? [l.sceneId] : []), ...l.options.filter(o => o !== l.sceneId)].slice(0, 5);
+      l.options = [seg.id, ...(l.sceneId ? [l.sceneId] : []), ...l.options.filter(o => o !== l.sceneId)].slice(0, MAX_TAKES);
       l.sceneId = seg.id;
       l.offset = 0;
       l.fit = "";
@@ -509,6 +510,21 @@ export function ProductionStudio() {
     }
   }
 
+  /** A video or picture already in this project's assets, put on one line (tagged as the creator's own choice, so checks never swap it). */
+  async function assetOwnClip(lineId: ID, assetId: ID) {
+    const a = assetById(project, assetId);
+    if (!a) return;
+    if (!a.tags.includes("own-clip")) ws.mutate(d => { const x = d.assets.find(y => y.id === assetId); if (x && !x.tags.includes("own-clip")) x.tags.push("own-clip"); });
+    await putOwnClip(lineId, a);
+  }
+
+  function renderAssetPick() {
+    if (!pickAssetFor || !cut) return null;
+    const n = cut.lines.findIndex(l => l.id === pickAssetFor) + 1;
+    return <AssetPicker kinds={["video", "image"]} newestFirst single title={`Choose a video or picture for line ${n}`}
+      onPick={ids => { if (ids[0]) void assetOwnClip(pickAssetFor, ids[0]); }} onClose={() => setPickAssetFor(null)} />;
+  }
+
   async function libraryOwnClip(lineId: ID, videoIds: ID[]) {
     let picked: Asset | undefined;
     await ws.importFromLibrary(videoIds.slice(0, 1), (_d, all) => {
@@ -527,6 +543,7 @@ export function ProductionStudio() {
           {busy === `line:${l.id}` ? "Uploading…" : "Upload a video or picture…"}
           <input type="file" accept="video/*,image/*" hidden disabled={!!busy} onChange={e => { const f = e.target.files?.[0]; e.target.value = ""; if (f) void uploadOwnClip(l.id, f); }} />
         </label>
+        <button type="button" className="button secondary" disabled={!!busy} onClick={() => setPickAssetFor(l.id)}>Pick from Assets</button>
         <LibraryPickButton label="Pick from Footage" onPick={ids => libraryOwnClip(l.id, ids)} />
       </div>
       <small className="muted">It replaces this line&apos;s clip only; the old one stays as an alternative. “Check clips with AI” rates it but never swaps it.</small>
@@ -921,7 +938,7 @@ export function ProductionStudio() {
                   return (
                     <div key={a.id} className="take">
                       <button type="button" className="take-img" title={`Use this ${t.isImage ? "picture" : "video"} for line ${i + 1}`}
-                        onClick={() => editLine(l.id, x => { x.sceneId = a.id; x.offset = 0; x.fit = ""; }, "Changed a line's clip")}>
+                        onClick={() => editLine(l.id, x => { x.options = [...(x.sceneId ? [x.sceneId] : []), ...x.options.filter(o => o !== a.id && o !== x.sceneId)].slice(0, MAX_TAKES); x.sceneId = a.id; x.offset = 0; x.fit = ""; }, "Changed a line's clip")}>
                         {/* eslint-disable-next-line @next/next/no-img-element */}
                         {src ? <img src={src} alt="" loading="lazy" /> : <span className="muted">No preview</span>}
                         {renderKindBadge(t.isImage)}
@@ -1561,6 +1578,7 @@ export function ProductionStudio() {
         </Modal>
       )}
       {renderFullView()}
+      {renderAssetPick()}
     </>;
   };
 

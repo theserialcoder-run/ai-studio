@@ -142,6 +142,9 @@ export function assetKindFromMime(mime: string): AssetKind {
   return "other";
 }
 
+/** Other takes kept per script line (older ones fall off the list). */
+export const MAX_TAKES = 12;
+
 export function normalizeProject(raw: unknown): Project {
   const r = (raw && typeof raw === "object" ? raw : {}) as Record<string, unknown>;
   const t = nowIso();
@@ -255,7 +258,7 @@ export function normalizeProject(raw: unknown): Project {
       lines: arr(c.lines).map(l => ({
         id: id(l.id), text: str(l.text),
         sceneId: segIds.has(str(l.sceneId)) ? str(l.sceneId) : null,
-        options: strArr(l.options).filter(o => segIds.has(o)).slice(0, 5),
+        options: strArr(l.options).filter(o => segIds.has(o)).slice(0, MAX_TAKES),
         offset: Math.min(600, Math.max(0, num(l.offset, 0))),
         fit: l.fit === "good" || l.fit === "loose" || l.fit === "poor" ? l.fit : "" as const,
         ...(str(l.fitNote) && (l.fit === "good" || l.fit === "loose" || l.fit === "poor") ? { fitNote: str(l.fitNote).slice(0, 300) } : {}),

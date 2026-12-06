@@ -132,3 +132,5 @@ This is a functional single-user local workspace, not a finished production syst
 
 ## Development rule
 Update this file after every meaningful change. Keep provider integrations behind server-side adapters. Never trigger paid GPU inference without an explicit user action and clear cost indication.
+
+- Dec 2026: line window "Pick from Assets" (any project video/picture on a line, tagged own-clip; searchable, newest-first picker); clicking another take keeps the old clip as a take (up to 12 takes per line, was 5); Asset library Select mode with bulk delete.

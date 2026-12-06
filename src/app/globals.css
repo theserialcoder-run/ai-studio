@@ -765,7 +765,12 @@ button.stat-card:hover { border-color: var(--gold); box-shadow: var(--glow-gold)
 
 /* Asset library */
 .asset-grid { display: grid; grid-template-columns: repeat(auto-fill, minmax(180px, 1fr)); gap: 12px; }
-.asset-card { display: block; padding: 0; text-align: left; background: var(--panel); border: 1px solid var(--line); border-radius: 6px; overflow: hidden; color: var(--text); }
+.asset-card { position: relative; display: block; padding: 0; text-align: left; background: var(--panel); border: 1px solid var(--line); border-radius: 6px; overflow: hidden; color: var(--text); }
+.asset-card.selected { border-color: var(--gold); box-shadow: 0 0 0 2px var(--gold), var(--glow-gold); }
+.asset-check { position: absolute; top: 8px; left: 8px; z-index: 2; width: 26px; height: 26px; display: grid; place-items: center; border-radius: 50%; border: 2px solid var(--gold); background: rgba(0, 0, 0, 0.6); color: var(--bg); font-weight: 700; }
+.asset-card.selected .asset-check { background: var(--gold); }
+.select-bar { display: flex; align-items: center; gap: 12px; flex-wrap: wrap; }
+.select-bar .grow { flex: 1; }
 .asset-card:hover { border-color: #4a4535; }
 .asset-card .asset-preview { height: 130px; }
 .asset-card-body { display: block; padding: 10px 12px 12px; }
@@ -782,6 +787,7 @@ button.stat-card:hover { border-color: var(--gold); box-shadow: var(--glow-gold)
 .modal.wide { width: min(980px, 100%); }
 .modal h3 { font-family: var(--font-display); letter-spacing: -0.2px; font-size: var(--fs-lg); font-weight: 700; margin: 0; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
 .modal-actions { margin-top: 18px; }
+.picker-search { margin-bottom: 12px; }
 .picker-grid { display: grid; grid-template-columns: repeat(auto-fill, minmax(140px, 1fr)); gap: 10px; }
 .picker-item { padding: 0; background: #141411; border: 2px solid var(--line); border-radius: 6px; overflow: hidden; color: var(--text); text-align: left; }
 .picker-item.selected { border-color: var(--gold); box-shadow: var(--glow-gold); }
