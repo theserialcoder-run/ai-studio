@@ -93,6 +93,8 @@ export function ProductionStudio() {
   const [planning, setPlanning] = useState(false);
   const [addId, setAddId] = useState("");
   const [pickLineId, setPickLineId] = useState<ID | null>(null);
+  /** The video whose scenes the scene picker shows (null = the list of videos). */
+  const [pickVideoId, setPickVideoId] = useState<ID | null>(null);
   // Visuals: the storyboard filter and the line open in the editor window.
   const [lineFilter, setLineFilter] = useState<"all" | "weak" | "none">("all");
   const [openLineId, setOpenLineId] = useState<ID | null>(null);
@@ -525,6 +527,15 @@ export function ProductionStudio() {
       onPick={ids => { if (ids[0]) void assetOwnClip(pickAssetFor, ids[0]); }} onClose={() => setPickAssetFor(null)} />;
   }
 
+  /** Removes a script line (narration + its clip from the video) after the user confirms; clip files stay in Assets. */
+  function removeLine(l: StoryCutLine) {
+    if (!cut) return;
+    const n = cut.lines.findIndex(x => x.id === l.id) + 1;
+    const text = l.text.trim();
+    if (!confirm(`Remove line ${n} from the video?${text ? `\n\n“${text.length > 140 ? `${text.slice(0, 140)}…` : text}”` : ""}\n\nIts narration and clip leave the video (the clip files stay in Assets).`)) return;
+    editCut(x => { x.lines = x.lines.filter(y => y.id !== l.id); }, "Removed a script line");
+  }
+
   async function libraryOwnClip(lineId: ID, videoIds: ID[]) {
     let picked: Asset | undefined;
     await ws.importFromLibrary(videoIds.slice(0, 1), (_d, all) => {
@@ -925,7 +936,7 @@ export function ProductionStudio() {
             <button className="tiny-button" disabled={i === 0} onClick={() => moveLine(i, -1)} aria-label="Move up">↑</button>
             <button className="tiny-button" disabled={i === c.lines.length - 1} onClick={() => moveLine(i, 1)} aria-label="Move down">↓</button>
             <button className="tiny-button" onClick={() => editCut(x => { x.lines.splice(i + 1, 0, { id: newId(), text: "", sceneId: null, options: [], offset: 0, fit: "", query: "", stock: [] }); }, "Added a script line")}>+ Line below</button>
-            <button className="tiny-button danger-text" onClick={() => editCut(x => { x.lines = x.lines.filter(y => y.id !== l.id); }, "Removed a script line")}>Remove</button>
+            <button className="tiny-button danger-text" onClick={() => removeLine(l)}>Remove</button>
           </div>
         </div>
           {alternatives.length > 0 && (
@@ -1018,7 +1029,7 @@ export function ProductionStudio() {
             <button className="tiny-button" disabled={i === 0} onClick={() => moveLine(i, -1)} aria-label="Move up">↑</button>
             <button className="tiny-button" disabled={i === c.lines.length - 1} onClick={() => moveLine(i, 1)} aria-label="Move down">↓</button>
             <button className="tiny-button" onClick={() => editCut(x => { x.lines.splice(i + 1, 0, { id: newId(), text: "", sceneId: null, options: [], offset: 0, fit: "", query: "", stock: [] }); }, "Added a script line")}>+ Line below</button>
-            <button className="tiny-button danger-text" onClick={() => editCut(x => { x.lines = x.lines.filter(y => y.id !== l.id); }, "Removed a script line")}>Remove</button>
+            <button className="tiny-button danger-text" onClick={() => removeLine(l)}>Remove</button>
           </div>
         </div>
       </div>
@@ -1040,23 +1051,60 @@ export function ProductionStudio() {
     return [...new Set(out)].join("\n");
   }
 
+  /** Choose a scene for a line in two steps: first the video, then only that video's scenes. */
   function renderScenePicker(c: StoryCut) {
     const line = c.lines.find(l => l.id === pickLineId);
     if (!line) return null;
+    const close = () => { setPickLineId(null); setPickVideoId(null); };
     const usedElsewhere = new Set(c.lines.filter(l => l.id !== line.id && l.sceneId).map(l => l.sceneId));
+    const sceneNo = new Map(c.segments.map((s, i) => [s.id, i + 1]));
+    const videos: { assetId: ID; scenes: StoryCutSegment[] }[] = [];
+    for (const s of c.segments) {
+      const v = videos.find(x => x.assetId === s.assetId);
+      if (v) v.scenes.push(s); else videos.push({ assetId: s.assetId, scenes: [s] });
+    }
+    const currentVideo = c.segments.find(s => s.id === line.sceneId)?.assetId ?? null;
+    const videoId = videos.length === 1 ? videos[0].assetId : pickVideoId;
+    const video = videos.find(v => v.assetId === videoId);
+    const name = (assetId: ID) => assetById(project, assetId)?.name ?? "Missing file";
+    const choose = (s: StoryCutSegment) => {
+      editLine(line.id, x => {
+        if (x.sceneId === s.id) return;
+        x.options = [...(x.sceneId ? [x.sceneId] : []), ...x.options.filter(o => o !== s.id && o !== x.sceneId)].slice(0, MAX_TAKES);
+        x.sceneId = s.id; x.offset = 0; x.fit = "";
+      }, "Changed a line's scene");
+      close();
+    };
     return (
-      <Modal title="Choose a scene for this line" onClose={() => setPickLineId(null)} wide>
+      <Modal title={video ? `Choose a scene · ${name(video.assetId)}` : "Choose a video for this line"} onClose={close} wide>
         <p className="small">“{line.text || "(empty line)"}”</p>
-        <div className="scene-picker">
-          {c.segments.map((s, i) => (
-            <button key={s.id} type="button" className={`scene-pick${s.id === line.sceneId ? " selected" : ""}`}
-              onClick={() => { editLine(line.id, x => { if (x.sceneId !== s.id) { x.sceneId = s.id; x.offset = 0; x.fit = ""; } }, "Changed a line's scene"); setPickLineId(null); }}>
-              {renderThumb(s)}
-              <small><b>Scene {i + 1}</b> · {segmentLength(s).toFixed(1)} s{usedElsewhere.has(s.id) ? " · used" : ""}</small>
-              <small className="muted">{s.description || "No description"}</small>
-            </button>
-          ))}
-        </div>
+        {!video ? (
+          <div className="scene-picker">
+            {videos.map(v => {
+              const used = v.scenes.filter(s => usedElsewhere.has(s.id)).length;
+              return (
+                <button key={v.assetId} type="button" className={`scene-pick${v.assetId === currentVideo ? " selected" : ""}`} onClick={() => setPickVideoId(v.assetId)}>
+                  {renderThumb(v.scenes[0])}
+                  <small><b title={name(v.assetId)}>{name(v.assetId)}</b></small>
+                  <small className="muted">{v.scenes.length} scene{v.scenes.length === 1 ? "" : "s"}{used ? ` · ${used} used` : ""}{v.assetId === currentVideo ? " · this line's video" : ""}</small>
+                </button>
+              );
+            })}
+          </div>
+        ) : (
+          <>
+            {videos.length > 1 && <div className="button-row"><button type="button" className="tiny-button" onClick={() => setPickVideoId(null)}>← All videos ({videos.length})</button></div>}
+            <div className="scene-picker">
+              {video.scenes.map(s => (
+                <button key={s.id} type="button" className={`scene-pick${s.id === line.sceneId ? " selected" : ""}`} onClick={() => choose(s)}>
+                  {renderThumb(s)}
+                  <small><b>Scene {sceneNo.get(s.id)}</b> · {segmentLength(s).toFixed(1)} s{usedElsewhere.has(s.id) ? " · used" : ""}</small>
+                  <small className="muted">{s.description || "No description"}</small>
+                </button>
+              ))}
+            </div>
+          </>
+        )}
       </Modal>
     );
   }
