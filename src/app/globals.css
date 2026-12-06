@@ -769,6 +769,8 @@ button.stat-card:hover { border-color: var(--gold); box-shadow: var(--glow-gold)
 .asset-card.selected { border-color: var(--gold); box-shadow: 0 0 0 2px var(--gold), var(--glow-gold); }
 .asset-check { position: absolute; top: 8px; left: 8px; z-index: 2; width: 26px; height: 26px; display: grid; place-items: center; border-radius: 50%; border: 2px solid var(--gold); background: rgba(0, 0, 0, 0.6); color: var(--bg); font-weight: 700; }
 .asset-card.selected .asset-check { background: var(--gold); }
+.picker-select-bar { align-items: center; margin-bottom: 10px; }
+.scene-pick { position: relative; }
 .select-bar { display: flex; align-items: center; gap: 12px; flex-wrap: wrap; }
 .select-bar .grow { flex: 1; }
 .asset-card:hover { border-color: #4a4535; }

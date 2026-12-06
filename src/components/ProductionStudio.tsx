@@ -95,6 +95,8 @@ export function ProductionStudio() {
   const [pickLineId, setPickLineId] = useState<ID | null>(null);
   /** The video whose scenes the scene picker shows (null = the list of videos). */
   const [pickVideoId, setPickVideoId] = useState<ID | null>(null);
+  /** Clips ticked for deletion in the scene picker (asset ids); null = not selecting. */
+  const [pickDelete, setPickDelete] = useState<Set<ID> | null>(null);
   // Visuals: the storyboard filter and the line open in the editor window.
   const [lineFilter, setLineFilter] = useState<"all" | "weak" | "none">("all");
   const [openLineId, setOpenLineId] = useState<ID | null>(null);
@@ -1064,7 +1066,7 @@ export function ProductionStudio() {
   function renderScenePicker(c: StoryCut) {
     const line = c.lines.find(l => l.id === pickLineId);
     if (!line) return null;
-    const close = () => { setPickLineId(null); setPickVideoId(null); };
+    const close = () => { setPickLineId(null); setPickVideoId(null); setPickDelete(null); };
     const usedElsewhere = new Set(c.lines.filter(l => l.id !== line.id && l.sceneId).map(l => l.sceneId));
     const sceneNo = new Map(c.segments.map((s, i) => [s.id, i + 1]));
     const videos: { assetId: ID; scenes: StoryCutSegment[] }[] = [];
@@ -1076,6 +1078,23 @@ export function ProductionStudio() {
     const videoId = videos.length === 1 ? videos[0].assetId : pickVideoId;
     const video = videos.find(v => v.assetId === videoId);
     const name = (assetId: ID) => assetById(project, assetId)?.name ?? "Missing file";
+    // A clip that is a line's current picture/video can't be deleted here (the line would lose it).
+    const onLine = new Map<ID, number>();
+    c.lines.forEach((l, i) => { const a = c.segments.find(s => s.id === l.sceneId)?.assetId; if (a && !onLine.has(a)) onLine.set(a, i + 1); });
+    const deleteTicked = () => {
+      if (!pickDelete?.size) return;
+      const ids = [...pickDelete].filter(a => !onLine.has(a));
+      if (!confirm(`Delete ${ids.length} clip${ids.length === 1 ? "" : "s"} from this ${noun}?\n\nThey leave every line's other takes. Downloaded stock clips and AI pictures are also deleted from Assets (their files go); your own videos stay in Assets.`)) return;
+      editCut(x => {
+        const gone = new Set(x.segments.filter(s => ids.includes(s.assetId)).map(s => s.id));
+        x.segments = x.segments.filter(s => !gone.has(s.id));
+        x.sources = x.sources.filter(s => !ids.includes(s.assetId));
+        for (const l of x.lines) l.options = l.options.filter(o => !gone.has(o));
+      }, `Deleted ${ids.length} clips from a ${noun}`);
+      ws.mutate(d => dropUnusedStock(d, ids));
+      setPickDelete(null);
+      notify(`Deleted ${ids.length} clip${ids.length === 1 ? "" : "s"}.`);
+    };
     const choose = (s: StoryCutSegment) => {
       editLine(line.id, x => {
         if (x.sceneId === s.id) return;
@@ -1087,20 +1106,35 @@ export function ProductionStudio() {
     return (
       <Modal title={video ? `Choose a scene · ${name(video.assetId)}` : "Choose a video for this line"} onClose={close} wide>
         <p className="small">“{line.text || "(empty line)"}”</p>
-        {!video ? (
+        {!video ? (<>
+          <div className="button-row picker-select-bar">
+            {pickDelete
+              ? <>
+                  <strong>{pickDelete.size} ticked</strong>
+                  <button type="button" className="tiny-button" onClick={() => setPickDelete(new Set(videos.map(v => v.assetId).filter(a => !onLine.has(a))))}>Tick all not on a line</button>
+                  <button type="button" className="button secondary danger-text" disabled={!pickDelete.size} onClick={deleteTicked}>Delete {pickDelete.size || ""} ticked</button>
+                  <button type="button" className="tiny-button" onClick={() => setPickDelete(null)}>Done</button>
+                </>
+              : <button type="button" className="tiny-button" onClick={() => setPickDelete(new Set())}>Select clips to delete</button>}
+          </div>
           <div className="scene-picker">
             {videos.map(v => {
               const used = v.scenes.filter(s => usedElsewhere.has(s.id)).length;
+              const line = onLine.get(v.assetId);
+              const ticked = !!pickDelete?.has(v.assetId);
               return (
-                <button key={v.assetId} type="button" className={`scene-pick${v.assetId === currentVideo ? " selected" : ""}`} onClick={() => setPickVideoId(v.assetId)}>
+                <button key={v.assetId} type="button" disabled={!!pickDelete && !!line} title={pickDelete && line ? `On line ${line}: change that line's clip first` : undefined}
+                  className={`scene-pick${pickDelete ? ticked ? " selected" : "" : v.assetId === currentVideo ? " selected" : ""}`}
+                  onClick={() => pickDelete ? setPickDelete(d => { const n = new Set(d); if (n.has(v.assetId)) n.delete(v.assetId); else n.add(v.assetId); return n; }) : setPickVideoId(v.assetId)}>
+                  {pickDelete && <span className="asset-check" aria-hidden="true">{ticked ? "✓" : ""}</span>}
                   {renderThumb(v.scenes[0])}
                   <small><b title={name(v.assetId)}>{name(v.assetId)}</b></small>
-                  <small className="muted">{v.scenes.length} scene{v.scenes.length === 1 ? "" : "s"}{used ? ` · ${used} used` : ""}{v.assetId === currentVideo ? " · this line's video" : ""}</small>
+                  <small className="muted">{v.scenes.length} scene{v.scenes.length === 1 ? "" : "s"}{line ? ` · on line ${line}` : used ? ` · ${used} used` : ""}{v.assetId === currentVideo ? " · this line's video" : ""}</small>
                 </button>
               );
             })}
           </div>
-        ) : (
+        </>) : (
           <>
             {videos.length > 1 && <div className="button-row"><button type="button" className="tiny-button" onClick={() => setPickVideoId(null)}>← All videos ({videos.length})</button></div>}
             <div className="scene-picker">
