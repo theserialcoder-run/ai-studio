@@ -479,25 +479,30 @@ interface OwnCandidate { asset: Asset; segment: StoryCutSegment | null; thumb: s
 async function ownCandidates(projectId: string, project: Awaited<ReturnType<typeof readProject>>, cut: StoryCut, scene: string, onLines: Set<string>, signal?: AbortSignal): Promise<OwnCandidate[]> {
   const want = matchWords(scene);
   if (!want.size) return [];
+  // Files with scenes in this cut are compared scene by scene (a long video of your own has many moments); others as a whole.
+  const usedScenes = new Set(cut.lines.map(l => l.sceneId).filter(Boolean));
   const ranked = project.assets
     // Copyrighted YouTube downloads stay out on a monetized channel (the creator can still pick one by hand).
     .filter(a => (a.kind === "video" || a.kind === "image") && !onLines.has(a.id) && !a.tags.includes("ai-image") && !a.tags.includes("generated")
       && !a.tags.includes("copyrighted") && !/youtube|^ytdown/i.test(a.name))
-    .map(a => {
-      const descs = cut.segments.filter(s => s.assetId === a.id).map(s => s.description).join(" ");
-      const have = matchWords(`${a.name} ${a.tags.join(" ")} ${a.notes} ${descs}`);
+    .flatMap(a => {
+      const base = `${a.name} ${a.tags.join(" ")} ${a.notes}`;
+      const scenes = cut.segments.filter(s => s.assetId === a.id && !s.skip && !usedScenes.has(s.id));
+      return scenes.length ? scenes.map(segment => ({ a, segment, text: `${base} ${segment.description}` })) : [{ a, segment: null as StoryCutSegment | null, text: base }];
+    })
+    .map(x => {
+      const have = matchWords(x.text);
       let score = 0;
       for (const w of want) if (have.has(w)) score++;
-      return { a, score };
+      return { ...x, score };
     })
     .filter(x => x.score >= 2)
     .sort((x, y) => y.score - x.score)
     .slice(0, 3);
   const out: OwnCandidate[] = [];
-  for (const { a } of ranked) {
+  for (const { a, segment } of ranked) {
     throwIfAborted(signal);
     try {
-      const segment = cut.segments.find(s => s.assetId === a.id) ?? null;
       const frame = segment?.frames.find(Boolean);
       if (frame && await fs.stat(path.join(framesDir(projectId), frame)).then(() => true, () => false)) {
         out.push({ asset: a, segment, thumb: frame, duration: segment!.end - segment!.start });

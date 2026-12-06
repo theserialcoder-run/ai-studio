@@ -580,9 +580,9 @@ export function ProductionStudio() {
           {(["picture", "stock"] as const).map(v => <button key={v} type="button" className={`chip${l.visual === v ? " on" : ""}`} aria-pressed={l.visual === v}
             onClick={() => editLine(l.id, x => { x.visual = v; }, "Changed a line's visual")}>{v === "picture" ? "AI picture" : "Stock clip"}</button>)}
         </div>
-        {l.visual === "stock"
-          ? <button className="button secondary" disabled={!!busy || blocked} onClick={() => void start("restock", { lineIds: [l.id] })}>Find a stock clip</button>
-          : <button className="button secondary" disabled={!!busy || blocked || !l.shot?.trim()} onClick={() => imagine(undefined, undefined, undefined, [l.id])}>Draw this picture</button>}
+        <button className="button secondary" disabled={!!busy || blocked} title="Looks through your Assets (and the scenes of your own videos) and Pixabay for this shot, and puts the best match on the line. The current clip stays as another take."
+          onClick={() => void start("restock", { lineIds: [l.id] })}>Find a clip</button>
+        {l.visual !== "stock" && <button className="button secondary" disabled={!!busy || blocked || !l.shot?.trim()} onClick={() => imagine(undefined, undefined, undefined, [l.id])}>Draw this picture</button>}
       </div>
       {renderLive(cutJobs.find(j => j.status === "running" && ["imagine", "restock", "ytclips", "check", "auto", "stock"].includes(j.kind)))}
     </div>;
