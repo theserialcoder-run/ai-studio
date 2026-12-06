@@ -97,15 +97,6 @@ export function AssetLibrary() {
         <button type="button" className="button secondary" onClick={() => selecting ? stopSelecting() : setSelecting(true)}>{selecting ? "Done" : "Select"}</button>
       </div>
 
-      {selecting && (
-        <div className="panel select-bar">
-          <strong>{picked.length} selected</strong>
-          <button type="button" className="tiny-button" disabled={!list.length} onClick={() => setSelected(new Set([...selected, ...list.map(a => a.id)]))}>Select all {list.length} shown</button>
-          <button type="button" className="tiny-button" disabled={!picked.length} onClick={() => setSelected(new Set())}>Clear</button>
-          <span className="grow" />
-          <button type="button" className="button secondary danger-text" disabled={!picked.length} onClick={deleteSelected}>Delete {picked.length || ""} selected</button>
-        </div>
-      )}
 
       {list.length === 0
         ? <EmptyState>{project.assets.length ? "No files match these filters." : "No files yet. Upload images, videos, audio or documents."}</EmptyState>
@@ -123,6 +114,24 @@ export function AssetLibrary() {
               </button>
             ))}
           </div>}
+
+      {project.assets.length > 0 && (
+        // Pinned to the bottom of the window, so selecting and deleting never needs a scroll back up.
+        <div className={`panel select-bar${selecting ? " on" : ""}`}>
+          {selecting ? <>
+            <strong>{picked.length} selected</strong>
+            <button type="button" className="tiny-button" disabled={!list.length} onClick={() => setSelected(new Set([...selected, ...list.map(a => a.id)]))}>Select all {list.length} shown</button>
+            <button type="button" className="tiny-button" disabled={!picked.length} onClick={() => setSelected(new Set())}>Clear</button>
+            <span className="grow" />
+            <button type="button" className="button secondary danger-text" disabled={!picked.length} onClick={deleteSelected}>Delete {picked.length || ""} selected</button>
+            <button type="button" className="button secondary" onClick={stopSelecting}>Done</button>
+          </> : <>
+            <span className="muted small">Click a file to open it.</span>
+            <span className="grow" />
+            <button type="button" className="button secondary" onClick={() => setSelecting(true)}>Select files</button>
+          </>}
+        </div>
+      )}
 
       {open && <AssetDetail key={open.id} asset={open} onClose={() => setOpenId(null)} />}
     </div>

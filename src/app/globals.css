@@ -771,7 +771,8 @@ button.stat-card:hover { border-color: var(--gold); box-shadow: var(--glow-gold)
 .asset-card.selected .asset-check { background: var(--gold); }
 .picker-select-bar { align-items: center; margin-bottom: 10px; }
 .scene-pick { position: relative; }
-.select-bar { display: flex; align-items: center; gap: 12px; flex-wrap: wrap; }
+.select-bar { display: flex; align-items: center; gap: 12px; flex-wrap: wrap; position: sticky; bottom: 12px; z-index: 6; margin-top: 16px; padding: 10px 14px; box-shadow: 0 8px 28px rgba(0, 0, 0, 0.55); }
+.select-bar.on { border-color: var(--gold); }
 .select-bar .grow { flex: 1; }
 .asset-card:hover { border-color: #4a4535; }
 .asset-card .asset-preview { height: 130px; }
