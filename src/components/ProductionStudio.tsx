@@ -765,6 +765,15 @@ export function ProductionStudio() {
       if (j < 0 || j >= c.lines.length) return;
       [c.lines[index], c.lines[j]] = [c.lines[j], c.lines[index]];
     }, "Reordered script lines");
+    notify(`Moved line ${index + 1} to place ${index + dir + 1}. Its text and clip moved together; nothing was removed.`);
+  }
+
+  /** Inserts an empty line after `index` and opens it, so it's clear the new line is the empty one. */
+  function addLineBelow(index: number) {
+    const id = newId();
+    editCut(x => { x.lines.splice(index + 1, 0, { id, text: "", sceneId: null, options: [], offset: 0, fit: "", query: "", stock: [] }); }, "Added a script line");
+    if (openLineId) setOpenLineId(id);
+    notify(`Added an empty line ${index + 2}. Later lines moved down one number (their clips stay with them). Type its narration, or Remove it.`);
   }
 
   function findStock() {
@@ -933,9 +942,9 @@ export function ProductionStudio() {
             <textarea className="field textarea-small" value={l.text} onChange={e => editLine(l.id, x => { x.text = e.target.value; x.fit = ""; })} />
           </label>
           <div className="row-actions">
-            <button className="tiny-button" disabled={i === 0} onClick={() => moveLine(i, -1)} aria-label="Move up">↑</button>
-            <button className="tiny-button" disabled={i === c.lines.length - 1} onClick={() => moveLine(i, 1)} aria-label="Move down">↓</button>
-            <button className="tiny-button" onClick={() => editCut(x => { x.lines.splice(i + 1, 0, { id: newId(), text: "", sceneId: null, options: [], offset: 0, fit: "", query: "", stock: [] }); }, "Added a script line")}>+ Line below</button>
+            <button className="tiny-button" disabled={i === 0} onClick={() => moveLine(i, -1)} title="Move this line (text and clip) one place earlier" aria-label="Move this line earlier">↑ Earlier</button>
+            <button className="tiny-button" disabled={i === c.lines.length - 1} onClick={() => moveLine(i, 1)} title="Move this line (text and clip) one place later" aria-label="Move this line later">↓ Later</button>
+            <button className="tiny-button" title="Insert a new, empty narration line after this one (all later lines move down one number)" onClick={() => addLineBelow(i)}>+ New line below</button>
             <button className="tiny-button danger-text" onClick={() => removeLine(l)}>Remove</button>
           </div>
         </div>
@@ -1026,9 +1035,9 @@ export function ProductionStudio() {
             <textarea className="field textarea-small" value={l.text} onChange={e => editLine(l.id, x => { x.text = e.target.value; x.fit = ""; })} />
           </label>
           <div className="row-actions">
-            <button className="tiny-button" disabled={i === 0} onClick={() => moveLine(i, -1)} aria-label="Move up">↑</button>
-            <button className="tiny-button" disabled={i === c.lines.length - 1} onClick={() => moveLine(i, 1)} aria-label="Move down">↓</button>
-            <button className="tiny-button" onClick={() => editCut(x => { x.lines.splice(i + 1, 0, { id: newId(), text: "", sceneId: null, options: [], offset: 0, fit: "", query: "", stock: [] }); }, "Added a script line")}>+ Line below</button>
+            <button className="tiny-button" disabled={i === 0} onClick={() => moveLine(i, -1)} title="Move this line (text and clip) one place earlier" aria-label="Move this line earlier">↑ Earlier</button>
+            <button className="tiny-button" disabled={i === c.lines.length - 1} onClick={() => moveLine(i, 1)} title="Move this line (text and clip) one place later" aria-label="Move this line later">↓ Later</button>
+            <button className="tiny-button" title="Insert a new, empty narration line after this one (all later lines move down one number)" onClick={() => addLineBelow(i)}>+ New line below</button>
             <button className="tiny-button danger-text" onClick={() => removeLine(l)}>Remove</button>
           </div>
         </div>
