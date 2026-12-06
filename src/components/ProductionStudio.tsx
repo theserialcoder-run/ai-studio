@@ -895,6 +895,19 @@ export function ProductionStudio() {
             </>}
             {previewId === l.id && <button className="tiny-button" onClick={() => setPreviewId(null)} title="Stop the video and show the picture again">✕ Close video</button>}
           </div>
+        </div>
+        <div className="scene-cut-text">
+          <label>
+            <span className="label-row">LINE {i + 1}<span className={`budget${fit}`} title="Speaking time vs. scene length. The video follows the voice; a line longer than its scene runs on past the scene's cut.">{speak.toFixed(1)} s{seg ? ` / ${len.toFixed(1)} s scene` : ""}</span></span>
+            <textarea className="field textarea-small" value={l.text} onChange={e => editLine(l.id, x => { x.text = e.target.value; x.fit = ""; })} />
+          </label>
+          <div className="row-actions">
+            <button className="tiny-button" disabled={i === 0} onClick={() => moveLine(i, -1)} aria-label="Move up">↑</button>
+            <button className="tiny-button" disabled={i === c.lines.length - 1} onClick={() => moveLine(i, 1)} aria-label="Move down">↓</button>
+            <button className="tiny-button" onClick={() => editCut(x => { x.lines.splice(i + 1, 0, { id: newId(), text: "", sceneId: null, options: [], offset: 0, fit: "", query: "", stock: [] }); }, "Added a script line")}>+ Line below</button>
+            <button className="tiny-button danger-text" onClick={() => editCut(x => { x.lines = x.lines.filter(y => y.id !== l.id); }, "Removed a script line")}>Remove</button>
+          </div>
+        </div>
           {alternatives.length > 0 && (
             <div className="takes">
               <span className="field-label">OTHER TAKES FOR THIS LINE ({alternatives.length}) · CLICK ONE TO USE IT</span>
@@ -920,19 +933,6 @@ export function ProductionStudio() {
               </div>
             </div>
           )}
-        </div>
-        <div className="scene-cut-text">
-          <label>
-            <span className="label-row">LINE {i + 1}<span className={`budget${fit}`} title="Speaking time vs. scene length. The video follows the voice; a line longer than its scene runs on past the scene's cut.">{speak.toFixed(1)} s{seg ? ` / ${len.toFixed(1)} s scene` : ""}</span></span>
-            <textarea className="field textarea-small" value={l.text} onChange={e => editLine(l.id, x => { x.text = e.target.value; x.fit = ""; })} />
-          </label>
-          <div className="row-actions">
-            <button className="tiny-button" disabled={i === 0} onClick={() => moveLine(i, -1)} aria-label="Move up">↑</button>
-            <button className="tiny-button" disabled={i === c.lines.length - 1} onClick={() => moveLine(i, 1)} aria-label="Move down">↓</button>
-            <button className="tiny-button" onClick={() => editCut(x => { x.lines.splice(i + 1, 0, { id: newId(), text: "", sceneId: null, options: [], offset: 0, fit: "", query: "", stock: [] }); }, "Added a script line")}>+ Line below</button>
-            <button className="tiny-button danger-text" onClick={() => editCut(x => { x.lines = x.lines.filter(y => y.id !== l.id); }, "Removed a script line")}>Remove</button>
-          </div>
-        </div>
       </div>
     );
   }
@@ -1464,23 +1464,28 @@ export function ProductionStudio() {
     return <span className={`kind-badge ${isImage ? "pic" : "vid"}`}>{isImage ? "PICTURE" : "VIDEO"}</span>;
   }
 
-  /** Numbered pages at the top of the line window: every line, marked picture / video / empty. */
+  /** Pager pinned to the bottom of the line window: ← Prev · 1 … 25 26 [27] 28 29 … 30 · Next →, the same size for 10 or 1,000 lines. */
   function renderLinePager(index: number, c: StoryCut, moveTo: (i: number) => void) {
+    const n = c.lines.length;
+    const keep = [...new Set([0, n - 1, ...[-2, -1, 0, 1, 2].map(d => index + d)])].filter(k => k >= 0 && k < n).sort((x, y) => x - y);
+    const items: (number | "gap")[] = [];
+    keep.forEach((k, at) => { if (at && k - keep[at - 1] > 1) items.push("gap"); items.push(k); });
     return (
       <nav className="line-pager" aria-label="Lines">
-        <button type="button" className="tiny-button" disabled={index <= 0} onClick={() => moveTo(index - 1)}>← Prev</button>
+        <button type="button" className="button secondary" disabled={index <= 0} onClick={() => moveTo(index - 1)}>← Prev</button>
         <div className="line-pager-pages">
-          {c.lines.map((x, k) => {
-            const s = c.segments.find(y => y.id === x.sceneId);
+          {items.map((k, at) => {
+            if (k === "gap") return <span key={`gap-${at}`} className="line-page-gap" aria-hidden="true">…</span>;
+            const s = c.segments.find(y => y.id === c.lines[k].sceneId);
             const pic = s ? assetById(project, s.assetId)?.kind === "image" : false;
             return (
-              <button key={x.id} type="button" className={`line-page${k === index ? " on" : ""}${!s ? " empty" : pic ? " pic" : " vid"}`}
-                aria-current={k === index ? "page" : undefined} title={`Line ${k + 1} · ${!s ? "no clip" : pic ? "picture" : "video"}: ${x.text.slice(0, 90)}`}
+              <button key={k} type="button" className={`line-page${k === index ? " on" : ""}${!s ? " empty" : pic ? " pic" : " vid"}`}
+                aria-current={k === index ? "page" : undefined} title={`Line ${k + 1} · ${!s ? "no clip" : pic ? "picture" : "video"}`}
                 onClick={() => moveTo(k)}>{k + 1}</button>
             );
           })}
         </div>
-        <button type="button" className="tiny-button" disabled={index >= c.lines.length - 1} onClick={() => moveTo(index + 1)}>Next →</button>
+        <button type="button" className="button primary" disabled={index >= n - 1} onClick={() => moveTo(index + 1)}>Next →</button>
       </nav>
     );
   }
@@ -1546,14 +1551,10 @@ export function ProductionStudio() {
       </div>
       {openLine && (
         <Modal title={`Line ${openIndex + 1} of ${cut.lines.length}`} wide onClose={closeLine}>
-          {renderLinePager(openIndex, cut, moveTo)}
           {renderPlannedShot(openLine)}
           {stockMode ? renderStockLine(openLine, openIndex, cut) : renderLine(openLine, openIndex, cut)}
           {renderOwnClipRow(openLine)}
-          <div className="step-footer">
-            <button className="button secondary" disabled={openIndex <= 0} onClick={() => moveTo(openIndex - 1)}>← Line {openIndex}</button>
-            <button className="button primary" disabled={openIndex >= cut.lines.length - 1} onClick={() => moveTo(openIndex + 1)}>Line {openIndex + 2} →</button>
-          </div>
+          {renderLinePager(openIndex, cut, moveTo)}
         </Modal>
       )}
       {renderFullView()}
