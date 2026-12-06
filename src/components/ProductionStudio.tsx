@@ -174,6 +174,26 @@ export function ProductionStudio() {
   const [topbarSlot, setTopbarSlot] = useState<HTMLElement | null>(null);
   useEffect(() => { setTopbarSlot(document.getElementById("topbar-slot")); }, []);
 
+  // A take shown big (picture or the clip's part), above the line window.
+  const [fullView, setFullView] = useState<StoryCutSegment | null>(null);
+  // ← / → step through lines while the line window is open (not while typing).
+  useEffect(() => {
+    if (!openLineId || !cut || fullView) return;
+    const lines = cut.lines;
+    const onKey = (e: KeyboardEvent) => {
+      const t = e.target as HTMLElement | null;
+      if (t && (t.tagName === "TEXTAREA" || t.tagName === "INPUT" || t.isContentEditable)) return;
+      const i = lines.findIndex(l => l.id === openLineId);
+      const j = e.key === "ArrowRight" ? i + 1 : e.key === "ArrowLeft" ? i - 1 : -1;
+      if (j < 0 || j >= lines.length || (e.key !== "ArrowRight" && e.key !== "ArrowLeft")) return;
+      e.preventDefault();
+      setPreviewId(null);
+      setOpenLineId(lines[j].id);
+    };
+    window.addEventListener("keydown", onKey);
+    return () => window.removeEventListener("keydown", onKey);
+  }, [openLineId, cut, fullView]);
+
   function toggleAsk(open: boolean) {
     setAskOpen(open);
     try { localStorage.setItem(ASK_AI_KEY, open ? "open" : "closed"); } catch { /* local storage may be unavailable */ }
@@ -844,7 +864,6 @@ export function ProductionStudio() {
 
   function renderLine(l: StoryCutLine, i: number, c: StoryCut) {
     const seg = c.segments.find(s => s.id === l.sceneId);
-    const segIndex = seg ? c.segments.indexOf(seg) : -1;
     const words = countWords(l.text);
     const speak = speakSeconds(l.text, c.voice.speed);
     const len = seg ? segmentLength(seg) : 0;
@@ -852,33 +871,53 @@ export function ProductionStudio() {
     const fit = !seg || !words ? "" : !piece.overruns ? " ok" : speak <= len * 1.5 ? " warn" : " over";
     const nudge = (d: number) => editLine(l.id, x => { x.offset = linePiece(piece.from + d, len, x.text, c.voice.speed).from; }, "Moved a clip's start");
     const alternatives = l.options.filter(o => o !== l.sceneId).map(o => c.segments.find(s => s.id === o)).filter((s): s is StoryCutSegment => !!s);
+    const info = takeInfo(seg);
     return (
       <div key={l.id} className="scene-cut">
         <div className="scene-cut-media">
-          {seg && previewId === l.id
+          {seg && previewId === l.id && !info.isImage
             ? <video key={`${seg.id}-${piece.from}-${piece.to}`} className="scene-cut-video" src={`${fileUrl(project.id, seg.assetId)}#t=${(seg.start + piece.from).toFixed(2)},${(seg.start + piece.to).toFixed(2)}`} controls autoPlay preload="metadata" />
-            : <button type="button" className="scene-cut-frames" onClick={() => (seg ? setPreviewId(l.id) : setPickLineId(l.id))} title={seg ? "Play the part used for this line" : "Choose a scene"}>
+            : <button type="button" className="scene-cut-frames" onClick={() => (!seg ? setPickLineId(l.id) : info.isImage ? setFullView(seg) : setPreviewId(l.id))} title={!seg ? "Choose a scene" : info.isImage ? "Show the picture full size" : "Play the part used for this line"}>
                 {/* eslint-disable-next-line @next/next/no-img-element */}
-                {seg ? <img src={stillUrl(project.id, seg.assetId, seg.start + piece.from)} alt="" loading="lazy" onError={e => { const k = seg.frames[0] && frameUrl(project.id, seg.frames[0]); if (k && !e.currentTarget.src.endsWith(k)) e.currentTarget.src = k; }} /> : renderThumb(seg)}
+                {seg ? <img src={info.isImage ? fileUrl(project.id, seg.assetId) : stillUrl(project.id, seg.assetId, seg.start + piece.from)} alt="" loading="lazy" onError={e => { const k = seg.frames[0] && frameUrl(project.id, seg.frames[0]); if (k && !e.currentTarget.src.endsWith(k)) e.currentTarget.src = k; }} /> : renderThumb(seg)}
+                {seg && renderKindBadge(info.isImage)}
               </button>}
-          <small className="muted">{seg ? `Scene ${segIndex + 1} · uses ${piece.from.toFixed(1)}–${piece.to.toFixed(1)} s of ${len.toFixed(1)} s` : "No scene chosen"}
+          <small className="muted">{seg ? `${info.isImage ? "Picture" : "Video"} · ${info.source}${info.date ? ` · ${info.date}` : ""}${info.isImage ? "" : ` · uses ${piece.from.toFixed(1)}–${piece.to.toFixed(1)} s of ${len.toFixed(1)} s`}` : "No scene chosen"}
             {l.fit && <span className={`fit-badge ${l.fit}`} title={l.fitNote ? `The AI's verdict after looking at this clip's frames. ${l.fitNote}` : "The AI's verdict after looking at this clip's frames"}>{FIT_LABEL[l.fit]}</span>}</small>
           {l.fit && l.fitNote && <small className="muted scene-desc" title={l.fitNote}>{l.fitNote}</small>}
           {seg?.description && <small className="muted scene-desc" title={seg.description}>{seg.description}</small>}
           <div className="row-actions">
+            {seg && <button className="tiny-button" onClick={() => setFullView(seg)} title="Show it big">⤢ Full view</button>}
             <button className="tiny-button" onClick={() => setPickLineId(l.id)}>Choose scene…</button>
-            {seg && <>
+            {seg && !info.isImage && <>
               <button className="tiny-button" disabled={piece.from <= 0} onClick={() => nudge(-NUDGE)} title={`Start ${NUDGE} s earlier in the scene`}>◀ Earlier</button>
               <button className="tiny-button" disabled={piece.from >= linePiece(len, len, l.text, c.voice.speed).from} onClick={() => nudge(NUDGE)} title={`Start ${NUDGE} s later in the scene`}>Later ▶</button>
             </>}
             {previewId === l.id && <button className="tiny-button" onClick={() => setPreviewId(null)} title="Stop the video and show the picture again">✕ Close video</button>}
           </div>
           {alternatives.length > 0 && (
-            <div className="alt-row" aria-label="Other suggestions">
-              {alternatives.map(a => (
-                <button key={a.id} type="button" className="alt-thumb" title={`Use scene ${c.segments.indexOf(a) + 1}: ${a.description}`}
-                  onClick={() => editLine(l.id, x => { x.sceneId = a.id; x.offset = 0; x.fit = ""; }, "Changed a line's scene")}>{renderThumb(a)}</button>
-              ))}
+            <div className="takes">
+              <span className="field-label">OTHER TAKES FOR THIS LINE ({alternatives.length}) · CLICK ONE TO USE IT</span>
+              <div className="takes-grid">
+                {alternatives.map(a => {
+                  const t = takeInfo(a);
+                  const src = takeThumb(a);
+                  return (
+                    <div key={a.id} className="take">
+                      <button type="button" className="take-img" title={`Use this ${t.isImage ? "picture" : "video"} for line ${i + 1}`}
+                        onClick={() => editLine(l.id, x => { x.sceneId = a.id; x.offset = 0; x.fit = ""; }, "Changed a line's clip")}>
+                        {/* eslint-disable-next-line @next/next/no-img-element */}
+                        {src ? <img src={src} alt="" loading="lazy" /> : <span className="muted">No preview</span>}
+                        {renderKindBadge(t.isImage)}
+                      </button>
+                      <div className="take-meta">
+                        <small className="muted">{t.source}{t.date ? ` · ${t.date}` : ""}</small>
+                        <button type="button" className="tiny-button" onClick={() => setFullView(a)} title="Show it big" aria-label="Full view">⤢</button>
+                      </div>
+                    </div>
+                  );
+                })}
+              </div>
             </div>
           )}
         </div>
@@ -920,8 +959,13 @@ export function ProductionStudio() {
         <div className="scene-cut-media">
           {seg && previewId === l.id && !isPhoto
             ? <video className="scene-cut-video" src={fileUrl(project.id, seg.assetId)} controls autoPlay preload="metadata" />
-            : <button type="button" className="scene-cut-frames" onClick={() => seg && !isPhoto && setPreviewId(l.id)} title={seg ? (isPhoto ? "Photo (gets a slow zoom)" : "Play this clip") : "No clip yet"}>{renderThumb(seg)}</button>}
-          <small className="muted">{seg ? `${isPhoto ? "Photo" : `${len.toFixed(1)} s clip`}${l.query ? ` · “${l.query}”` : ""}` : "No clip yet"}</small>
+            : <button type="button" className="scene-cut-frames" onClick={() => seg && (isPhoto ? setFullView(seg) : setPreviewId(l.id))} title={seg ? (isPhoto ? "Show the picture full size (it gets a slow zoom in the video)" : "Play this clip") : "No clip yet"}>
+                {/* eslint-disable-next-line @next/next/no-img-element */}
+                {seg ? (() => { const src = takeThumb(seg); return src ? <img src={src} alt="" loading="lazy" /> : renderThumb(seg); })() : renderThumb(seg)}
+                {seg && renderKindBadge(isPhoto)}
+              </button>}
+          <small className="muted">{seg ? `${isPhoto ? "Picture" : `Video · ${len.toFixed(1)} s`} · ${takeInfo(seg).source}${l.query ? ` · “${l.query}”` : ""}` : "No clip yet"}
+            {seg && <button type="button" className="tiny-button" onClick={() => setFullView(seg)} title="Show it big">⤢ Full view</button>}</small>
           {l.stock.length > 0 && (
             <div className="alt-row" aria-label="Other clips found">
               {l.stock.filter(o => o.id !== chosen).slice(0, 3).map(o => (
@@ -1395,6 +1439,67 @@ export function ProductionStudio() {
     return seg.frames[0] ? frameUrl(project.id, seg.frames[0]) : asset?.kind === "video" ? stillUrl(project.id, seg.assetId, seg.start + l.offset) : asset?.kind === "image" ? fileUrl(project.id, seg.assetId) : null;
   }
 
+  /** What a take is (picture or video) and where it came from, for labels. */
+  function takeInfo(seg: StoryCutSegment | undefined) {
+    const a = seg ? assetById(project, seg.assetId) : undefined;
+    const t = a?.tags ?? [];
+    const model = t.find(x => x.startsWith("cloudflare-flux-2-klein")) ? "FLUX.2 klein" : t.includes("cloudflare-flux-1-schnell") ? "FLUX.1 schnell" : "";
+    const source = t.includes("ai-image") ? `AI picture${model ? ` · ${model}` : ""}`
+      : t.includes("own-clip") ? "Your clip"
+      : t.includes("pixabay") ? "Pixabay" : t.includes("pexels") ? "Pexels"
+      : t.includes("youtube") ? "YouTube" : "Your footage";
+    const date = a?.createdAt ? new Date(a.createdAt).toLocaleDateString(undefined, { month: "short", day: "numeric" }) : "";
+    return { isImage: a?.kind === "image", source, date };
+  }
+
+  /** A small picture for any take: its keyframe, the picture itself, or a frame from the video. */
+  function takeThumb(seg: StoryCutSegment): string | null {
+    const a = assetById(project, seg.assetId);
+    if (a?.kind === "image") return fileUrl(project.id, seg.assetId);
+    if (seg.frames[0]) return frameUrl(project.id, seg.frames[0]);
+    return a?.kind === "video" ? stillUrl(project.id, seg.assetId, seg.start) : null;
+  }
+
+  function renderKindBadge(isImage: boolean) {
+    return <span className={`kind-badge ${isImage ? "pic" : "vid"}`}>{isImage ? "PICTURE" : "VIDEO"}</span>;
+  }
+
+  /** Numbered pages at the top of the line window: every line, marked picture / video / empty. */
+  function renderLinePager(index: number, c: StoryCut, moveTo: (i: number) => void) {
+    return (
+      <nav className="line-pager" aria-label="Lines">
+        <button type="button" className="tiny-button" disabled={index <= 0} onClick={() => moveTo(index - 1)}>← Prev</button>
+        <div className="line-pager-pages">
+          {c.lines.map((x, k) => {
+            const s = c.segments.find(y => y.id === x.sceneId);
+            const pic = s ? assetById(project, s.assetId)?.kind === "image" : false;
+            return (
+              <button key={x.id} type="button" className={`line-page${k === index ? " on" : ""}${!s ? " empty" : pic ? " pic" : " vid"}`}
+                aria-current={k === index ? "page" : undefined} title={`Line ${k + 1} · ${!s ? "no clip" : pic ? "picture" : "video"}: ${x.text.slice(0, 90)}`}
+                onClick={() => moveTo(k)}>{k + 1}</button>
+            );
+          })}
+        </div>
+        <button type="button" className="tiny-button" disabled={index >= c.lines.length - 1} onClick={() => moveTo(index + 1)}>Next →</button>
+      </nav>
+    );
+  }
+
+  function renderFullView() {
+    if (!fullView) return null;
+    const info = takeInfo(fullView);
+    const url = fileUrl(project.id, fullView.assetId);
+    return (
+      <Modal title={`${info.isImage ? "Picture" : "Video"} · ${info.source}${info.date ? ` · ${info.date}` : ""}`} wide onClose={() => setFullView(null)}>
+        {info.isImage
+          // eslint-disable-next-line @next/next/no-img-element
+          ? <img className="full-view" src={url} alt="" />
+          : <video className="full-view" src={`${url}#t=${fullView.start.toFixed(2)},${fullView.end.toFixed(2)}`} controls autoPlay />}
+        <div className="modal-actions row-actions"><button className="button secondary" onClick={() => setFullView(null)}>Close</button></div>
+      </Modal>
+    );
+  }
+
   const isWeak = (l: StoryCutLine) => l.fit === "poor" || l.fit === "loose";
   const hasClip = (l: StoryCutLine) => !!cut?.segments.some(x => x.id === l.sceneId);
 
@@ -1428,7 +1533,10 @@ export function ProductionStudio() {
                 {/* eslint-disable-next-line @next/next/no-img-element */}
                 {img ? <img src={img} alt="" loading="lazy" /> : <span className="muted">No clip yet</span>}
                 <span className="line-tile-num">{i + 1}</span>
-                {sceneNo.has(l.id) && <span className="line-tile-scene" title={`Scene ${sceneNo.get(l.id)}${l.visual ? ` · planned: ${l.visual === "picture" ? "AI picture" : "stock clip"}` : ""}`}>S{sceneNo.get(l.id)}{l.visual === "picture" ? " · pic" : l.visual === "stock" ? " · stock" : ""}</span>}
+                {hasClip(l) && (() => {
+                  const t = takeInfo(cut.segments.find(x => x.id === l.sceneId));
+                  return <span className="line-tile-scene" title={`${sceneNo.has(l.id) ? `Scene ${sceneNo.get(l.id)} · ` : ""}${t.isImage ? "Picture" : "Video"} · ${t.source}`}>{sceneNo.has(l.id) ? `S${sceneNo.get(l.id)} · ` : ""}{t.isImage ? "picture" : "video"}</span>;
+                })()}
                 {l.fit && <span className={`fit-badge ${l.fit}`}>{FIT_LABEL[l.fit]}</span>}
               </span>
               <span className="line-tile-text">{l.text || <i className="muted">Empty line</i>}</span>
@@ -1438,6 +1546,7 @@ export function ProductionStudio() {
       </div>
       {openLine && (
         <Modal title={`Line ${openIndex + 1} of ${cut.lines.length}`} wide onClose={closeLine}>
+          {renderLinePager(openIndex, cut, moveTo)}
           {renderPlannedShot(openLine)}
           {stockMode ? renderStockLine(openLine, openIndex, cut) : renderLine(openLine, openIndex, cut)}
           {renderOwnClipRow(openLine)}
@@ -1447,6 +1556,7 @@ export function ProductionStudio() {
           </div>
         </Modal>
       )}
+      {renderFullView()}
     </>;
   };
 
