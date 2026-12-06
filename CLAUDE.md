@@ -14,7 +14,7 @@ The AI engine (all server-side, provider-independent):
 - **AI Companion:** multi-turn chat, persisted per project, aware of the live project. It has mic dictation and spoken replies (browser Web Speech API), and returns **proposals** (scripts, scenes, shots, characters, locations, logline) that the user reviews before applying.
 - **Script Assistant:** ideas, loglines, outlines, full scripts, script/scene improvement, dialogue rewrites, scene breakdowns, shot lists, character and location suggestions. All of these come back as reviewable proposals.
 - **Image generation:** Cloudflare FLUX.2 (free daily allocation, up to 4 reference images), FLUX.1 schnell (text-only), Gemini Nano Banana (paid, up to 14 references). Supports image-to-image.
-- **Video generation:** Gemini Omni Flash (paid: text-, image- and reference-to-video) and fal.ai (paid: Kling image-to-video, Wan text-to-video).
+- **Video generation:** Wan 2.2 on a free Hugging Face Space (image-to-video, 480p, ≤5 s, about 2 a day), Gemini Omni Flash (paid: text-, image- and reference-to-video) and fal.ai (paid: Kling image-to-video, Wan text-to-video).
 - **Voice (text-to-speech):** Kokoro-82M runs **locally on the CPU** (free, unlimited, English, Apache-2.0; tested and working). Gemini 3.8 Flash TTS covers Hindi and 100+ languages on the free tier.
 
 See `docs/PROVIDERS.md` for setup, costs and per-integration status.

@@ -81,6 +81,7 @@ A private AI filmmaking workspace combining an AI creative companion, scriptwrit
 | Gemini Nano Banana image (paid) | Implemented against current Interactions API docs; needs billing; not live-tested |
 | Gemini Omni Flash video (paid) | Implemented against current docs; needs billing; not live-tested |
 | fal.ai Kling / Wan video (paid) | Implemented against queue API docs; needs credits; not live-tested |
+| Wan 2.2 video (free, Hugging Face Space) | Image-to-video, 480p, ≤5 s; live-tested once (Dec 2026). No line-window button yet |
 | Hugging Face Inference Providers (images/video) | Not implemented (no free credits for free accounts since Oct 2026); HF usable for text via OpenAI-compatible |
 | Kokoro local TTS (English) | **Working** — verified end to end (12.9 s WAV in 44 s incl. model load on an i5-7200U, ~1 GB peak RAM) |
 | Gemini TTS (Hindi + multilingual, free tier) | Implemented against current docs; not live-tested |

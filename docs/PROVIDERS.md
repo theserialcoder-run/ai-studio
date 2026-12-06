@@ -134,3 +134,7 @@ YouTube notes: realistic AI-generated content must be disclosed when uploading, 
 
 ## Gemini Omni video: separate billed key (Dec 2026)
 The free tier allows 0 Omni videos a day (429 `limit: 0`). Turning billing on for a Google project makes all of that project's Gemini calls billed, so create a second Google Cloud project with billing and a budget alert, make an API key there, and set `GEMINI_VIDEO_API_KEY`. Omni uses it (falling back to `GEMINI_API_KEY`); chat, planning and clip checks keep the free key. The Interactions request needs `store: true` when `delivery` is `uri` (400 otherwise; fixed after the first live call).
+
+### Wan 2.2 (free, Hugging Face)
+
+`wan22-hf`: image-to-video through the public ZeroGPU Space `zerogpu-aoti/wan2-2-fp8da-aoti-faster` (Gradio HTTP API: upload → `/gradio_api/call/generate_video` → SSE result). Wan2.2-I2V-A14B + lightx2v LoRA, both Apache-2.0 (commercial use OK). 832×480, 16 fps, 2–5 s. Anonymous ZeroGPU quota is small (about 2 clips a day); a free `HF_TOKEN` raises it. Quota errors come back as 429 with that hint. `HF_WAN_SPACE_URL` points it at another Space with the same API. Live-tested Dec 2026 (one 5 s clip, face held).

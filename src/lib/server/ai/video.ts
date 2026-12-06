@@ -160,7 +160,106 @@ const fal: VideoProvider = {
   },
 };
 
-const PROVIDERS: VideoProvider[] = [geminiOmni, fal];
+/* ------------------------------------- Wan 2.2 on a free Hugging Face Space */
+
+// Hugging Face's own ZeroGPU demo of Wan 2.2 I2V A14B + the lightx2v step-distill LoRA (both Apache-2.0, so the
+// clips may be monetized). Called through Gradio's HTTP API: upload → POST /call → read the event stream.
+const wanSpaceHost = () => (env("HF_WAN_SPACE_URL") || "https://zerogpu-aoti-wan2-2-fp8da-aoti-faster.hf.space").replace(/\/+$/, "");
+const WAN_NEGATIVE = "static picture, frozen, blurry, distorted face, deformed hands, extra fingers, extra limbs, text, subtitles, watermark, low quality, jpeg artifacts";
+
+interface GradioFile { path?: string; url?: string; mime_type?: string }
+
+/** Reads a Gradio /call event stream until "complete" or "error"; reports "generating" progress. */
+async function gradioResult(res: Response, onProgress: (msg: string) => void): Promise<unknown[]> {
+  if (!res.body) throw new ProviderError("Wan 2.2 (Hugging Face) returned an empty answer.", 502);
+  const reader = res.body.getReader();
+  const decoder = new TextDecoder();
+  let buffer = "";
+  let event = "";
+  const started = Date.now();
+  for (;;) {
+    const { value, done } = await reader.read();
+    if (done) break;
+    buffer += decoder.decode(value, { stream: true });
+    let nl: number;
+    while ((nl = buffer.indexOf("\n")) >= 0) {
+      const line = buffer.slice(0, nl).replace(/\r$/, "");
+      buffer = buffer.slice(nl + 1);
+      if (line.startsWith("event:")) event = line.slice(6).trim();
+      else if (line.startsWith("data:")) {
+        const raw = line.slice(5).trim();
+        if (event === "complete") { void reader.cancel(); return JSON.parse(raw) as unknown[]; }
+        if (event === "error") {
+          void reader.cancel();
+          let msg = "";
+          try { const d = JSON.parse(raw) as unknown; msg = typeof d === "string" ? d : d && typeof d === "object" && "message" in d ? String((d as { message: unknown }).message) : ""; } catch { msg = raw; }
+          if (/quota|exceeded|GPU (time|duration)|retry in/i.test(msg)) {
+            throw new ProviderError(`Wan 2.2 (Hugging Face): free GPU allowance used up. ${msg} It refills over the day; a free Hugging Face token in HF_TOKEN gives a bigger allowance than anonymous use.`, 429);
+          }
+          throw new ProviderError(`Wan 2.2 (Hugging Face) failed${msg && msg !== "null" ? `: ${msg}` : ". The free Space may be busy or restarting; try again in a few minutes."}`, 502);
+        }
+        if (event === "generating") onProgress(`Animating with Wan 2.2 on Hugging Face (${Math.round((Date.now() - started) / 1000)} s)…`);
+      }
+    }
+  }
+  throw new ProviderError("Wan 2.2 (Hugging Face) closed the connection before the video was ready. Try again.", 502);
+}
+
+const wanHf: VideoProvider = {
+  info: () => ({
+    kind: "video", id: "wan22-hf", label: "Wan 2.2 (free, Hugging Face)", vendor: "Hugging Face ZeroGPU",
+    model: "Wan2.2-I2V-A14B + lightx2v LoRA",
+    configured: true, billing: "free-allocation",
+    costNote: "Free: runs on Hugging Face's shared ZeroGPU. A small daily GPU allowance (anonymous is smallest; a free account token gives more), so expect a few clips a day. Wan 2.2 and the lightx2v LoRA are Apache-2.0: commercial use allowed.",
+    requirements: [],
+    setup: "Works without setup. For a bigger daily allowance create a free read token at huggingface.co/settings/tokens and set HF_TOKEN. HF_WAN_SPACE_URL switches to another Wan 2.2 Space with the same API.",
+    conditioning: "Image-to-video only: animates one start picture (up to 5 s at 16 fps, 480p). No reference images; the face comes from the picture, so pick a start frame where the character looks right.",
+    caps: {
+      textToVideo: false, imageToVideo: true, maxReferences: 0, durations: [2, 3, 4, 5],
+      aspectRatios: [], resolutions: ["480p"], negativePrompt: true,
+      costPerSecond: { default: 0 }, imageMaxSide: 1280,
+    },
+  }),
+  estimate: s => `Free (Hugging Face GPU allowance): ${Math.min(5, s.durationSec)} s at 480p.`,
+  async generate(job, onProgress) {
+    if (!job.startImage) throw new ProviderError("Wan 2.2 on Hugging Face animates a start picture: choose one first.", 400);
+    const host = wanSpaceHost();
+    const token = env("HF_TOKEN");
+    const auth: Record<string, string> = token ? { Authorization: `Bearer ${token}` } : {};
+
+    onProgress("Uploading the start picture to Hugging Face…");
+    const form = new FormData();
+    const ext = job.startImage.mimeType === "image/png" ? "png" : job.startImage.mimeType === "image/webp" ? "webp" : "jpg";
+    form.append("files", new Blob([Buffer.from(job.startImage.data, "base64")], { type: job.startImage.mimeType }), `start.${ext}`);
+    const up = await fetchOrThrow("Wan 2.2 (Hugging Face)", `${host}/gradio_api/upload`, { method: "POST", headers: auth, body: form });
+    const paths = await up.json() as string[];
+    if (!Array.isArray(paths) || typeof paths[0] !== "string") throw new ProviderError("Hugging Face did not accept the start picture.", 502);
+
+    const seconds = Math.min(5, Math.max(1, job.settings.durationSec));
+    const data = [
+      { path: paths[0], orig_name: `start.${ext}`, mime_type: job.startImage.mimeType, meta: { _type: "gradio.FileData" } },
+      job.prompt, 6, job.negativePrompt.trim() || WAN_NEGATIVE, seconds, 1, 1, Math.floor(Math.random() * 2_147_483_647), false,
+    ];
+    const call = await fetchOrThrow("Wan 2.2 (Hugging Face)", `${host}/gradio_api/call/generate_video`, {
+      method: "POST", headers: { ...auth, "Content-Type": "application/json" }, body: JSON.stringify({ data }),
+    });
+    const { event_id: eventId } = await call.json() as { event_id?: string };
+    if (!eventId) throw new ProviderError("Hugging Face did not queue the job.", 502);
+    onProgress("Queued on Hugging Face (free GPU)…");
+
+    const stream = await fetchOrThrow("Wan 2.2 (Hugging Face)", `${host}/gradio_api/call/generate_video/${eventId}`, { headers: auth });
+    const out = await gradioResult(stream, onProgress);
+    const first = out[0] as ({ video?: GradioFile } & GradioFile) | null;
+    const file = first?.video ?? first;
+    const url = file?.url || (file?.path ? `${host}/gradio_api/file=${file.path}` : "");
+    if (!url) throw new ProviderError("Wan 2.2 finished but returned no video.", 502);
+    onProgress("Downloading the clip…");
+    const video = await download("Wan 2.2 (Hugging Face)", url);
+    return { data: video.data, mimeType: video.mimeType.startsWith("video/") ? video.mimeType : "video/mp4", notes: `Wan 2.2 I2V A14B (lightx2v LoRA) on ${host.replace(/^https:\/\//, "")}, ${seconds} s, seed ${String(out[1] ?? "")}` };
+  },
+};
+
+const PROVIDERS: VideoProvider[] = [wanHf, geminiOmni, fal];
 
 export function videoProviders(): VideoProvider[] {
   return PROVIDERS;
