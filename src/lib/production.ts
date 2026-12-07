@@ -100,13 +100,13 @@ export const linesWithClip = (cut: StoryCut) => cut.lines.filter(l => l.sceneId 
  */
 export function stepStates(project: Project, cut: StoryCut, edited: boolean): Record<ProductionStepId, StepState> {
   const spoken = cut.lines.filter(l => l.text.trim());
-  const ownAudio = project.assets.some(a => a.kind === "audio" && !a.tags.includes("generated"));
+  const ownAudio = project.assets.some(a => a.kind === "audio" && !a.tags.includes("generated") && !a.tags.includes("voiceover"));
   const visualsDone = spoken.length > 0 && spoken.every(l => l.sceneId && cut.segments.some(s => s.id === l.sceneId));
   return {
     brief: project.style.trim() && project.logline.trim() ? "done" : "todo",
     script: cut.script.trim() ? "done" : "todo",
     plan: cut.editPrompt.trim() ? "done" : "todo",
-    voice: cut.voice.voice ? "done" : "todo",
+    voice: cut.voice.voice || cut.voiceoverId ? "done" : "todo",
     visuals: visualsDone ? "done" : "todo",
     sound: ownAudio ? "done" : "todo",
     edit: edited || cut.outputAssetIds.length > 0 ? "done" : "todo",

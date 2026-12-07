@@ -2,7 +2,7 @@
 // Productions (stored as "story cuts"): one video made step by step, in the order a film is made:
 // Brief → Script → Plan → Voice → Visuals → Sound → Edit → Review → Publish (see lib/production.ts).
 // "Start from my footage" productions (mode "story") keep their single-page flow: footage → scenes → AI story.
-import { useEffect, useState } from "react";
+import { useEffect, useRef, useState } from "react";
 import { createPortal } from "react-dom";
 import { MAX_TAKES, assetById, fileUrl, makeStoryCut, nowIso } from "@/lib/projectModel";
 import { aiApi } from "@/lib/client/ai";
@@ -15,6 +15,7 @@ import { AssetPicker, EmptyState, Modal, UploadButton, useStudio } from "./studi
 import { LibraryPickButton } from "./VideoLibrary";
 import { ProductionAi } from "./ProductionAi";
 import { VoicePreview } from "./VoicePreview";
+import { trackMedia } from "./NowPlaying";
 import { FootageFinder, useDownloadImports } from "./FootageFinder";
 import { DEFAULT_EDIT_PROMPT, PRODUCTION_STEPS, currentStep, linesWithClip, productionNoun, stepStates, type AskField, type ProductionStepId } from "@/lib/production";
 import { useDownloads } from "@/lib/client/library";
@@ -67,6 +68,8 @@ function scrollToTop() {
 }
 const ASK_AI_KEY = "wonderboy.askAi";
 const NUDGE = 0.5; // seconds per "earlier / later" click
+/** 75.25 → "1:15.3" (voiceover cut points). */
+const tenths = (t: number) => `${Math.floor(t / 60)}:${(t % 60).toFixed(1).padStart(4, "0")}`;
 
 export function ProductionStudio() {
   const { ws, project, notify, ai, go } = useStudio();
@@ -129,10 +132,68 @@ export function ProductionStudio() {
   useEffect(() => { setPreviewId(null); }, [previewScope]);
   const audioProviders = ai.providers?.audio ?? [];
   const videoAssets = project.assets.filter(a => a.kind === "video");
-  const audioAssets = project.assets.filter(a => a.kind === "audio");
+  const audioAssets = project.assets.filter(a => a.kind === "audio" && !a.tags.includes("voiceover") && a.id !== cut?.voiceoverId);
   const availableMusicCandidateIds = kdenliveMusicCandidates.filter(id => audioAssets.some(a => a.id === id));
   const cutJobs = cut ? jobs.filter(j => j.cutId === cut.id) : [];
   const running = new Set(cutJobs.filter(j => j.status === "running").map(j => j.kind));
+  const [voCheck, setVoCheck] = useState<ID[]>([]);
+  const voAudio = useRef<{ el: HTMLAudioElement; end: number } | null>(null);
+
+  /** Matches the production's own voiceover to its lines (pauses + word counts) and stores each line's range. */
+  async function matchVoiceover(assetId: ID) {
+    if (!cut) return;
+    const spoken = cut.lines.filter(l => l.text.trim());
+    if (!spoken.length) { notify("Your voiceover is saved. It is matched to the lines once the script is split into lines (Visuals)."); return; }
+    setBusy("voiceover");
+    try {
+      await ws.saveNow(); // the server checks the file belongs to the saved project
+      const r = await aiApi.matchVoiceover(project.id, assetId, spoken.map(l => ({ id: l.id, text: l.text })));
+      const byId = new Map(r.ranges.map(x => [x.lineId, x]));
+      editCut(c => {
+        for (const l of c.lines) {
+          const x = byId.get(l.id);
+          if (x) l.voiceRange = { start: x.start, end: x.end }; else delete l.voiceRange;
+        }
+      }, "Matched the voiceover to the lines");
+      setVoCheck(r.check);
+      notify(r.notes);
+    } catch (e) {
+      notify(e instanceof Error ? e.message : String(e));
+    } finally {
+      setBusy("");
+    }
+  }
+
+  /** Plays one line's part of the voiceover (stops at its end). */
+  function playVoiceRange(assetId: ID, start: number, end: number) {
+    if (!voAudio.current) {
+      const el = new Audio();
+      const v = { el, end: 0 };
+      el.addEventListener("timeupdate", () => { if (el.currentTime >= v.end) el.pause(); });
+      trackMedia(el, "Your voiceover");
+      voAudio.current = v;
+    }
+    const v = voAudio.current;
+    const src = fileUrl(project.id, assetId);
+    if (!v.el.src.endsWith(src)) v.el.src = src;
+    v.end = end;
+    v.el.currentTime = start;
+    void v.el.play().catch(() => { /* the browser refused (e.g. file missing); nothing to do */ });
+  }
+
+  /** Moves the cut between a line and the line before it (both share that point in the recording). */
+  function nudgeVoiceCut(lineId: ID, delta: number) {
+    editCut(c => {
+      const ranged = c.lines.filter(l => l.voiceRange);
+      const i = ranged.findIndex(l => l.id === lineId);
+      if (i <= 0) return;
+      const prev = ranged[i - 1].voiceRange!, cur = ranged[i].voiceRange!;
+      const t = Math.round(Math.min(cur.end - 0.2, Math.max(prev.start + 0.2, cur.start + delta)) * 100) / 100;
+      prev.end = t;
+      cur.start = t;
+    }, "Moved a cut in the voiceover");
+  }
+
   function editCut(fn: (c: StoryCut) => void, activity?: string) {
     if (!cut) return;
     ws.mutate(d => { const c = d.storyCuts.find(x => x.id === cut.id); if (c) { fn(c); c.updatedAt = nowIso(); } }, activity);
@@ -1409,9 +1470,76 @@ export function ProductionStudio() {
     </div>
   );
 
+  const renderOwnVoiceover = () => {
+    const vo = cut.voiceoverId ? assetById(project, cut.voiceoverId) : undefined;
+    const spoken = cut.lines.filter(l => l.text.trim());
+    const matched = spoken.filter(l => l.voiceRange);
+    const upload = (
+      <UploadButton label={vo ? "Upload another recording" : "Upload my voiceover"} accept="audio/*,video/*" multiple={false} className={vo ? "button secondary" : "button primary"}
+        onFiles={async files => {
+          const assets = await ws.uploadFiles(files.slice(0, 1), (d, added) => {
+            const a = d.assets.find(x => x.id === added[0]?.id);
+            if (a && !a.tags.includes("voiceover")) a.tags.push("voiceover");
+            const c = d.storyCuts.find(x => x.id === cut.id);
+            if (c && a) { c.voiceoverId = a.id; for (const l of c.lines) delete l.voiceRange; c.updatedAt = nowIso(); }
+          }, "Uploaded a voiceover");
+          setVoCheck([]);
+          if (assets[0]) await matchVoiceover(assets[0].id);
+        }} />
+    );
+    return (
+      <div className="stack vo-panel">
+        <h3>Your own voiceover</h3>
+        {!vo ? (
+          <>
+            <p className="muted small">Recorded the narration yourself? Upload it as one file (MP3, WAV, M4A… or a video&apos;s sound, up to 200 MB). Read the script in order with a short pause (about half a second) between lines: Wonderboy finds the pauses, matches them to your lines and uses your recording instead of the generated voice. Each clip then follows your timing.</p>
+            <div className="button-row">{upload}</div>
+          </>
+        ) : (
+          <>
+            <p className="small">Using <b>{vo.name}</b>. {spoken.length === 0
+              ? "It is matched to your lines once the script is split into lines (Visuals); building the edit also matches it automatically."
+              : matched.length === spoken.length ? `All ${spoken.length} lines matched.` : matched.length ? `${matched.length} of ${spoken.length} lines matched: press “Match to lines” before building the edit.` : `Not matched to the ${spoken.length} lines yet (building the edit matches it automatically).`}</p>
+            <div className="button-row">
+              <button className="button secondary" disabled={!!busy || !spoken.length} onClick={() => {
+                if (!matched.length || confirm("Match the voiceover to the lines again? Cuts you moved by hand are replaced.")) void matchVoiceover(vo.id);
+              }}>{busy === "voiceover" ? "Matching…" : "Match to lines"}</button>
+              {upload}
+              <button className="tiny-button" onClick={() => {
+                if (confirm("Stop using your recording and generate the voice instead? The file stays in Assets.")) editCut(c => { delete c.voiceoverId; for (const l of c.lines) delete l.voiceRange; }, "Switched back to the generated voice");
+              }}>Use a generated voice instead</button>
+            </div>
+            {matched.length > 0 && (
+              <details className="vo-lines" open={voCheck.length > 0}>
+                <summary>Check each line ({matched.length}){voCheck.length ? ` · ${voCheck.length} to check` : ""}</summary>
+                <small className="muted">▶ plays that line&apos;s part of your recording. If a line starts too early or too late, move its cut: the line before it changes with it.</small>
+                {spoken.map((l, i) => l.voiceRange && (
+                  <div key={l.id} className={`vo-row${voCheck.includes(l.id) ? " vo-check" : ""}`}>
+                    <button className="tiny-button" aria-label={`Play line ${i + 1}`} onClick={() => playVoiceRange(vo.id, l.voiceRange!.start, l.voiceRange!.end)}>▶</button>
+                    <span className="vo-num">{i + 1}</span>
+                    <span className="vo-text" title={l.text}>{voCheck.includes(l.id) && <span className="chip">check</span>} {l.text}</span>
+                    <span className="vo-time">{tenths(l.voiceRange.start)}–{tenths(l.voiceRange.end)}</span>
+                    {i > 0 && spoken[i - 1].voiceRange ? (
+                      <span className="row-actions">
+                        <button className="tiny-button" title="Start this line 0.25 s earlier" onClick={() => nudgeVoiceCut(l.id, -0.25)}>◀ cut</button>
+                        <button className="tiny-button" title="Start this line 0.25 s later" onClick={() => nudgeVoiceCut(l.id, 0.25)}>cut ▶</button>
+                      </span>
+                    ) : <span />}
+                  </div>
+                ))}
+              </details>
+            )}
+          </>
+        )}
+      </div>
+    );
+  };
+
   const renderVoiceStep = () => (
     <div className="stack">
-      <div className="form-grid three">
+      {lineMode && renderOwnVoiceover()}
+      {lineMode && cut.voiceoverId && <p className="muted small">The settings below are not used while your own voiceover is on.</p>}
+      <div className={`form-grid three${lineMode && cut.voiceoverId ? " vo-off" : ""}`}>
         <label>VOICE ENGINE
           <Dropdown value={voiceProvider?.id ?? ""} onChange={v => {
             const p = audioProviders.find(x => x.id === v);
@@ -1432,7 +1560,7 @@ export function ProductionStudio() {
       </div>
       <p className="muted small">
         {narrationWords || countWords(cut.script)} words · about {formatTime(estVoice || countWords(cut.script) / (2.4 * cut.voice.speed))} of narration.
-        The narration is recorded when you build the edit (about {Math.max(1, Math.round((estVoice || countWords(cut.script) / (2.4 * cut.voice.speed)) * 3 / 60))} min on this laptop with Kokoro); unchanged lines are reused. Changing the voice or speed records every line again.
+        {lineMode && cut.voiceoverId ? "" : <>The narration is recorded when you build the edit (about {Math.max(1, Math.round((estVoice || countWords(cut.script) / (2.4 * cut.voice.speed)) * 3 / 60))} min on this laptop with Kokoro); unchanged lines are reused. Changing the voice or speed records every line again.</>}
       </p>
     </div>
   );

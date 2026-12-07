@@ -17,7 +17,7 @@ export interface AudioProvider {
 
 /* ---------------------------------------------------------------- WAV utils */
 
-interface Pcm { sampleRate: number; channels: number; data: Buffer } // 16-bit signed LE
+export interface Pcm { sampleRate: number; channels: number; data: Buffer } // 16-bit signed LE
 
 export function parseWav(buf: Buffer): Pcm {
   if (buf.toString("ascii", 0, 4) !== "RIFF" || buf.toString("ascii", 8, 12) !== "WAVE") throw new ProviderError("Provider returned audio that is not a WAV file.", 502);
@@ -35,7 +35,7 @@ export function parseWav(buf: Buffer): Pcm {
   return { sampleRate, channels, data };
 }
 
-function encodeWav(pcm: Pcm): Buffer {
+export function encodeWav(pcm: Pcm): Buffer {
   const h = Buffer.alloc(44);
   h.write("RIFF", 0); h.writeUInt32LE(36 + pcm.data.length, 4); h.write("WAVE", 8);
   h.write("fmt ", 12); h.writeUInt32LE(16, 16); h.writeUInt16LE(1, 20); h.writeUInt16LE(pcm.channels, 22);

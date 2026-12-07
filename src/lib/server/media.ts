@@ -337,6 +337,14 @@ export async function renderParts(parts: RenderPart[], filmVolume: number, workD
   if (r.code !== 0) throw ffError("Joining the parts", r.stderrTail);
 }
 
+/** Decodes any audio (or a video's sound) to a mono 16-bit WAV at `sampleRate`: the creator's own voiceover. */
+export async function decodeToWav(input: string, output: string, sampleRate: number, signal?: AbortSignal): Promise<void> {
+  await requireTools();
+  const r = await run(ffmpegBin(), ["-hide_banner", "-loglevel", "error", "-y", "-i", input,
+    "-vn", "-ac", "1", "-ar", String(sampleRate), "-c:a", "pcm_s16le", "-f", "wav", output], { timeoutMs: 10 * 60_000, signal });
+  if (r.code !== 0) throw ffError("Reading the voiceover", r.stderrTail);
+}
+
 /** Writes `input` (any image) as a JPEG that fills `width`×`height` (scaled up or down, centre-cropped). */
 export async function fitImage(input: string, output: string, width: number, height: number, signal?: AbortSignal): Promise<void> {
   await requireTools();

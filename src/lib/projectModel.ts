@@ -248,6 +248,7 @@ export function normalizeProject(raw: unknown): Project {
   p.storyCuts = arr(r.storyCuts).map(c => {
     const v = (c.voice && typeof c.voice === "object" ? c.voice : {}) as Record<string, unknown>;
     const segIds = new Set(arr(c.segments).filter(s => assetIds.has(str(s.assetId))).map(s => str(s.id)));
+    const voiceoverId = p.assets.some(a => a.id === c.voiceoverId && (a.kind === "audio" || a.kind === "video")) ? str(c.voiceoverId) : "";
     return {
       id: id(c.id), title: str(c.title, "Untitled story"),
       mode: c.mode === "script" || c.mode === "stock" ? c.mode : "story",
@@ -270,11 +271,17 @@ export function normalizeProject(raw: unknown): Project {
         })).filter(o => o.id && /^[A-Za-z0-9_-]{1,80}\.jpg$/.test(o.thumb)).slice(0, 8),
         ...(str(l.shot) ? { shot: str(l.shot).slice(0, 800) } : {}),
         ...(l.visual === "picture" || l.visual === "stock" ? { visual: l.visual } : {}),
+        ...(() => {
+          const r = (voiceoverId && l.voiceRange && typeof l.voiceRange === "object" ? l.voiceRange : {}) as Record<string, unknown>;
+          const start = num(r.start, NaN), end = num(r.end, NaN);
+          return isFinite(start) && isFinite(end) && start >= 0 && end > start + 0.05 ? { voiceRange: { start, end } } : {};
+        })(),
       })),
       sources: arr(c.sources).filter(s => assetIds.has(str(s.assetId))).map(s => ({ assetId: str(s.assetId), start: numOrNull(s.start), end: numOrNull(s.end) })),
       style: str(c.style, "life-lesson"), instructions: str(c.instructions),
       voice: { providerId: str(v.providerId, "kokoro"), voice: str(v.voice, "af_heart"), speed: clamp(num(v.speed, 1), 0.5, 2) },
       filmVolume: clamp(num(c.filmVolume, 0.15), 0, 1),
+      ...(voiceoverId ? { voiceoverId } : {}),
       mix: c.mix !== false,
       segments: arr(c.segments).filter(s => assetIds.has(str(s.assetId))).map(s => {
         const start = Math.max(0, num(s.start, 0));

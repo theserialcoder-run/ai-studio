@@ -18,6 +18,7 @@ import { youtubeClipsForLines } from "./youtubeClips";
 import { fetchStock, planScriptLines, restockLines, runStockSearch, searchStock, secondsFor, stockConfigured } from "./stock";
 import { detectScenes, extractFrame, extractFreezeFrame, extractFramesEvery, mediaTools, probe, probeAudioDuration, renderParts, shrinkImage, type Probe, type RenderPart } from "./media";
 import { processState } from "./processState";
+import { ownVoiceLine, splitVoiceover } from "./voiceover";
 import { buildKdenlive, buildSrt, FPS, kdenliveLumaDir, openInKdenlive, type KdenliveAudioCue, type KdenliveClip, type KdenliveOverlayCue } from "./kdenlive";
 import { cachedScan, copyLibraryFrame, storeDescriptions, storeScan } from "./library";
 import { findFile, isValidId, projectCacheDir, readProject, readSideFile, saveGeneratedFileFromPath, StorageError, updateSideFile } from "./storage";
@@ -1158,7 +1159,7 @@ async function runAuto(projectId: string, cut: StoryCut, job: StoryJob, sensitiv
 // natural ~0.4 s pause. Before, untrimmed Kokoro silence made it 1.3–1.7 s and the edit felt like it stopped.
 const VOICE_PAD = 0.3; // seconds added to the voice length (includes the 150 ms start delay)
 
-interface Clip { key: ID; assetId: ID; start: number; sceneLength: number; narration: string; fitToVoice: boolean }
+interface Clip { key: ID; assetId: ID; start: number; sceneLength: number; narration: string; fitToVoice: boolean; voiceRange?: { start: number; end: number } }
 
 /** What gets rendered, in order. Story mode: the scenes; script mode: each line over its chosen scene. */
 function clipsFor(cut: StoryCut): Clip[] {
@@ -1168,7 +1169,7 @@ function clipsFor(cut: StoryCut): Clip[] {
       const s = l.sceneId ? byId.get(l.sceneId) : undefined;
       if (!s) return [];
       const from = linePiece(l.offset, segmentLength(s), l.text, cut.voice.speed).from; // start at the line's moment in the scene
-      return [{ key: l.id, assetId: s.assetId, start: s.start + from, sceneLength: segmentLength(s) - from, narration: l.text.trim(), fitToVoice: true }];
+      return [{ key: l.id, assetId: s.assetId, start: s.start + from, sceneLength: segmentLength(s) - from, narration: l.text.trim(), fitToVoice: true, voiceRange: l.voiceRange }];
     });
   }
   return cut.segments.filter(s => !s.skip).map(s => ({ key: s.id, assetId: s.assetId, start: s.start, sceneLength: segmentLength(s), narration: s.narration.trim(), fitToVoice: false }));
@@ -1187,7 +1188,26 @@ async function prepareEdit(projectId: string, cut: StoryCut, progress: (m: strin
   const voiceFor = new Map<ID, { file: string; seconds: number }>();
   const provider = includeVoice ? audioProvider(cut.voice.providerId) : undefined;
 
-  for (const [i, s] of voiced.entries()) {
+  // Own voiceover: never mixed with a generated voice. Not matched yet → match it now; partly matched → ask.
+  const own = includeVoice && cut.voiceoverId && cut.mode !== "story" ? cut.voiceoverId : null;
+  if (own && voiced.length) {
+    let ranges = new Map(voiced.filter(s => s.voiceRange).map(s => [s.key, s.voiceRange!]));
+    if (!ranges.size) {
+      progress("Matching your voiceover to the lines…");
+      // Every spoken line is in the recording, including lines that have no clip yet.
+      const split = await splitVoiceover(projectId, { assetId: own, lines: cut.lines.filter(l => l.text.trim()).map(l => ({ id: l.id, text: l.text })) }, signal);
+      ranges = new Map(split.ranges.map(r => [r.lineId, { start: r.start, end: r.end }]));
+    }
+    const missing = voiced.findIndex(s => !ranges.has(s.key));
+    if (missing >= 0) bad(`Line ${missing + 1} (“${voiced[missing].narration.slice(0, 60)}”) has no part of your voiceover. In the Voice step, press “Match to lines” again (or record that line and upload the voiceover again).`);
+    for (const [i, s] of voiced.entries()) {
+      throwIfAborted(signal);
+      progress(`Voice ${i + 1} of ${voiced.length}: your recording`);
+      voiceFor.set(s.key, await ownVoiceLine(projectId, own, ranges.get(s.key)!, voiceDir, signal));
+    }
+  }
+
+  for (const [i, s] of (own ? [] : voiced).entries()) {
     throwIfAborted(signal);
     const key = createHash("sha1").update(`${cut.voice.providerId}|${cut.voice.voice}|${cut.voice.speed}|${s.narration}`).digest("hex");
     const file = path.join(voiceDir, `${key}.wav`);
@@ -1248,7 +1268,7 @@ async function runRender(projectId: string, cut: StoryCut, job: StoryJob, progre
     throwIfAborted(signal);
     const total = parts.reduce((n, p) => n + p.duration, 0);
     const output = await saveGeneratedFileFromPath(projectId, out, "video/mp4", cut.title.trim() || "Story cut");
-    output.notes = `Story cut “${cut.title}”: ${parts.length} scenes, ${Math.round(total)} s. Voice: ${cut.voice.voice} (${cut.voice.providerId}).`;
+    output.notes = `Story cut “${cut.title}”: ${parts.length} scenes, ${Math.round(total)} s. Voice: ${cut.voiceoverId ? "your own recording" : `${cut.voice.voice} (${cut.voice.providerId})`}.`;
     await patch(projectId, job.id, {
       status: "succeeded", output, finishedAt: nowIso(),
       notes: `${Math.floor(total / 60)}:${String(Math.round(total % 60)).padStart(2, "0")} long, ${parts.length} scenes.${extended ? ` ${extended} scene${extended > 1 ? "s were" : " was"} lengthened to fit the narration (the footage continues past the cut).` : ""}`,
@@ -1309,11 +1329,12 @@ async function createKdenliveEditPlan(
   const project = await readProject(projectId);
   const choice = job.musicChoice ?? "auto";
   const requested = new Set(job.musicCandidates ?? []);
-  // Generated audio is narration made in this app (voice samples, voiceovers): never music or an effect,
-  // unless the user picked that file on purpose.
+  // Generated audio is narration made in this app (voice samples, voiceovers), and an uploaded voiceover is the
+  // creator's own narration: never music or an effect, unless the user picked that file on purpose.
+  const narration = (asset: Asset) => asset.tags.includes("generated") || asset.tags.includes("voiceover") || asset.id === cut.voiceoverId;
   const assets = project.assets.filter(asset => asset.kind === "audio"
     && (choice !== "selected" || requested.has(asset.id))
-    && (!asset.tags.includes("generated") || requested.has(asset.id) || choice === asset.id));
+    && (!narration(asset) || requested.has(asset.id) || choice === asset.id));
   if (choice === "auto" && assets.length > 80) {
     bad("There are more than 80 audio files in this project. Choose a smaller candidate set for AI matching.", 400);
   }

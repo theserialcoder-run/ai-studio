@@ -180,6 +180,8 @@ export interface StoryCutLine {
   shot?: string;
   /** Scene plan: draw an AI picture, or look for a stock clip (real, concrete things stock sites have). */
   visual?: "picture" | "stock";
+  /** Own voiceover: this line's part of `StoryCut.voiceoverId`, in seconds of that file (set by "Match to lines"). */
+  voiceRange?: { start: number; end: number };
 }
 
 /** Scene plan: neighbouring lines that share one place and one outfit, so their pictures stay consistent. */
@@ -213,6 +215,8 @@ export interface StoryCut {
   style: string; // preset id or "custom"
   instructions: string; // extra story direction
   voice: { providerId: string; voice: string; speed: number };
+  /** The creator's own recorded voiceover (an audio asset). Lines with a `voiceRange` use their part of it instead of a generated voice. */
+  voiceoverId?: ID;
   filmVolume: number; // 0–1, original audio level under the voice
   /** Script mode with several videos: spread the picks evenly across them (instead of the best match wherever it is). */
   mix: boolean;

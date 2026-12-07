@@ -43,6 +43,8 @@ export const aiApi = {
     call<{ messages: AskMessage[]; provider: string }>(`/api/projects/${pid}/storycuts/ask`, { ...post(body), signal }),
   planVisuals: (pid: ID, cutId: ID, signal?: AbortSignal) =>
     call<{ scenes: VisualScene[]; lines: { id: ID; shot: string; visual: "picture" | "stock" }[]; provider: string }>(`/api/projects/${pid}/storycuts/plan`, { ...post({ cutId }), signal }),
+  matchVoiceover: (pid: ID, assetId: ID, lines: { id: ID; text: string }[]) =>
+    call<{ ranges: { lineId: ID; start: number; end: number }[]; check: ID[]; duration: number; notes: string }>(`/api/projects/${pid}/storycuts/voiceover`, post({ assetId, lines })),
   askClear: (pid: ID, cutId: ID) => call<{ ok: true }>(`/api/projects/${pid}/storycuts/ask?cutId=${encodeURIComponent(cutId)}`, { method: "DELETE" }),
   openKdenlive: (pid: ID, jobId: ID) => call<{ ok: true }>(`/api/projects/${pid}/storycuts/kdenlive`, post({ jobId })),
   comfyStatus: (check: boolean) => call<ComfyStatus>(`/api/comfyui${check ? "?check=1" : ""}`),
