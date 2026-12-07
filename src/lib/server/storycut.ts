@@ -16,8 +16,9 @@ import { planSearches, searchFootage } from "./footage";
 import { imagineLines, requireStoryImageProvider } from "./imagine";
 import { youtubeClipsForLines } from "./youtubeClips";
 import { fetchStock, planScriptLines, restockLines, runStockSearch, searchStock, secondsFor, stockConfigured } from "./stock";
-import { detectScenes, extractFrame, extractFreezeFrame, extractFramesEvery, mediaTools, probe, probeAudioDuration, renderParts, type Probe, type RenderPart } from "./media";
+import { detectScenes, extractFrame, extractFreezeFrame, extractFramesEvery, mediaTools, probe, probeAudioDuration, renderParts, shrinkImage, type Probe, type RenderPart } from "./media";
 import { processState } from "./processState";
+import { ownVoiceLine, splitVoiceover } from "./voiceover";
 import { buildKdenlive, buildSrt, FPS, kdenliveLumaDir, openInKdenlive, type KdenliveAudioCue, type KdenliveClip, type KdenliveOverlayCue } from "./kdenlive";
 import { cachedScan, copyLibraryFrame, storeDescriptions, storeScan } from "./library";
 import { findFile, isValidId, projectCacheDir, readProject, readSideFile, saveGeneratedFileFromPath, StorageError, updateSideFile } from "./storage";
@@ -223,7 +224,7 @@ export async function startStoryJob(projectId: string, body: { kind?: unknown; c
     const project = await readProject(projectId);
     if (!project.assets.some(a => a.id === musicChoice && a.kind === "audio")) bad("Choose an audio file from this project's asset library.");
   }
-  if (aiEdit && cut.mode !== "script") bad("AI clip selection is available for script cuts.");
+  if (aiEdit && cut.mode !== "script" && cut.mode !== "stock") bad("The AI edit works on script lines (your own footage or clips from the internet).");
   if (aiEdit && !cut.lines.some(l => l.sceneId && l.text.trim())) bad("Find clips for your script before using AI edit.");
   if (aiEdit && !activeLlm()) bad("AI clip selection needs an AI text model that can see images. Configure Gemini or an OpenAI-compatible vision model, then restart Wonderboy.");
   if (kind === "render" || kind === "kdenlive") {
@@ -826,6 +827,8 @@ async function checkClips(projectId: string, cut: StoryCut, input: StoryCutLine[
   const checkedIds: ID[] = skip instanceof Set ? [...skip] : [];
   if (!todo.length) bad("No line has a clip to check yet. Find clips for your script first.");
   const mix = mixing(cut);
+  // Clips the creator put on a line themselves are only rated: never switched, and their start stays.
+  const ownAssets = new Set((await readProject(projectId)).assets.filter(a => a.tags.includes("own-clip")).map(a => a.id));
   const files = new Map<ID, { path: string; still: boolean }>();
   const fileFor = async (assetId: ID) => {
     if (!files.has(assetId)) {
@@ -849,7 +852,7 @@ async function checkClips(projectId: string, cut: StoryCut, input: StoryCutLine[
       const candidates: StoryCutSegment[][] = [];
       for (const [k, l] of batch.entries()) {
         const chosen = segById.get(l.sceneId!)!;
-        const others = l.options.map(o => segById.get(o))
+        const others = ownAssets.has(chosen.assetId) ? [] : l.options.map(o => segById.get(o))
           .filter((s): s is StoryCutSegment => !!s && s.id !== chosen.id && (includeAllOptions || !mix || s.assetId === chosen.assetId));
         const list = [chosen, ...others].slice(0, CHECK_CANDIDATES);
         candidates.push(list);
@@ -861,8 +864,13 @@ async function checkClips(projectId: string, cut: StoryCut, input: StoryCutLine[
           const src = await fileFor(s.assetId);
           // A picture (AI or stock photo) is one frame: its thumbnail.
           const thumb = src.still && s.frames[0] ? framePath(projectId, s.frames[0]) : null;
+          let still: string | null = thumb && existsSync(thumb) ? thumb : null;
+          if (src.still && !still) { // the creator's own picture has no thumbnail: send a small copy
+            still = path.join(dir, `${b}-${k}-${c}-still.jpg`);
+            await shrinkImage(src.path, still, 640, signal);
+          }
           const frames = src.still
-            ? (thumb && existsSync(thumb) ? [{ path: thumb, time: 0 }] : [])
+            ? (still ? [{ path: still, time: 0 }] : [])
             : await extractFramesEvery(src.path, s.start, len, count, dir, `${b}-${k}-${c}`, signal);
           const first = images.length + 1;
           for (const fr of frames) images.push({ mimeType: "image/jpeg", data: (await fs.readFile(fr.path)).toString("base64") });
@@ -911,7 +919,7 @@ async function checkClips(projectId: string, cut: StoryCut, input: StoryCutLine[
           l.sceneId = s.id;
           switched++;
         }
-        l.offset = linePiece(isFinite(start) ? start : 0, segmentLength(s), l.text, cut.voice.speed).from;
+        if (!ownAssets.has(s.assetId)) l.offset = linePiece(isFinite(start) ? start : 0, segmentLength(s), l.text, cut.voice.speed).from;
         l.fit = a.fit === "good" || a.fit === "loose" || a.fit === "poor" ? a.fit : "";
         const subject = typeof a.subject === "string" ? a.subject.trim().slice(0, 120) : "";
         const shows = typeof a.shows === "string" ? a.shows.trim().slice(0, 160) : "";
@@ -1072,7 +1080,7 @@ async function scanPlan(projectId: string, cut: StoryCut, rescan: boolean, signa
   if (rescan || !cut.segments.length) return { all: true, missing: [], dropped: [] };
   const sourceIds = new Set(cut.sources.map(s => s.assetId));
   // Scenes of removed source videos are dropped; stock clips, AI pictures and YouTube clips added for weak lines stay.
-  const stockIds = new Set((await readProject(projectId)).assets.filter(a => ["stock", "ai-image", "online-clip"].some(t => a.tags.includes(t))).map(a => a.id));
+  const stockIds = new Set((await readProject(projectId)).assets.filter(a => ["stock", "ai-image", "online-clip", "own-clip"].some(t => a.tags.includes(t))).map(a => a.id));
   const dropped = cut.segments.filter(s => !sourceIds.has(s.assetId) && !stockIds.has(s.assetId));
   const keyOf = async (src: StoryCut["sources"][number]) => {
     const f = await findFile(projectId, src.assetId);
@@ -1151,7 +1159,7 @@ async function runAuto(projectId: string, cut: StoryCut, job: StoryJob, sensitiv
 // natural ~0.4 s pause. Before, untrimmed Kokoro silence made it 1.3–1.7 s and the edit felt like it stopped.
 const VOICE_PAD = 0.3; // seconds added to the voice length (includes the 150 ms start delay)
 
-interface Clip { key: ID; assetId: ID; start: number; sceneLength: number; narration: string; fitToVoice: boolean }
+interface Clip { key: ID; assetId: ID; start: number; sceneLength: number; narration: string; fitToVoice: boolean; voiceRange?: { start: number; end: number } }
 
 /** What gets rendered, in order. Story mode: the scenes; script mode: each line over its chosen scene. */
 function clipsFor(cut: StoryCut): Clip[] {
@@ -1161,7 +1169,7 @@ function clipsFor(cut: StoryCut): Clip[] {
       const s = l.sceneId ? byId.get(l.sceneId) : undefined;
       if (!s) return [];
       const from = linePiece(l.offset, segmentLength(s), l.text, cut.voice.speed).from; // start at the line's moment in the scene
-      return [{ key: l.id, assetId: s.assetId, start: s.start + from, sceneLength: segmentLength(s) - from, narration: l.text.trim(), fitToVoice: true }];
+      return [{ key: l.id, assetId: s.assetId, start: s.start + from, sceneLength: segmentLength(s) - from, narration: l.text.trim(), fitToVoice: true, voiceRange: l.voiceRange }];
     });
   }
   return cut.segments.filter(s => !s.skip).map(s => ({ key: s.id, assetId: s.assetId, start: s.start, sceneLength: segmentLength(s), narration: s.narration.trim(), fitToVoice: false }));
@@ -1180,7 +1188,26 @@ async function prepareEdit(projectId: string, cut: StoryCut, progress: (m: strin
   const voiceFor = new Map<ID, { file: string; seconds: number }>();
   const provider = includeVoice ? audioProvider(cut.voice.providerId) : undefined;
 
-  for (const [i, s] of voiced.entries()) {
+  // Own voiceover: never mixed with a generated voice. Not matched yet → match it now; partly matched → ask.
+  const own = includeVoice && cut.voiceoverId && cut.mode !== "story" ? cut.voiceoverId : null;
+  if (own && voiced.length) {
+    let ranges = new Map(voiced.filter(s => s.voiceRange).map(s => [s.key, s.voiceRange!]));
+    if (!ranges.size) {
+      progress("Matching your voiceover to the lines…");
+      // Every spoken line is in the recording, including lines that have no clip yet.
+      const split = await splitVoiceover(projectId, { assetId: own, lines: cut.lines.filter(l => l.text.trim()).map(l => ({ id: l.id, text: l.text })) }, signal);
+      ranges = new Map(split.ranges.map(r => [r.lineId, { start: r.start, end: r.end }]));
+    }
+    const missing = voiced.findIndex(s => !ranges.has(s.key));
+    if (missing >= 0) bad(`Line ${missing + 1} (“${voiced[missing].narration.slice(0, 60)}”) has no part of your voiceover. In the Voice step, press “Match to lines” again (or record that line and upload the voiceover again).`);
+    for (const [i, s] of voiced.entries()) {
+      throwIfAborted(signal);
+      progress(`Voice ${i + 1} of ${voiced.length}: your recording`);
+      voiceFor.set(s.key, await ownVoiceLine(projectId, own, ranges.get(s.key)!, voiceDir, signal));
+    }
+  }
+
+  for (const [i, s] of (own ? [] : voiced).entries()) {
     throwIfAborted(signal);
     const key = createHash("sha1").update(`${cut.voice.providerId}|${cut.voice.voice}|${cut.voice.speed}|${s.narration}`).digest("hex");
     const file = path.join(voiceDir, `${key}.wav`);
@@ -1241,7 +1268,7 @@ async function runRender(projectId: string, cut: StoryCut, job: StoryJob, progre
     throwIfAborted(signal);
     const total = parts.reduce((n, p) => n + p.duration, 0);
     const output = await saveGeneratedFileFromPath(projectId, out, "video/mp4", cut.title.trim() || "Story cut");
-    output.notes = `Story cut “${cut.title}”: ${parts.length} scenes, ${Math.round(total)} s. Voice: ${cut.voice.voice} (${cut.voice.providerId}).`;
+    output.notes = `Story cut “${cut.title}”: ${parts.length} scenes, ${Math.round(total)} s. Voice: ${cut.voiceoverId ? "your own recording" : `${cut.voice.voice} (${cut.voice.providerId})`}.`;
     await patch(projectId, job.id, {
       status: "succeeded", output, finishedAt: nowIso(),
       notes: `${Math.floor(total / 60)}:${String(Math.round(total % 60)).padStart(2, "0")} long, ${parts.length} scenes.${extended ? ` ${extended} scene${extended > 1 ? "s were" : " was"} lengthened to fit the narration (the footage continues past the cut).` : ""}`,
@@ -1302,11 +1329,12 @@ async function createKdenliveEditPlan(
   const project = await readProject(projectId);
   const choice = job.musicChoice ?? "auto";
   const requested = new Set(job.musicCandidates ?? []);
-  // Generated audio is narration made in this app (voice samples, voiceovers): never music or an effect,
-  // unless the user picked that file on purpose.
+  // Generated audio is narration made in this app (voice samples, voiceovers), and an uploaded voiceover is the
+  // creator's own narration: never music or an effect, unless the user picked that file on purpose.
+  const narration = (asset: Asset) => asset.tags.includes("generated") || asset.tags.includes("voiceover") || asset.id === cut.voiceoverId;
   const assets = project.assets.filter(asset => asset.kind === "audio"
     && (choice !== "selected" || requested.has(asset.id))
-    && (!asset.tags.includes("generated") || requested.has(asset.id) || choice === asset.id));
+    && (!narration(asset) || requested.has(asset.id) || choice === asset.id));
   if (choice === "auto" && assets.length > 80) {
     bad("There are more than 80 audio files in this project. Choose a smaller candidate set for AI matching.", 400);
   }

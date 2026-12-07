@@ -8,7 +8,7 @@ import { promises as fs } from "node:fs";
 import path from "node:path";
 import { randomUUID } from "node:crypto";
 import { assetKindFromMime, makeProject, normalizeProject, nowIso, summarize } from "../projectModel";
-import type { Asset, Project, ProjectSummary } from "../types";
+import type { Asset, Project, ProjectKind, ProjectSummary } from "../types";
 import { processState } from "./processState";
 
 const ROOT = path.resolve(process.env.WONDERBOY_DATA_DIR || path.join(process.cwd(), "data"));
@@ -82,7 +82,7 @@ export async function listProjects(): Promise<{ projects: ProjectSummary[]; firs
   return { projects, firstRun };
 }
 
-export async function createProject(input: { name?: string; logline?: string; style?: string; starter?: boolean }): Promise<Project> {
+export async function createProject(input: { name?: string; kind?: ProjectKind; logline?: string; style?: string; starter?: boolean }): Promise<Project> {
   const project = makeProject(input);
   await fs.mkdir(filesDir(project.id), { recursive: true });
   project.revision = 1;
@@ -180,7 +180,7 @@ export function dataRoot() {
 }
 
 /* ------------------------------------------------------- side documents */
-type SideFile = "generations" | "conversations" | "storycuts";
+type SideFile = "generations" | "conversations" | "storycuts" | "production-chats";
 // Small JSON files next to project.json that the server owns (the client never
 // PUTs them), so they don't conflict with the client's revision-checked saves.
 

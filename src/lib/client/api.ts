@@ -1,5 +1,5 @@
 // Thin typed wrappers around the /api/projects routes.
-import type { Asset, Project, ProjectSummary } from "../types";
+import type { Asset, Project, ProjectKind, ProjectSummary } from "../types";
 
 export class ApiError extends Error {
   constructor(message: string, public status: number) {
@@ -16,7 +16,7 @@ async function json<T>(res: Response): Promise<T> {
 export const api = {
   list: () => fetch("/api/projects", { cache: "no-store" }).then(r => json<{ projects: ProjectSummary[]; firstRun: boolean }>(r)),
 
-  create: (input: { name?: string; logline?: string; style?: string; starter?: boolean }) =>
+  create: (input: { name?: string; kind?: ProjectKind; logline?: string; style?: string; starter?: boolean }) =>
     fetch("/api/projects", { method: "POST", headers: { "Content-Type": "application/json" }, body: JSON.stringify(input) })
       .then(r => json<{ project: Project }>(r)).then(d => d.project),
 

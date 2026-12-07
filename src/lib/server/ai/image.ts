@@ -217,6 +217,9 @@ const geminiImage: ImageProvider = {
 
 const PROVIDERS: ImageProvider[] = [
   ...comfyImageProviders,
+  // klein 4B is the only FLUX.2 model under Apache-2.0 (commercial use OK); 9B and dev are non-commercial.
+  cfFlux2("cloudflare-flux-2-klein-4b", "@cf/black-forest-labs/flux-2-klein-4b", "FLUX.2 [klein] 4B (Cloudflare)",
+    "Uses part of the free daily allocation (a smaller, cheaper model than klein 9B; see Cloudflare's Workers AI pricing for neurons per image).", null),
   cfFlux2("cloudflare-flux-2-klein", "@cf/black-forest-labs/flux-2-klein-9b", "FLUX.2 [klein] 9B (Cloudflare)",
     "≈ 1,364 neurons per 1-megapixel image + ≈ 182 per reference (≈ 7 images/day on the free allocation).", null),
   cfFlux2("cloudflare-flux-2-dev", "@cf/black-forest-labs/flux-2-dev", "FLUX.2 [dev] (Cloudflare)",

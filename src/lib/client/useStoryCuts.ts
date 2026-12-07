@@ -59,7 +59,8 @@ export function useStoryCuts(ws: Workspace) {
             for (const s of j.segments ?? []) if (!cut.segments.some(x => x.id === s.id)) cut.segments.push(s);
             for (const r of j.lines ?? []) {
               const l = cut.lines.find(x => x.id === r.id);
-              if (l && r.sceneId && cut.segments.some(s => s.id === r.sceneId)) {
+              if (l && r.visual) l.visual = r.visual; // restock marks lines no clip showed for an AI picture
+              if (l && r.sceneId && r.sceneId !== l.sceneId && cut.segments.some(s => s.id === r.sceneId)) {
                 Object.assign(l, { sceneId: r.sceneId, options: r.options.filter(id => cut.segments.some(s => s.id === id)), offset: r.offset, fit: r.fit, query: r.query, stock: r.stock });
                 if (!r.fitNote) delete l.fitNote;
               }

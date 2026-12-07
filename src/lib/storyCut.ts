@@ -124,6 +124,7 @@ export interface KdenliveBlueprintDraft {
  * FLUX.2 [dev]/[klein 9B] are left out (non-commercial weights licence).
  */
 export const STORY_IMAGE_PROVIDERS: { id: string; licence: string }[] = [
+  { id: "cloudflare-flux-2-klein-4b", licence: "FLUX.2 [klein] 4B: Apache-2.0, commercial use OK. Uses your character's reference images (up to 3) for the same face in every picture." },
   { id: "comfyui-z-image", licence: "Z-Image Turbo: Apache-2.0, commercial use OK." },
   { id: "cloudflare-flux-1-schnell", licence: "FLUX.1 [schnell]: Apache-2.0, commercial use OK. It makes square pictures, which are cropped to 16:9 (top and bottom are lost)." },
   { id: "gemini-image", licence: "Gemini API terms: Google doesn't claim the images; commercial use allowed." },

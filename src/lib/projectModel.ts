@@ -4,8 +4,9 @@ import {
   SCHEMA_VERSION, SHOT_STATUSES,
   type Asset, type AssetKind, type Character, type CharacterVariation, type ID, type Location, type LocationAngle,
   type Project, type ProjectSummary, type Scene, type Script, type Shot, type ShotCharacterRef, type ShotStatus,
-  type StoryCut,
+  type ProjectKind, type StoryCut,
 } from "./types";
+import { DEFAULT_EDIT_PROMPT, LEGACY_EDIT_PROMPT } from "./production";
 
 export const DEFAULT_STYLE =
   "Warm vintage 1970s film still, natural light, muted earthy colours, subtle film grain, grounded cinematic realism. No text or logos.";
@@ -71,18 +72,22 @@ export function makeAngle(partial: Partial<LocationAngle> = {}): LocationAngle {
 export function makeStoryCut(partial: Partial<StoryCut> = {}): StoryCut {
   const t = nowIso();
   return {
-    id: newId(), title: "Untitled story", mode: "script", onlineSource: "mixed", script: "", footageNotes: "", cast: [], lines: [], sources: [], style: "life-lesson", instructions: "",
-    voice: { providerId: "kokoro", voice: "af_heart", speed: 1 }, filmVolume: 0.15, mix: true, segments: [], outputAssetIds: [],
+    id: newId(), title: "Untitled story", mode: "script", onlineSource: "pixabay", script: "", footageNotes: "", cast: [], lines: [], sources: [], style: "life-lesson", instructions: "",
+    voice: { providerId: "kokoro", voice: "af_heart", speed: 1 }, filmVolume: 0.15, mix: true, segments: [], editPrompt: DEFAULT_EDIT_PROMPT, characterId: null, visualScenes: [], outputAssetIds: [],
     createdAt: t, updatedAt: t, ...partial,
   };
 }
 
-export function makeProject(input: { id?: ID; name?: string; logline?: string; style?: string; starter?: boolean }): Project {
+const PROJECT_KIND_IDS: ProjectKind[] = ["channel", "series", "film"];
+export const projectKind = (v: unknown): ProjectKind => PROJECT_KIND_IDS.find(k => k === v) ?? "channel";
+
+export function makeProject(input: { id?: ID; name?: string; kind?: ProjectKind; logline?: string; style?: string; starter?: boolean }): Project {
   const t = nowIso();
   const project: Project = {
     schemaVersion: SCHEMA_VERSION,
     id: input.id ?? newId(),
     name: input.name?.trim() || "Untitled film",
+    kind: projectKind(input.kind),
     logline: input.logline ?? "",
     style: input.style ?? DEFAULT_STYLE,
     revision: 0,
@@ -137,6 +142,9 @@ export function assetKindFromMime(mime: string): AssetKind {
   return "other";
 }
 
+/** Other takes kept per script line (older ones fall off the list). */
+export const MAX_TAKES = 12;
+
 export function normalizeProject(raw: unknown): Project {
   const r = (raw && typeof raw === "object" ? raw : {}) as Record<string, unknown>;
   const t = nowIso();
@@ -145,6 +153,7 @@ export function normalizeProject(raw: unknown): Project {
     schemaVersion: SCHEMA_VERSION,
     id: id(r.id),
     name: str(r.name, "Untitled film") || "Untitled film",
+    kind: projectKind(r.kind),
     logline: str(r.logline),
     style: str(r.style, DEFAULT_STYLE),
     revision: typeof r.revision === "number" ? r.revision : 0,
@@ -239,6 +248,7 @@ export function normalizeProject(raw: unknown): Project {
   p.storyCuts = arr(r.storyCuts).map(c => {
     const v = (c.voice && typeof c.voice === "object" ? c.voice : {}) as Record<string, unknown>;
     const segIds = new Set(arr(c.segments).filter(s => assetIds.has(str(s.assetId))).map(s => str(s.id)));
+    const voiceoverId = p.assets.some(a => a.id === c.voiceoverId && (a.kind === "audio" || a.kind === "video")) ? str(c.voiceoverId) : "";
     return {
       id: id(c.id), title: str(c.title, "Untitled story"),
       mode: c.mode === "script" || c.mode === "stock" ? c.mode : "story",
@@ -249,7 +259,7 @@ export function normalizeProject(raw: unknown): Project {
       lines: arr(c.lines).map(l => ({
         id: id(l.id), text: str(l.text),
         sceneId: segIds.has(str(l.sceneId)) ? str(l.sceneId) : null,
-        options: strArr(l.options).filter(o => segIds.has(o)).slice(0, 5),
+        options: strArr(l.options).filter(o => segIds.has(o)).slice(0, MAX_TAKES),
         offset: Math.min(600, Math.max(0, num(l.offset, 0))),
         fit: l.fit === "good" || l.fit === "loose" || l.fit === "poor" ? l.fit : "" as const,
         ...(str(l.fitNote) && (l.fit === "good" || l.fit === "loose" || l.fit === "poor") ? { fitNote: str(l.fitNote).slice(0, 300) } : {}),
@@ -259,11 +269,19 @@ export function normalizeProject(raw: unknown): Project {
           thumb: str(o.thumb), duration: Math.max(0, num(o.duration, 0)), width: Math.max(0, num(o.width, 0)), height: Math.max(0, num(o.height, 0)),
           pageUrl: httpsUrl(o.pageUrl), author: str(o.author).slice(0, 120), authorUrl: httpsUrl(o.authorUrl), fileUrl: httpsUrl(o.fileUrl), query: str(o.query).slice(0, 200),
         })).filter(o => o.id && /^[A-Za-z0-9_-]{1,80}\.jpg$/.test(o.thumb)).slice(0, 8),
+        ...(str(l.shot) ? { shot: str(l.shot).slice(0, 800) } : {}),
+        ...(l.visual === "picture" || l.visual === "stock" ? { visual: l.visual } : {}),
+        ...(() => {
+          const r = (voiceoverId && l.voiceRange && typeof l.voiceRange === "object" ? l.voiceRange : {}) as Record<string, unknown>;
+          const start = num(r.start, NaN), end = num(r.end, NaN);
+          return isFinite(start) && isFinite(end) && start >= 0 && end > start + 0.05 ? { voiceRange: { start, end } } : {};
+        })(),
       })),
       sources: arr(c.sources).filter(s => assetIds.has(str(s.assetId))).map(s => ({ assetId: str(s.assetId), start: numOrNull(s.start), end: numOrNull(s.end) })),
       style: str(c.style, "life-lesson"), instructions: str(c.instructions),
       voice: { providerId: str(v.providerId, "kokoro"), voice: str(v.voice, "af_heart"), speed: clamp(num(v.speed, 1), 0.5, 2) },
       filmVolume: clamp(num(c.filmVolume, 0.15), 0, 1),
+      ...(voiceoverId ? { voiceoverId } : {}),
       mix: c.mix !== false,
       segments: arr(c.segments).filter(s => assetIds.has(str(s.assetId))).map(s => {
         const start = Math.max(0, num(s.start, 0));
@@ -273,6 +291,17 @@ export function normalizeProject(raw: unknown): Project {
           description: str(s.description), narration: str(s.narration), skip: s.skip === true,
         };
       }),
+      // Saved since Dec 2026; before that the direction lived only in the page (older cuts with lines used this one).
+      editPrompt: typeof c.editPrompt === "string" ? c.editPrompt.slice(0, 12000) : arr(c.lines).length ? LEGACY_EDIT_PROMPT : DEFAULT_EDIT_PROMPT,
+      characterId: p.characters.some(ch => ch.id === c.characterId) ? str(c.characterId) : null,
+      visualScenes: (() => {
+        const lineIds = new Set(arr(c.lines).map(l => str(l.id)));
+        const seen = new Set<string>();
+        return arr(c.visualScenes).map(s => ({
+          id: id(s.id), title: str(s.title).slice(0, 120), place: str(s.place).slice(0, 600), outfit: str(s.outfit).slice(0, 400),
+          lineIds: strArr(s.lineIds).filter(x => lineIds.has(x) && !seen.has(x) && !!seen.add(x)),
+        })).filter(s => s.lineIds.length).slice(0, 60);
+      })(),
       outputAssetIds: keep(strArr(c.outputAssetIds)),
       createdAt: str(c.createdAt, t), updatedAt: str(c.updatedAt, t),
     } satisfies StoryCut;
@@ -282,9 +311,9 @@ export function normalizeProject(raw: unknown): Project {
 
 export function summarize(p: Project): ProjectSummary {
   return {
-    id: p.id, name: p.name, logline: p.logline, updatedAt: p.updatedAt, createdAt: p.createdAt,
+    id: p.id, name: p.name, kind: p.kind, logline: p.logline, updatedAt: p.updatedAt, createdAt: p.createdAt,
     counts: {
-      scripts: p.scripts.length, scenes: p.scenes.length, shots: p.shots.length,
+      productions: p.storyCuts.length, scripts: p.scripts.length, scenes: p.scenes.length, shots: p.shots.length,
       characters: p.characters.length, locations: p.locations.length, assets: p.assets.length,
     },
   };
@@ -379,6 +408,7 @@ export function removeCharacter(p: Project, characterId: ID) {
   p.characters = p.characters.filter(c => c.id !== characterId);
   for (const s of p.scenes) s.characterIds = s.characterIds.filter(c => c !== characterId);
   for (const s of p.shots) s.characters = s.characters.filter(c => c.characterId !== characterId);
+  for (const c of p.storyCuts) if (c.characterId === characterId) c.characterId = null;
 }
 
 export function removeVariation(p: Project, characterId: ID, variationId: ID) {

@@ -49,6 +49,8 @@ export function AssetLibrary() {
   const [query, setQuery] = useState("");
   const [unusedOnly, setUnusedOnly] = useState(false);
   const [openId, setOpenId] = useState<ID | null>(null);
+  const [selecting, setSelecting] = useState(false);
+  const [selected, setSelected] = useState<Set<ID>>(new Set());
 
   const usageCount = useMemo(() => {
     const m = new Map<ID, number>();
@@ -65,6 +67,18 @@ export function AssetLibrary() {
     .reverse(); // newest first
   const open = project.assets.find(a => a.id === openId);
   const totalSize = project.assets.reduce((n, a) => n + a.size, 0);
+  const picked = project.assets.filter(a => selected.has(a.id));
+  const toggle = (id: ID) => setSelected(s => { const n = new Set(s); if (n.has(id)) n.delete(id); else n.add(id); return n; });
+  const stopSelecting = () => { setSelecting(false); setSelected(new Set()); };
+  const deleteSelected = () => {
+    if (!picked.length) return;
+    const used = picked.filter(a => usageCount.get(a.id)).length;
+    const size = formatBytes(picked.reduce((n, a) => n + a.size, 0));
+    if (!confirm(`Delete ${picked.length} file${picked.length === 1 ? "" : "s"} (${size})?${used ? `\n\n${used} of them are in use (characters, shots or a production's lines) and will be unlinked; lines using them lose that clip.` : ""}\n\nThe files are removed from disk. This can't be undone.`)) return;
+    const ids = picked.map(a => a.id);
+    ws.mutate(d => { for (const id of ids) removeAsset(d, id); }, `Deleted ${ids.length} files`);
+    stopSelecting();
+  };
 
   return (
     <div className="content">
@@ -80,13 +94,17 @@ export function AssetLibrary() {
             options={KINDS.map(k => ({ value: k, label: k === "all" ? "All types" : k }))} />
         </label>
         <label className="check inline"><input type="checkbox" checked={unusedOnly} onChange={e => setUnusedOnly(e.target.checked)} /><span>Unused only</span></label>
+        <button type="button" className="button secondary" onClick={() => selecting ? stopSelecting() : setSelecting(true)}>{selecting ? "Done" : "Select"}</button>
       </div>
+
 
       {list.length === 0
         ? <EmptyState>{project.assets.length ? "No files match these filters." : "No files yet. Upload images, videos, audio or documents."}</EmptyState>
         : <div className="asset-grid">
             {list.map(a => (
-              <button key={a.id} className="asset-card" onClick={() => setOpenId(a.id)}>
+              <button key={a.id} className={`asset-card${selecting && selected.has(a.id) ? " selected" : ""}`} aria-pressed={selecting ? selected.has(a.id) : undefined}
+                onClick={() => selecting ? toggle(a.id) : setOpenId(a.id)}>
+                {selecting && <span className="asset-check" aria-hidden="true">{selected.has(a.id) ? "✓" : ""}</span>}
                 <AssetPreview asset={a} />
                 <span className="asset-card-body">
                   <strong title={a.name}>{a.name}</strong>
@@ -96,6 +114,24 @@ export function AssetLibrary() {
               </button>
             ))}
           </div>}
+
+      {project.assets.length > 0 && (
+        // Pinned to the bottom of the window, so selecting and deleting never needs a scroll back up.
+        <div className={`panel select-bar${selecting ? " on" : ""}`}>
+          {selecting ? <>
+            <strong>{picked.length} selected</strong>
+            <button type="button" className="tiny-button" disabled={!list.length} onClick={() => setSelected(new Set([...selected, ...list.map(a => a.id)]))}>Select all {list.length} shown</button>
+            <button type="button" className="tiny-button" disabled={!picked.length} onClick={() => setSelected(new Set())}>Clear</button>
+            <span className="grow" />
+            <button type="button" className="button secondary danger-text" disabled={!picked.length} onClick={deleteSelected}>Delete {picked.length || ""} selected</button>
+            <button type="button" className="button secondary" onClick={stopSelecting}>Done</button>
+          </> : <>
+            <span className="muted small">Click a file to open it.</span>
+            <span className="grow" />
+            <button type="button" className="button secondary" onClick={() => setSelecting(true)}>Select files</button>
+          </>}
+        </div>
+      )}
 
       {open && <AssetDetail key={open.id} asset={open} onClose={() => setOpenId(null)} />}
     </div>

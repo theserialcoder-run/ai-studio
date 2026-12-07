@@ -337,6 +337,14 @@ export async function renderParts(parts: RenderPart[], filmVolume: number, workD
   if (r.code !== 0) throw ffError("Joining the parts", r.stderrTail);
 }
 
+/** Decodes any audio (or a video's sound) to a mono 16-bit WAV at `sampleRate`: the creator's own voiceover. */
+export async function decodeToWav(input: string, output: string, sampleRate: number, signal?: AbortSignal): Promise<void> {
+  await requireTools();
+  const r = await run(ffmpegBin(), ["-hide_banner", "-loglevel", "error", "-y", "-i", input,
+    "-vn", "-ac", "1", "-ar", String(sampleRate), "-c:a", "pcm_s16le", "-f", "wav", output], { timeoutMs: 10 * 60_000, signal });
+  if (r.code !== 0) throw ffError("Reading the voiceover", r.stderrTail);
+}
+
 /** Writes `input` (any image) as a JPEG that fills `width`×`height` (scaled up or down, centre-cropped). */
 export async function fitImage(input: string, output: string, width: number, height: number, signal?: AbortSignal): Promise<void> {
   await requireTools();
@@ -344,6 +352,15 @@ export async function fitImage(input: string, output: string, width: number, hei
     "-vf", `scale=${width}:${height}:force_original_aspect_ratio=increase:flags=lanczos,crop=${width}:${height},setsar=1`,
     "-frames:v", "1", "-q:v", "2", output], { timeoutMs: 60_000, signal });
   if (r.code !== 0) throw ffError("Preparing the image", r.stderrTail);
+}
+
+/** Writes `input` as a JPEG no larger than `maxSide` on its longest side (aspect kept): reference images for image models. */
+export async function shrinkImage(input: string, output: string, maxSide: number, signal?: AbortSignal): Promise<void> {
+  await requireTools();
+  const r = await run(ffmpegBin(), ["-hide_banner", "-loglevel", "error", "-y", "-i", input,
+    "-vf", `scale='min(${maxSide},iw)':'min(${maxSide},ih)':force_original_aspect_ratio=decrease:flags=lanczos,setsar=1`,
+    "-frames:v", "1", "-q:v", "3", output], { timeoutMs: 60_000, signal });
+  if (r.code !== 0) throw ffError("Preparing a reference image", r.stderrTail);
 }
 
 /** Cuts a w×h rectangle at x,y out of an image (e.g. one thumbnail of a YouTube storyboard sheet) into a JPEG. */

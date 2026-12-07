@@ -7,9 +7,24 @@ import type { AiState } from "@/lib/client/useAi";
 import type { Asset, AssetKind, ID, Project } from "@/lib/types";
 
 export const TABS = [
-  "Overview", "Projects", "AI Companion", "Script", "Shots", "Characters", "Locations", "Assets", "Video Library", "Image Studio", "Video Studio", "Voice Studio", "Story Cuts", "Settings",
+  "Home", "Projects", "Productions",
+  "Characters", "Locations", "Footage", "Assets",
+  "AI Companion", "Image Studio", "Video Studio", "Voice Studio", "Script", "Shots",
+  "App settings", "Project settings",
 ] as const;
 export type Tab = (typeof TABS)[number];
+
+/** Sidebar groups, in order. A null title = no heading (App settings sits on its own at the end).
+ *  Project settings is not in the list: it opens from the "⚙ Settings" button on each card in Projects. */
+export const TAB_GROUPS: { title: string | null; tabs: Tab[] }[] = [
+  { title: "STUDIO", tabs: ["Home", "Projects", "Productions"] },
+  { title: "LIBRARY", tabs: ["Characters", "Locations", "Footage", "Assets"] },
+  { title: "TOOLS", tabs: ["AI Companion", "Image Studio", "Video Studio", "Voice Studio", "Script", "Shots"] },
+  { title: null, tabs: ["App settings"] },
+];
+
+/** Tab names saved by earlier versions (the last open tab is remembered in the browser). */
+export const RENAMED_TABS: Record<string, Tab> = { Overview: "Home", "Story Cuts": "Productions", "Video Library": "Footage", Settings: "App settings" };
 
 export interface StudioCtx {
   ws: Workspace;
@@ -143,27 +158,33 @@ export function UploadButton({ label, accept, multiple = true, onFiles, classNam
 }
 
 /** Choose existing assets from the project library. */
-export function AssetPicker({ kinds = ["image"], exclude = [], selected = [], onPick, onClose, title = "Choose from asset library" }: {
+export function AssetPicker({ kinds = ["image"], exclude = [], selected = [], onPick, onClose, title = "Choose from asset library", newestFirst = false, single = false }: {
   kinds?: AssetKind[]; exclude?: ID[]; selected?: ID[]; onPick: (ids: ID[]) => void; onClose: () => void; title?: string;
+  /** Show the latest files first. */ newestFirst?: boolean;
+  /** One click picks one file and closes. */ single?: boolean;
 }) {
   const { project } = useStudio();
   const [chosen, setChosen] = useState<ID[]>(selected);
-  const options = project.assets.filter(a => kinds.includes(a.kind) && !exclude.includes(a.id));
+  const [query, setQuery] = useState("");
+  const q = query.trim().toLowerCase();
+  const all = project.assets.filter(a => kinds.includes(a.kind) && !exclude.includes(a.id));
+  const options = (newestFirst ? [...all].reverse() : all).filter(a => !q || `${a.name} ${a.tags.join(" ")} ${a.notes}`.toLowerCase().includes(q));
   return (
     <Modal title={title} onClose={onClose} wide>
+      {all.length > 8 && <input className="field picker-search" type="search" placeholder="Search by name, tag or notes…" value={query} onChange={e => setQuery(e.target.value)} autoFocus />}
       {options.length === 0
-        ? <EmptyState>No matching assets in this project yet. Upload files in the Assets library or use the upload button.</EmptyState>
+        ? <EmptyState>{all.length ? "Nothing matches that search." : "No matching assets in this project yet. Upload files in the Assets library or use the upload button."}</EmptyState>
         : <div className="picker-grid">
             {options.map(a => (
               <button key={a.id} type="button" className={`picker-item${chosen.includes(a.id) ? " selected" : ""}`}
-                onClick={() => setChosen(c => (c.includes(a.id) ? c.filter(x => x !== a.id) : [...c, a.id]))}>
+                onClick={() => single ? (onPick([a.id]), onClose()) : setChosen(c => (c.includes(a.id) ? c.filter(x => x !== a.id) : [...c, a.id]))}>
                 <AssetPreview asset={a} />
                 <span>{a.name}</span>
               </button>
             ))}
           </div>}
       <div className="button-row modal-actions">
-        <button className="button primary" disabled={!chosen.length} onClick={() => { onPick(chosen); onClose(); }}>Add {chosen.length || ""} selected</button>
+        {!single && <button className="button primary" disabled={!chosen.length} onClick={() => { onPick(chosen); onClose(); }}>Add {chosen.length || ""} selected</button>}
         <button className="button secondary" onClick={onClose}>Cancel</button>
       </div>
     </Modal>

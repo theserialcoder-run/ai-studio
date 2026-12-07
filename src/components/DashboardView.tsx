@@ -50,7 +50,7 @@ export function DashboardView() {
 
       <div className="section-head">
         <div><span className="eyebrow">CURRENT PROJECT</span><h3>{p.name}</h3><p>{p.logline || "Add a logline to describe your film."}</p></div>
-        <button className="text-button" onClick={() => go("Settings")}>Edit project ↗</button>
+        <button className="text-button" onClick={() => go("Project settings")}>Edit project ↗</button>
       </div>
 
       <div className="stats-grid six">
