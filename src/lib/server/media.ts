@@ -370,3 +370,30 @@ export async function cropImage(input: string, x: number, y: number, w: number, 
     "-vf", `crop=${Math.round(w)}:${Math.round(h)}:${Math.round(x)}:${Math.round(y)}`, "-frames:v", "1", "-q:v", "3", output], { timeoutMs: 30_000, signal });
   if (r.code !== 0) throw ffError("Cutting a thumbnail", r.stderrTail);
 }
+
+/**
+ * A 1920×1080 PNG title for a Kdenlive overlay track: the whole frame dimmed (black at `dim` opacity) with big
+ * lettering centred on it (fill colour, a dark outline and a soft drop shadow). Drawn by ffmpeg's drawtext, which
+ * draws the outline under the letters (Kdenlive's SVG renderer ignores paint-order and painted it over them).
+ */
+export async function titleImage(text: string, output: string, opts: { fontFile: string; fontSize?: number; color?: string; dim?: number }, signal?: AbortSignal): Promise<void> {
+  await requireTools();
+  const textFile = `${output}.txt`;
+  await fs.writeFile(textFile, text);
+  const esc = (p: string) => p.replace(/\\/g, "\\\\").replace(/:/g, "\\:").replace(/'/g, "\\'");
+  const size = opts.fontSize ?? 190;
+  // The see-through black is the background itself (drawbox onto transparent pixels left them transparent).
+  const dim = Math.max(0, Math.min(0.9, opts.dim ?? 0.45));
+  const filter = [
+    `drawtext=fontfile='${esc(opts.fontFile)}':textfile='${esc(textFile)}':fontsize=${size}:fontcolor=${opts.color ?? "0xFFD84D"}`
+      + `:borderw=${Math.round(size / 16)}:bordercolor=0x15110C:shadowx=${Math.round(size / 25)}:shadowy=${Math.round(size / 20)}:shadowcolor=black@0.55`
+      + `:line_spacing=${Math.round(size / 8)}:text_align=C:x=(w-text_w)/2:y=(h-text_h)/2`,
+  ].join(",");
+  try {
+    const r = await run(ffmpegBin(), ["-hide_banner", "-loglevel", "error", "-y", "-f", "lavfi", "-i", `color=c=black@${dim}:s=1920x1080,format=rgba`,
+      "-vf", filter, "-frames:v", "1", output], { timeoutMs: 60_000, signal });
+    if (r.code !== 0) throw ffError("Drawing a title", r.stderrTail);
+  } finally {
+    await fs.rm(textFile, { force: true });
+  }
+}

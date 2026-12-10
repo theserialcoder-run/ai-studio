@@ -16,7 +16,7 @@ import { planSearches, searchFootage } from "./footage";
 import { imagineLines, requireStoryImageProvider } from "./imagine";
 import { youtubeClipsForLines } from "./youtubeClips";
 import { fetchStock, planScriptLines, restockLines, runStockSearch, searchStock, secondsFor, stockConfigured } from "./stock";
-import { detectScenes, extractFrame, extractFreezeFrame, extractFramesEvery, mediaTools, probe, probeAudioDuration, renderParts, shrinkImage, type Probe, type RenderPart } from "./media";
+import { detectScenes, extractFrame, extractFreezeFrame, extractFramesEvery, mediaTools, probe, probeAudioDuration, renderParts, shrinkImage, type Probe, type RenderPart, titleImage } from "./media";
 import { processState } from "./processState";
 import { ownVoiceLine, splitVoiceover } from "./voiceover";
 import { buildKdenlive, buildSrt, FPS, kdenliveLumaDir, openInKdenlive, type KdenliveAudioCue, type KdenliveClip, type KdenliveOverlayCue } from "./kdenlive";
@@ -121,7 +121,7 @@ async function loadCut(projectId: string, cutId: string): Promise<StoryCut> {
 }
 
 /** Validates and queues a background job. */
-export async function startStoryJob(projectId: string, body: { kind?: unknown; cutId?: unknown; overwrite?: unknown; sensitivity?: unknown; rescan?: unknown; resume?: unknown; youtube?: unknown; archive?: unknown; ccOnly?: unknown; skipVoice?: unknown; aiEdit?: unknown; analyzeAudio?: unknown; editPrompt?: unknown; musicChoice?: unknown; musicCandidates?: unknown; retrySourceJobId?: unknown; recheckClips?: unknown; keepClips?: unknown; readyPlan?: unknown; lineIds?: unknown; includeLoose?: unknown; recheckAll?: unknown; onlineSource?: unknown; imageProvider?: unknown; imageStyle?: unknown; approvedPaid?: unknown }): Promise<StoryJob> {
+export async function startStoryJob(projectId: string, body: { kind?: unknown; cutId?: unknown; overwrite?: unknown; sensitivity?: unknown; rescan?: unknown; resume?: unknown; youtube?: unknown; archive?: unknown; ccOnly?: unknown; skipVoice?: unknown; aiEdit?: unknown; analyzeAudio?: unknown; editPrompt?: unknown; musicChoice?: unknown; musicCandidates?: unknown; retrySourceJobId?: unknown; recheckClips?: unknown; keepClips?: unknown; readyPlan?: unknown; replan?: unknown; lineIds?: unknown; includeLoose?: unknown; recheckAll?: unknown; onlineSource?: unknown; imageProvider?: unknown; imageStyle?: unknown; approvedPaid?: unknown }): Promise<StoryJob> {
   const kind = body.kind as StoryJobKind;
   if (!["detect", "describe", "render", "auto", "stock", "check", "kdenlive", "footage-search", "restock", "imagine", "ytclips"].includes(kind)) bad("kind must be detect, describe, render, auto, stock, check, kdenlive, footage-search, restock, imagine or ytclips.");
   const cut = await loadCut(projectId, String(body.cutId ?? ""));
@@ -204,9 +204,21 @@ export async function startStoryJob(projectId: string, body: { kind?: unknown; c
   if (aiEdit && editPrompt.length > 12_000) bad("Edit instructions and cues must be 12,000 characters or fewer.");
   // A ready-made edit plan (e.g. written by Claude Code when the text AI is busy): a JSON object in the AI's answer
   // format; it goes through the same validation as the AI's answer.
-  const readyPlan = body.readyPlan && typeof body.readyPlan === "object" && !Array.isArray(body.readyPlan) && JSON.stringify(body.readyPlan).length <= 200_000
+  let readyPlan = body.readyPlan && typeof body.readyPlan === "object" && !Array.isArray(body.readyPlan) && JSON.stringify(body.readyPlan).length <= 200_000
     ? body.readyPlan as Record<string, unknown> : null;
   if (body.readyPlan !== undefined && !readyPlan) bad("readyPlan must be a JSON object (at most 200 kB).");
+  // Same edit direction as the last finished AI edit → reuse its plan (no text AI call, no quota) unless "Plan again
+  // with AI" (replan). Cues on lines that are gone or whose words changed are dropped; the rest stays as planned.
+  let reusedPlanFrom: string | undefined;
+  if (aiEdit && !readyPlan && body.replan !== true) {
+    const last = (await readSideFile<StoryJob[]>(projectId, "storycuts", []))
+      .filter(j => j.kind === "kdenlive" && j.cutId === cut.id && j.status === "succeeded" && j.aiEdit && (j.editPrompt ?? "") === editPrompt && (j.readyPlan || j.blueprintDraft?.response))
+      .sort((a, b) => (b.finishedAt ?? b.createdAt).localeCompare(a.finishedAt ?? a.createdAt))[0];
+    if (last) {
+      readyPlan = reusablePlan((last.readyPlan ?? last.blueprintDraft!.response) as Record<string, unknown>, cut);
+      reusedPlanFrom = last.finishedAt ?? last.createdAt;
+    }
+  }
   const musicChoice = typeof body.musicChoice === "string" && body.musicChoice ? body.musicChoice : "auto";
   let musicCandidates: ID[] = [];
   if (aiEdit && musicChoice === "selected") {
@@ -254,10 +266,12 @@ export async function startStoryJob(projectId: string, body: { kind?: unknown; c
 
   const job: StoryJob = {
     id: randomUUID(), kind, cutId: cut.id, cutTitle: cut.title, status: "running", error: null, notes: "", createdAt: nowIso(), finishedAt: null,
-    ...(kind === "kdenlive" ? { skipVoice, aiEdit, ...(aiEdit ? { analyzeAudio, editPrompt, musicChoice, ...(musicChoice === "selected" ? { musicCandidates } : {}) } : {}) } : {}),
+    // A reused plan already names its files: listening again could swap them.
+    ...(kind === "kdenlive" ? { skipVoice, aiEdit, ...(aiEdit ? { analyzeAudio: analyzeAudio && !reusedPlanFrom, editPrompt, musicChoice, ...(musicChoice === "selected" ? { musicCandidates } : {}) } : {}) } : {}),
     ...(kind === "kdenlive" && aiEdit && body.recheckClips === true ? { recheckClips: true } : {}),
     ...(kind === "kdenlive" && aiEdit && body.keepClips === true ? { keepClips: true } : {}),
     ...(kind === "kdenlive" && aiEdit && readyPlan ? { readyPlan } : {}),
+    ...(reusedPlanFrom ? { reusedPlanFrom } : {}),
     ...(includeLoose ? { includeLoose } : {}),
     ...(kind === "imagine" ? { imageProvider: imageProviderId, imageStyle } : {}),
     ...(kind === "ytclips" ? { ccOnly: body.ccOnly === true } : {}),
@@ -1266,6 +1280,9 @@ async function prepareEdit(projectId: string, cut: StoryCut, progress: (m: strin
   const voiceDir = path.join(projectCacheDir(projectId), "voice");
   await fs.mkdir(voiceDir, { recursive: true });
   const voiceFor = new Map<ID, { file: string; seconds: number }>();
+  /** Own voiceover: each line's whole part of the recording (its words plus the pause after), so the edit keeps the
+   *  creator's pacing (with only voice + VOICE_PAD, a 3:17 recording became a 3:05 edit). */
+  const spanFor = new Map<ID, number>();
 
   // Own voiceover: never mixed with a generated voice. Not matched yet → match it now; partly matched → ask.
   const own = includeVoice && cut.voiceoverId && cut.mode !== "story" ? cut.voiceoverId : null;
@@ -1282,7 +1299,9 @@ async function prepareEdit(projectId: string, cut: StoryCut, progress: (m: strin
     for (const [i, s] of voiced.entries()) {
       throwIfAborted(signal);
       progress(`Voice ${i + 1} of ${voiced.length}: your recording`);
-      voiceFor.set(s.key, await ownVoiceLine(projectId, own, ranges.get(s.key)!, voiceDir, signal));
+      const range = ranges.get(s.key)!;
+      voiceFor.set(s.key, await ownVoiceLine(projectId, own, range, voiceDir, signal));
+      spanFor.set(s.key, Math.max(0, range.end - range.start));
     }
   }
 
@@ -1309,7 +1328,7 @@ async function prepareEdit(projectId: string, cut: StoryCut, progress: (m: strin
     const estimatedVoiceSeconds = speakSeconds(s.narration, cut.voice.speed);
     // Script mode follows the voice (the scene is trimmed or runs on); story mode keeps whole scenes.
     const duration = s.fitToVoice
-      ? (v ? Math.max(MIN_CLIP, v.seconds + VOICE_PAD) : includeVoice ? scene : Math.max(MIN_CLIP, estimatedVoiceSeconds))
+      ? (v ? Math.max(MIN_CLIP, v.seconds + VOICE_PAD, spanFor.get(s.key) ?? 0) : includeVoice ? scene : Math.max(MIN_CLIP, estimatedVoiceSeconds))
       : Math.max(scene, v ? v.seconds + VOICE_PAD : includeVoice ? 0 : estimatedVoiceSeconds);
     if (duration > scene + 0.05) extended++;
     parts.push({
@@ -1347,16 +1366,33 @@ export function kdenliveDir(projectId: string, cutId: string): string {
   return path.join(path.dirname(projectCacheDir(projectId)), "kdenlive", cutId);
 }
 
+/** Titles on the Kdenlive overlay track: Bangers (SIL Open Font License), shipped in assets/fonts. */
+const TITLE_FONT = path.join(process.cwd(), "assets", "fonts", "Bangers.ttf");
+
 const KDENLIVE_PLAN_SYSTEM = `You are an assistant editor converting a creator's edit blueprint into a simple Kdenlive timeline.
 Keep the script line order, clip lengths and narration timing unchanged. Do not fetch or invent audio. Select audio only from the provided asset IDs; you are text-only and must never claim to have heard a file. If local audio-content analysis is enabled, a separate local model will compare actual audio samples against your descriptions and may replace your provisional asset choices. In that case, do not report a cue missing just because filenames, tags or notes do not identify it. Otherwise, use names, tags and notes to select audio, and if no asset fits a requested sound, leave that cue out and report it in "missing". Each audio candidate has a "kind" ("music" for full tracks, "sound effect" for short files) and its length in "durationSec": pick music only from music files and effects only from sound-effect files.
 When the blueprint asks for automatic sound design, infer useful music and the sound effects that naturally fit the script and pacing; do not require the creator to list every cue. Keep comedy warm and subtle, avoid startling or ominous effects, and do not add an SFX to every line. Turn music instructions into one or more non-overlapping or crossfading timeline ranges in seconds. For every music cue, give a concise description of the wanted sound (e.g. "playful lo-fi funk instrumental beat") in "description". Use the requested dB level (music is commonly -26 to -16 dB). Music start/end times are approximate against the supplied line timing.
-For every SFX cue, give a concise description of the audible event (e.g. "subtle clock ticking") in "description". Place SFX at the start of the exact spoken phrase in the supplied line. Use its exact lineId and a short exact phrase from that line. Place text cues at their spoken phrase too; keep each title short.
+For every SFX cue, give a concise description of the audible event (e.g. "subtle clock ticking") in "description". Place SFX at the start of the exact spoken phrase in the supplied line. A sound ends with its line; give "durationSec" (0.3–8) only when it should run longer or stop sooner (e.g. ticking across two lines). Use its exact lineId and a short exact phrase from that line. Place text cues at their spoken phrase too; keep each title short.
 Karaoke highlights one word at a time with approximate timing, not speech alignment.
 Transitions: "transition" is the default at every cut: "crossfade" (0.4 s dissolve; use it unless the blueprint asks otherwise), "cut" (hard cut), "dip-to-black", "wipe-left", "wipe-right", "wipe-up", "wipe-down", "circle" (iris) or "clock" (0.6 s wipes). Override single cuts in "shots" with "transitionIn" (the transition into that line's clip). Use wipes sparingly, for section or topic changes; cuts for fast punchy beats; dip-to-black for a big time jump. The video always ends with a short fade to black unless the default transition is "cut".
 Motion: "motion" "auto" gives every clip a slow camera move in a varied rotation (zooms and pans), "none" keeps clips still. Use "auto" unless the blueprint asks for static shots. "motionStrength": "subtle" (6%, default), "medium" (12%) or "strong" (20%). Override single clips in "shots" with "move": "zoom-in" (pushes in: emphasis, tension, a reveal), "zoom-out" (pulls back: context, endings), "pan-left", "pan-right", "pan-up", "pan-down" (travel across wide scenes, landscapes, groups) or "none", and "strength" ("subtle", "medium" or "strong") when that clip's move should be stronger or softer than "motionStrength". Only list lines in "shots" that need an override; leave it empty when the defaults fit.
 If the blueprint asks for the same sound in several places, give each cue its own description words only if it should sound different; repeated cues get different files when the library has more than one fitting file.
 Every music cue must fit within durationSec: 0 <= startSec < endSec <= durationSec, volumeDb from -48 to 0, and fadeInSec/fadeOutSec from 0 to 8.
 Return JSON only: {"music":[{"assetId":"id","description":"playful lo-fi funk instrumental beat","startSec":0,"endSec":20,"volumeDb":-26,"fadeInSec":1,"fadeOutSec":1}],"soundEffects":[{"assetId":"id","description":"subtle clock ticking","lineId":"line-id","phrase":"thirty seconds","volumeDb":-18}],"textCues":[{"lineId":"line-id","phrase":"overthinking","text":"30 SECONDS OF OVERTHINKING","durationSec":2}],"karaoke":false,"transition":"crossfade","motion":"auto","motionStrength":"subtle","shots":[{"lineId":"line-id","transitionIn":"wipe-left","move":"zoom-in","strength":"strong"}],"missing":[{"description":"No matching clock-tick sound was in the library."}]}. All cue lists must be arrays; use missing objects with a short description.`;
+
+/** A finished job's plan made safe for the cut as it is now: cues on removed lines, or whose phrase is no longer in the
+ *  line's text, are dropped (music is timed in seconds and kept). */
+function reusablePlan(plan: Record<string, unknown>, cut: StoryCut): Record<string, unknown> {
+  const text = new Map(cut.lines.map(l => [l.id, l.text]));
+  const rows = (v: unknown) => (Array.isArray(v) ? v.filter((r): r is Record<string, unknown> => !!r && typeof r === "object" && !Array.isArray(r)) : []);
+  const fits = (r: Record<string, unknown>) => typeof r.lineId === "string" && text.has(r.lineId) && (typeof r.phrase !== "string" || phraseWordIndex(text.get(r.lineId)!, r.phrase) >= 0);
+  return {
+    ...plan,
+    soundEffects: rows(plan.soundEffects).filter(fits),
+    textCues: rows(plan.textCues).filter(fits),
+    shots: rows(plan.shots).filter(r => typeof r.lineId === "string" && text.has(r.lineId)),
+  };
+}
 
 /** One phrase for the job notes: default transition, motion and how many single shots differ. */
 function describeLook(plan: KdenliveEditPlan): string {
@@ -1473,9 +1509,9 @@ async function createKdenliveEditPlan(
   let provider: string;
   const savedDraft = [job.blueprintDraft, ...savedDrafts].find(draft => draft?.key === blueprintKey);
   if (job.readyPlan) {
-    progress("Using the ready-made edit plan (no text AI call)…");
+    progress(job.reusedPlanFrom ? "Reusing the last edit plan (no text AI call)…" : "Using the ready-made edit plan (no text AI call)…");
     data = job.readyPlan;
-    provider = "a ready-made plan";
+    provider = job.reusedPlanFrom ? `the last edit plan (${job.reusedPlanFrom.slice(0, 16).replace("T", " ")} UTC; tick “Plan again with AI” for a new one)` : "a ready-made plan";
   } else if (savedDraft?.key === blueprintKey && typeof savedDraft.provider === "string"
     && savedDraft.response && typeof savedDraft.response === "object" && !Array.isArray(savedDraft.response)) {
     progress("Nothing the edit plan depends on has changed; reusing the saved AI plan…");
@@ -1595,7 +1631,8 @@ async function createKdenliveEditPlan(
     }
     const phrase = stringValue(row.phrase, "sound-effect phrase", 120);
     const { line, start } = resolvePhrase(row.lineId, phrase, "sound-effect");
-    return { assetId, description, volumeDb, phrase, line, start };
+    const durationSec = typeof row.durationSec === "number" && isFinite(row.durationSec) && row.durationSec > 0 ? Math.min(8, Math.max(0.3, row.durationSec)) : undefined;
+    return { assetId, description, volumeDb, phrase, line, start, durationSec };
   });
   const textSettings = textRows.map(row => {
     const phrase = stringValue(row.phrase, "text cue phrase", 120);
@@ -1673,9 +1710,13 @@ async function createKdenliveEditPlan(
     if (!assetId) continue;
     const file = await getPath(assetId);
     const sourceDuration = await getDuration(assetId);
-    const duration = Math.min(sourceDuration, 8, Math.max(0.25, total - row.start));
-    planEffects.push({ assetId, description: row.description, lineId: row.line.lineId, phrase: row.phrase, volumeDb: row.volumeDb });
-    effects.push({ file, start: row.start, duration, volumeDb: row.volumeDb, fadeInSec: 0.02, fadeOutSec: 0.04 });
+    // A sound ends with its line (plus 0.3 s) so a long file (an 8 s tape rewind) doesn't run into the next lines,
+    // unless the plan gives it a length ("durationSec", e.g. ticking that runs across two lines).
+    const lineEnd = row.line.endSec + 0.3 - row.start;
+    const wanted = row.durationSec ?? Math.max(0.6, lineEnd);
+    const duration = Math.min(sourceDuration, 8, wanted, Math.max(0.25, total - row.start));
+    planEffects.push({ assetId, description: row.description, lineId: row.line.lineId, phrase: row.phrase, volumeDb: row.volumeDb, ...(row.durationSec ? { durationSec: row.durationSec } : {}) });
+    effects.push({ file, start: row.start, duration, volumeDb: row.volumeDb, fadeInSec: 0.02, fadeOutSec: duration < sourceDuration - 0.05 ? 0.3 : 0.04 });
   }
   const planText: KdenliveEditPlan["textCues"] = [];
   const text: KdenliveOverlayCue[] = [];
@@ -1708,17 +1749,35 @@ function karaokeSvg(words: string[], active: number): string {
   const firstY = 900 - (rows.length - 1) * 39;
   const text = rows.map((row, i) => {
     const spans = row.words.map(word => `<tspan fill="${word.index === active ? "#ddb877" : "#ffffff"}">${xmlText(word.text)} </tspan>`).join("");
-    return `<text x="960" y="${firstY + i * 78}" text-anchor="middle" font-family="DejaVu Sans, sans-serif" font-size="62" font-weight="700" stroke="#15110c" stroke-width="9" stroke-linejoin="round" paint-order="stroke">${spans}</text>`;
+    // Outline first, letters on top: Kdenlive's SVG renderer ignores paint-order (the outline covered the letters).
+    const attrs = `x="960" y="${firstY + i * 78}" text-anchor="middle" font-family="DejaVu Sans, sans-serif" font-size="62" font-weight="700"`;
+    const outline = row.words.map(word => `${xmlText(word.text)} `).join("");
+    return `<text ${attrs} fill="#15110c" stroke="#15110c" stroke-width="9" stroke-linejoin="round">${outline}</text><text ${attrs}>${spans}</text>`;
   }).join("");
   return `<?xml version="1.0" encoding="UTF-8"?><svg xmlns="http://www.w3.org/2000/svg" width="1920" height="1080" viewBox="0 0 1920 1080">${text}</svg>`;
 }
 
-function blueprintTextSvg(text: string): string {
-  const label = xmlText(text.trim().slice(0, 120));
-  return `<?xml version="1.0" encoding="UTF-8"?><svg xmlns="http://www.w3.org/2000/svg" width="1920" height="1080" viewBox="0 0 1920 1080"><text x="960" y="520" text-anchor="middle" dominant-baseline="middle" font-family="DejaVu Sans, sans-serif" font-size="82" font-weight="800" fill="#ffffff" stroke="#15110c" stroke-width="12" stroke-linejoin="round" paint-order="stroke">${label}</text></svg>`;
+/** Writes the cut's edit as a Kdenlive project (+ captions); the voice lines are linked next to it so the project doesn't depend on the cache. */
+/** Kdenlive's clip hash (names its proxy files): md5 of the first and last MB, or of the whole file up to 2 MB. */
+async function kdenliveFileHash(file: string): Promise<string> {
+  const MB = 1_000_000;
+  const handle = await fs.open(file, "r");
+  try {
+    const { size } = await handle.stat();
+    const hash = createHash("md5");
+    if (size <= 2 * MB) hash.update(await fs.readFile(file));
+    else {
+      const head = Buffer.alloc(MB), tail = Buffer.alloc(MB);
+      await handle.read(head, 0, MB, 0);
+      await handle.read(tail, 0, MB, size - MB);
+      hash.update(head).update(tail);
+    }
+    return hash.digest("hex");
+  } finally {
+    await handle.close();
+  }
 }
 
-/** Writes the cut's edit as a Kdenlive project (+ captions); the voice lines are linked next to it so the project doesn't depend on the cache. */
 async function runKdenlive(projectId: string, cut: StoryCut, job: StoryJob, progress: (m: string) => void, signal: AbortSignal, skipVoice: boolean, reusedReview?: { lines: StoryCutLine[]; notes: string }, savedDrafts: KdenliveBlueprintDraft[] = []) {
   let exportCut = cut;
   let aiNotes = "";
@@ -1784,12 +1843,12 @@ async function runKdenlive(projectId: string, cut: StoryCut, job: StoryJob, prog
     const textDir = kdenliveDir(projectId, exportCut.id);
     await fs.mkdir(textDir, { recursive: true });
     for (const old of await fs.readdir(textDir)) {
-      if (/^blueprint-text-\d+\.svg$/.test(old)) await fs.rm(path.join(textDir, old), { force: true });
+      if (/^blueprint-text-\d+\.(svg|png)$/.test(old)) await fs.rm(path.join(textDir, old), { force: true });
     }
     for (const [i, cue] of textCues.entries()) {
       throwIfAborted(signal);
-      cue.file = path.join(textDir, `blueprint-text-${String(i + 1).padStart(3, "0")}.svg`);
-      await fs.writeFile(cue.file, blueprintTextSvg(planned.plan.textCues[i].text));
+      cue.file = path.join(textDir, `blueprint-text-${String(i + 1).padStart(3, "0")}.png`);
+      await titleImage(planned.plan.textCues[i].text.trim().slice(0, 120), cue.file, { fontFile: TITLE_FONT }, signal);
     }
     const missing = planned.missing.length ? ` Missing requested assets/cues: ${planned.missing.join("; ")}.` : "";
     const adjustments = planned.adjustments.length ? ` Adjusted AI settings: ${planned.adjustments.join("; ")}` : "";
@@ -1811,6 +1870,17 @@ async function runKdenlive(projectId: string, cut: StoryCut, job: StoryJob, prog
   // Project files are stored as files/<assetId>.<ext>: show their real names in Kdenlive's bin.
   const assetNames = new Map(projectNow.assets.map(a => [a.id, a.name]));
   const clipName = (file: string) => assetNames.get(path.basename(file).replace(/\.[^.]+$/, ""));
+  // Proxies Kdenlive already made (named by its file hash): written into the rebuilt project so they stay on.
+  const proxyDirs = [path.join(path.dirname(dir), "proxy"), path.join(dir, "proxy")];
+  const proxies = new Map<string, { hash: string; proxy: string }>();
+  for (const f of new Set(parts.filter(p => !p.still).map(p => p.file))) {
+    const hash = await kdenliveFileHash(f).catch(() => null);
+    if (!hash) continue;
+    for (const d of proxyDirs) {
+      const proxy = path.join(d, `${hash}.mov`);
+      if ((await fs.stat(proxy).catch(() => null))?.size) { proxies.set(f, { hash, proxy }); break; }
+    }
+  }
   let heldFrames = 0;
   for (const [i, p] of parts.entries()) {
     throwIfAborted(signal);
@@ -1864,6 +1934,7 @@ async function runKdenlive(projectId: string, cut: StoryCut, job: StoryJob, prog
     motionStrength: editPlan?.motionStrength,
     lumaDir: await kdenliveLumaDir(),
     clipName,
+    proxyFor: file => proxies.get(file),
   }));
   const srt = buildSrt(clips);
   if (srt) await fs.writeFile(path.join(dir, `${name}.srt`), srt);

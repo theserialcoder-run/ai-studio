@@ -121,6 +121,7 @@ export function ProductionStudio() {
   const [kdenliveAnalyzeAudio, setKdenliveAnalyzeAudio] = useState(true);
   const [kdenliveRecheckClips, setKdenliveRecheckClips] = useState(false);
   const [kdenliveKeepClips, setKdenliveKeepClips] = useState(false);
+  const [kdenliveReplan, setKdenliveReplan] = useState(false);
   const [kdenliveMusicCandidates, setKdenliveMusicCandidates] = useState<ID[]>([]);
   const [pickMusicCandidates, setPickMusicCandidates] = useState(false);
   const [lineQuery, setLineQuery] = useState<Record<ID, string>>({});
@@ -362,7 +363,7 @@ export function ProductionStudio() {
     }
   }
 
-  async function start(kind: StoryJobView["kind"], extra: { overwrite?: boolean; sensitivity?: number; rescan?: boolean; resume?: boolean; youtube?: boolean; archive?: boolean; ccOnly?: boolean; skipVoice?: boolean; aiEdit?: boolean; analyzeAudio?: boolean; editPrompt?: string; musicChoice?: string; musicCandidates?: ID[]; retrySourceJobId?: ID; recheckClips?: boolean; keepClips?: boolean; lineIds?: ID[]; includeLoose?: boolean; recheckAll?: boolean; onlineSource?: string; imageProvider?: string; imageStyle?: string; approvedPaid?: boolean } = {}) {
+  async function start(kind: StoryJobView["kind"], extra: { overwrite?: boolean; sensitivity?: number; rescan?: boolean; resume?: boolean; youtube?: boolean; archive?: boolean; ccOnly?: boolean; skipVoice?: boolean; aiEdit?: boolean; analyzeAudio?: boolean; editPrompt?: string; musicChoice?: string; musicCandidates?: ID[]; retrySourceJobId?: ID; recheckClips?: boolean; keepClips?: boolean; replan?: boolean; lineIds?: ID[]; includeLoose?: boolean; recheckAll?: boolean; onlineSource?: string; imageProvider?: string; imageStyle?: string; approvedPaid?: boolean } = {}) {
     if (!cut) return;
     setBusy(kind);
     try {
@@ -2117,7 +2118,7 @@ export function ProductionStudio() {
       {lineMode && <p className="muted small">The AI editor follows your edit direction from <button className="text-button" onClick={() => goStep("plan")}>Plan</button> and the audio from <button className="text-button" onClick={() => goStep("sound")}>Sound</button>, reviews each line&apos;s clip, then builds an editable Kdenlive project (it opens by itself when ready).</p>}
       <div className={`button-row${lineMode ? " story-kdenlive-actions" : ""}`}>
         {lineMode && <button className="button primary" disabled={!!busy || running.has("kdenlive") || running.has("check") || running.has("auto") || !renderable || tools?.ok === false || (kdenliveMusicChoice === "selected" && !availableMusicCandidateIds.length)}
-          onClick={() => void start("kdenlive", { skipVoice: skipKdenliveVoice, aiEdit: true, analyzeAudio: kdenliveAnalyzeAudio, editPrompt: cut.editPrompt, musicChoice: kdenliveMusicChoice, musicCandidates: availableMusicCandidateIds, recheckClips: kdenliveRecheckClips && !kdenliveKeepClips, keepClips: kdenliveKeepClips })}>
+          onClick={() => void start("kdenlive", { skipVoice: skipKdenliveVoice, aiEdit: true, analyzeAudio: kdenliveAnalyzeAudio, editPrompt: cut.editPrompt, musicChoice: kdenliveMusicChoice, musicCandidates: availableMusicCandidateIds, recheckClips: kdenliveRecheckClips && !kdenliveKeepClips, keepClips: kdenliveKeepClips, replan: kdenliveReplan })}>
           {running.has("kdenlive") ? "AI editing…" : "AI edit & open in Kdenlive"}
         </button>}
         <button className={`button ${lineMode ? "secondary" : "primary"}`} disabled={!!busy || running.has("render") || !renderable || tools?.ok === false} onClick={() => void start("render")}>
@@ -2140,6 +2141,10 @@ export function ProductionStudio() {
       <label className="check inline">
         <input type="checkbox" checked={skipKdenliveVoice} onChange={e => setSkipKdenliveVoice(e.target.checked)} />
         <span>Kdenlive without narration <small className="muted">(clips only; timing is estimated from the script)</small></span>
+      </label>
+      <label className="check inline">
+        <input type="checkbox" checked={kdenliveReplan} onChange={e => setKdenliveReplan(e.target.checked)} />
+        <span>Plan again with AI <small className="muted">(otherwise, if the edit direction hasn&apos;t changed, the last plan is reused: no AI call, no quota)</small></span>
       </label>
       {lineMode && <>
         <label className="check inline">

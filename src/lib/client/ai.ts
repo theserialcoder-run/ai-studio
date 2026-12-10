@@ -24,7 +24,7 @@ const post = (body: unknown, method = "POST"): RequestInit => ({ method, headers
 export const aiApi = {
   providers: () => call<ProvidersResponse>("/api/providers"),
   storyJobs: (pid: ID) => call<{ jobs: StoryJobView[]; tools: { ok: boolean; error?: string; stock?: string | null } }>(`/api/projects/${pid}/storycuts/jobs`),
-  startStoryJob: (pid: ID, body: { kind: StoryJob["kind"]; cutId: ID; overwrite?: boolean; sensitivity?: number; rescan?: boolean; resume?: boolean; youtube?: boolean; archive?: boolean; ccOnly?: boolean; skipVoice?: boolean; aiEdit?: boolean; analyzeAudio?: boolean; editPrompt?: string; musicChoice?: string; musicCandidates?: ID[]; retrySourceJobId?: ID; recheckClips?: boolean; keepClips?: boolean; lineIds?: ID[]; includeLoose?: boolean; recheckAll?: boolean; onlineSource?: string; imageProvider?: string; imageStyle?: string; approvedPaid?: boolean }) =>
+  startStoryJob: (pid: ID, body: { kind: StoryJob["kind"]; cutId: ID; overwrite?: boolean; sensitivity?: number; rescan?: boolean; resume?: boolean; youtube?: boolean; archive?: boolean; ccOnly?: boolean; skipVoice?: boolean; aiEdit?: boolean; analyzeAudio?: boolean; editPrompt?: string; musicChoice?: string; musicCandidates?: ID[]; retrySourceJobId?: ID; recheckClips?: boolean; keepClips?: boolean; replan?: boolean; lineIds?: ID[]; includeLoose?: boolean; recheckAll?: boolean; onlineSource?: string; imageProvider?: string; imageStyle?: string; approvedPaid?: boolean }) =>
     call<{ job: StoryJob }>(`/api/projects/${pid}/storycuts/jobs`, post(body)).then(d => d.job),
   cancelStoryJob: (pid: ID, jobId: ID) =>
     call<{ job: StoryJob }>(`/api/projects/${pid}/storycuts/jobs`, post({ action: "cancel", jobId })).then(d => d.job),

@@ -129,12 +129,19 @@ export function buildKdenlive(clips: KdenliveClip[], opts: {
   lumaDir?: string | null;
   /** The name shown in Kdenlive's Project Bin for a file (default: its file name). */
   clipName?: (file: string) => string | undefined;
+  /** A proxy Kdenlive made earlier for this file (its file hash + the proxy's path), so a rebuilt project keeps it. */
+  proxyFor?: (file: string) => { hash: string; proxy: string } | undefined;
 }): string {
   const uuid = `{${randomUUID()}}`;
   const out: string[] = [];
   const producers: string[] = [];
   const binEntries: string[] = [];
-  const binIds = new Map<string, { id: number; uuid: string; base: string; len: number; file: string; hasAudio: boolean; still: boolean; loop: boolean }>();
+  const binIds = new Map<string, { id: number; uuid: string; base: string; len: number; file: string; hasAudio: boolean; still: boolean; loop: boolean; proxy?: { hash: string; proxy: string } }>();
+  // Kdenlive saves a proxied clip with the proxy as its resource and the original in kdenlive:originalurl
+  // (rendering swaps the originals back in).
+  const proxyProps = (file: string, proxy?: { hash: string; proxy: string }) => proxy
+    ? [prop("resource", proxy.proxy), prop("kdenlive:proxy", proxy.proxy), prop("kdenlive:originalurl", file), prop("kdenlive:file_hash", proxy.hash)]
+    : [prop("resource", file)];
   let nextId = 2;
 
   // Bin clips: one per source file (footage) and one per voice line.
@@ -149,16 +156,17 @@ export function buildKdenlive(clips: KdenliveClip[], opts: {
     const len = kind === "image" ? Math.max(1, frames(seconds || 3600)) : Math.max(1, frames(seconds));
     const service = kind === "image" ? "qimage" : "avformat-novalidate";
     const name = opts.clipName?.(file) || (file.split("/").pop() ?? file);
+    const proxy = kind === "av" ? opts.proxyFor?.(file) : undefined;
     producers.push([
       `<producer id="${base}" in="0" out="${len - 1}">`,
-      prop("length", len), prop("eof", loop ? "loop" : "pause"), prop("resource", file), prop("mlt_service", service),
+      prop("length", len), prop("eof", loop ? "loop" : "pause"), ...proxyProps(file, proxy), prop("mlt_service", service),
       ...(kind === "image" ? [prop("ttl", 25), prop("aspect_ratio", 1), prop("progressive", 1)] : [prop("seekable", 1)]),
       prop("kdenlive:clipname", name), prop("kdenlive:folderid", -1), prop("kdenlive:id", id), prop("kdenlive:control_uuid", clipUuid),
       prop("kdenlive:clip_type", kind === "audio" ? 1 : kind === "image" ? 2 : hasAudio ? 0 : 2),
       `</producer>`,
     ].join("\n"));
     binEntries.push(`  <entry producer="${base}" in="0" out="${len - 1}"/>`);
-    const rec = { id, uuid: clipUuid, base, len, file, hasAudio, still: kind === "image", loop };
+    const rec = { id, uuid: clipUuid, base, len, file, hasAudio, still: kind === "image", loop, proxy };
     binIds.set(key, rec);
     return rec;
   };
@@ -171,7 +179,7 @@ export function buildKdenlive(clips: KdenliveClip[], opts: {
       instances.add(id);
       producers.push([
         `<producer id="${id}" in="0" out="${bin.len - 1}">`,
-        prop("length", bin.len), prop("eof", bin.loop ? "loop" : "pause"), prop("resource", bin.file), prop("mlt_service", bin.still ? "qimage" : "avformat-novalidate"),
+        prop("length", bin.len), prop("eof", bin.loop ? "loop" : "pause"), ...proxyProps(bin.file, bin.proxy), prop("mlt_service", bin.still ? "qimage" : "avformat-novalidate"),
         ...(bin.still ? [prop("ttl", 25), prop("aspect_ratio", 1)] : [prop("seekable", 1)]),
         prop("kdenlive:clip_type", bin.still ? 2 : 0), prop("kdenlive:folderid", -1), prop("kdenlive:id", bin.id), prop("kdenlive:control_uuid", bin.uuid),
         // Kdenlive's per-track flags: a video-track instance gives no sound, an audio-track instance no picture.
