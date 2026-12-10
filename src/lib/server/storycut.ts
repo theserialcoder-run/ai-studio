@@ -489,6 +489,35 @@ async function detectSegments(projectId: string, cut: StoryCut, sensitivity: num
   return segments;
 }
 
+/** Every scene of one video of a cut (ffmpeg scene detection + keyframes), for picking a line's clip by hand.
+ *  Returned, not saved: the client appends the scenes it doesn't have yet. Reuses/saves the Video Library scan. */
+export async function findVideoScenes(projectId: string, body: { cutId?: unknown; assetId?: unknown; sensitivity?: unknown }, signal?: AbortSignal): Promise<StoryCutSegment[]> {
+  const cut = await loadCut(projectId, String(body.cutId ?? ""));
+  const assetId = String(body.assetId ?? "");
+  const project = await readProject(projectId);
+  const asset = project.assets.find(a => a.id === assetId);
+  if (!asset || asset.kind !== "video") bad("Pick a video: pictures have no scenes.");
+  const sens = typeof body.sensitivity === "number" && body.sensitivity >= 0 && body.sensitivity <= 0.6 ? body.sensitivity : 0.3;
+  // A scan of a long video takes minutes on a laptop: keep it per file + sensitivity (cache/scenes), reuse while its keyframes exist.
+  const f = await findFile(projectId, assetId);
+  if (!f) bad("This video's file is missing.");
+  const st = await fs.stat(f!.filePath);
+  const dir = path.join(projectCacheDir(projectId), "scenes");
+  const cacheFile = path.join(dir, `${assetId}-${sens}.json`);
+  const key = `${st.size}:${st.mtimeMs}`;
+  try {
+    const c = JSON.parse(await fs.readFile(cacheFile, "utf8")) as { key: string; segments: StoryCutSegment[] };
+    if (c.key === key && c.segments.every(sg => sg.frames.every(fr => { const fp = framePath(projectId, fr); return !!fp && existsSync(fp); }))) {
+      return c.segments.map(sg => ({ ...sg, id: randomUUID() }));
+    }
+  } catch { /* no cache yet */ }
+  // segments: [] so detectSegments doesn't delete the keyframes of the cut's existing scenes.
+  const found = await detectSegments(projectId, { ...cut, sources: [{ assetId, start: null, end: null }], segments: [] }, sens, () => {}, 1, signal);
+  await fs.mkdir(dir, { recursive: true });
+  await fs.writeFile(cacheFile, JSON.stringify({ key, segments: found }));
+  return found;
+}
+
 /** Saves new scene descriptions of library videos back to the library, so other projects get them too. */
 async function rememberDescriptions(projectId: string, segments: StoryCutSegment[], descriptions: Record<ID, string>) {
   const libraryOf = await libraryIdsOf(projectId);
@@ -810,6 +839,7 @@ For each line:
   "poor" = the subject isn't shown and the pictures are unrelated, generic or contradict the line (e.g. random people laughing, talking or posing for a line about texting). Being the best of weak candidates does not make a clip good.
   A different activity with a shared word is "poor", not a match: reading a book or a passport for "reading messages", taking clothes off for "dropping a joke", police for "walking down the street". Compare "subject" with "shows": if they describe different things, the fit is "poor".
   Viewers notice when pictures don't match the words, so don't round up: if unsure between two ratings, give the lower one.
+A candidate marked "already in the creator's Assets" is a file the creator has: when it shows the subject as well as another candidate does, pick it.
 Judge only what is visible. Never identify real people, actors or films.
 Return JSON only, with the fields in this order: {"lines":[{"line":<number>,"subject":"…","shows":"…","pick":"A","rank":["A","B","C"],"start":<seconds>,"fit":"poor"}]}`;
 
@@ -874,7 +904,8 @@ async function checkClips(projectId: string, cut: StoryCut, input: StoryCutLine[
             : await extractFramesEvery(src.path, s.start, len, count, dir, `${b}-${k}-${c}`, signal);
           const first = images.length + 1;
           for (const fr of frames) images.push({ mimeType: "image/jpeg", data: (await fs.readFile(fr.path)).toString("base64") });
-          text.push(`  ${String.fromCharCode(65 + c)} (clip ${len.toFixed(1)} s long): ${frames.map((fr, i) => `image ${first + i} at ${fr.time.toFixed(1)} s`).join(", ") || "no frames"}`);
+          const mine = cut.mode === "stock" && c > 0 ? ", already in the creator's Assets" : "";
+          text.push(`  ${String.fromCharCode(65 + c)} (clip ${len.toFixed(1)} s long${mine}): ${frames.map((fr, i) => `image ${first + i} at ${fr.time.toFixed(1)} s`).join(", ") || "no frames"}`);
         }
       }
       const direction = editPrompt.trim() ? `\nEDITOR'S DIRECTION (use this to guide the visual choice, while still selecting only among the shown clips):\n${editPrompt.trim()}\n` : "";
@@ -975,7 +1006,7 @@ async function runCheck(projectId: string, cut: StoryCut, job: StoryJob, resume:
 
 /* ----------------------------------------------------------- stock mode */
 
-interface OnlinePart { lines: StoryCutLine[]; segments: StoryCutSegment[]; assets: Asset[]; notes: string }
+interface OnlinePart { lines: StoryCutLine[]; segments: StoryCutSegment[]; assets: Asset[]; notes: string; complete?: boolean }
 
 /** Lines changed by a weak-line step replace theirs; its new clips are added. */
 function mergeOnline(base: OnlinePart, part: OnlinePart, notes: string): OnlinePart {
@@ -997,7 +1028,8 @@ function mergeOnline(base: OnlinePart, part: OnlinePart, notes: string): OnlineP
  * Partial results are saved as it goes.
  */
 async function runOnline(projectId: string, cut: StoryCut, job: StoryJob, source: OnlineSource, ccOnly: boolean, progress: (m: string) => void, signal: AbortSignal) {
-  const save = (r: OnlinePart) => patch(projectId, job.id, { lines: r.lines, segments: r.segments, assets: r.assets, notes: r.notes });
+  let complete = false;
+  const save = (r: OnlinePart) => { complete = r.complete === true; return patch(projectId, job.id, { lines: r.lines, segments: r.segments, assets: r.assets, notes: r.notes, linesComplete: complete }); };
   const finish = (r: OnlinePart) => patch(projectId, job.id, { status: "succeeded", lines: r.lines, segments: r.segments, assets: r.assets, notes: r.notes, finishedAt: nowIso() });
 
   if (source === "youtube") {
@@ -1013,7 +1045,14 @@ async function runOnline(projectId: string, cut: StoryCut, job: StoryJob, source
     return;
   }
 
-  const stock: OnlinePart = await runStockSearch(projectId, cut, progress, save, signal);
+  let stock: OnlinePart;
+  try {
+    stock = await runStockSearch(projectId, cut, progress, save, signal);
+  } catch (e) {
+    // Lines finished so far are imported (the saved lines hold the whole script); the next run skips them.
+    if (signal.aborted || !complete) throw e;
+    throw new ProviderError(`${e instanceof Error ? e.message : String(e)}. The clips found so far are kept: press “Find clips again” to continue from there.`, 502);
+  }
   if (source === "pixabay") { await finish(stock); return; }
   if (!activeLlm()) { await finish({ ...stock, notes: `${stock.notes} YouTube was skipped: it needs the AI (GEMINI_API_KEY).` }); return; }
 
@@ -1177,7 +1216,41 @@ function clipsFor(cut: StoryCut): Clip[] {
 
 const MIN_CLIP = 1.2; // seconds; very short lines still show their picture for a moment
 
-interface PreparedPart extends RenderPart { key: ID; sourceDuration: number; voiceSeconds: number; narration: string }
+interface PreparedPart extends RenderPart { key: ID; assetId: ID; sourceDuration: number; voiceSeconds: number; narration: string }
+
+/** One line's generated voice, cached by engine + voice + speed + text; returns the silence-trimmed copy the edit uses. */
+async function ttsVoiceLine(cut: StoryCut, narration: string, voiceDir: string, progress: (m: string) => void, signal?: AbortSignal): Promise<{ file: string; seconds: number }> {
+  const key = createHash("sha1").update(`${cut.voice.providerId}|${cut.voice.voice}|${cut.voice.speed}|${narration}`).digest("hex");
+  const file = path.join(voiceDir, `${key}.wav`);
+  if (!existsSync(file)) {
+    const provider = audioProvider(cut.voice.providerId);
+    if (!provider) bad("Voice engine not found.");
+    const r = await provider!.generate({ text: narration, settings: { voice: cut.voice.voice, speed: cut.voice.speed } }, progress, signal);
+    if (signal) throwIfAborted(signal);
+    await fs.writeFile(file, r.data);
+  } else {
+    progress("reusing the earlier recording");
+  }
+  // The trimmed copy is what the render and Kdenlive use; the original stays as the cached recording.
+  const trimmed = path.join(voiceDir, `${key}.trim.wav`);
+  if (!existsSync(trimmed)) await fs.writeFile(trimmed, trimWavSilence(await fs.readFile(file)));
+  const pcm = parseWav(await fs.readFile(trimmed));
+  return { file: trimmed, seconds: pcm.data.length / (pcm.sampleRate * pcm.channels * 2) };
+}
+
+/** The voice of one line for previews: the same recording the edit uses (own voiceover part, or generated and cached). */
+export async function lineVoiceFile(projectId: string, body: { cutId?: unknown; lineId?: unknown }, signal?: AbortSignal): Promise<string> {
+  const { cut, line } = await loadLine(projectId, body);
+  const narration = line.text.trim();
+  if (!narration) bad("This line has no text.");
+  const voiceDir = path.join(projectCacheDir(projectId), "voice");
+  await fs.mkdir(voiceDir, { recursive: true });
+  if (cut.voiceoverId && cut.mode !== "story") {
+    if (!line.voiceRange) bad("This line isn't matched to your voiceover yet. In the Voice step, press “Match to lines”.");
+    return (await ownVoiceLine(projectId, cut.voiceoverId, line.voiceRange!, voiceDir, signal)).file;
+  }
+  return (await ttsVoiceLine(cut, narration, voiceDir, () => {}, signal)).file;
+}
 
 /** Records (or reuses) each line's voice and works out every clip's place and length: shared by the render and the Kdenlive export. */
 async function prepareEdit(projectId: string, cut: StoryCut, progress: (m: string) => void, signal: AbortSignal, includeVoice = true): Promise<{ parts: PreparedPart[]; extended: number }> {
@@ -1186,7 +1259,6 @@ async function prepareEdit(projectId: string, cut: StoryCut, progress: (m: strin
   const voiceDir = path.join(projectCacheDir(projectId), "voice");
   await fs.mkdir(voiceDir, { recursive: true });
   const voiceFor = new Map<ID, { file: string; seconds: number }>();
-  const provider = includeVoice ? audioProvider(cut.voice.providerId) : undefined;
 
   // Own voiceover: never mixed with a generated voice. Not matched yet → match it now; partly matched → ask.
   const own = includeVoice && cut.voiceoverId && cut.mode !== "story" ? cut.voiceoverId : null;
@@ -1209,25 +1281,7 @@ async function prepareEdit(projectId: string, cut: StoryCut, progress: (m: strin
 
   for (const [i, s] of (own ? [] : voiced).entries()) {
     throwIfAborted(signal);
-    const key = createHash("sha1").update(`${cut.voice.providerId}|${cut.voice.voice}|${cut.voice.speed}|${s.narration}`).digest("hex");
-    const file = path.join(voiceDir, `${key}.wav`);
-    if (!existsSync(file)) {
-      if (!provider) bad("Voice engine not found.");
-      const r = await provider!.generate(
-        { text: s.narration, settings: { voice: cut.voice.voice, speed: cut.voice.speed } },
-        m => progress(`Voice ${i + 1} of ${voiced.length}: ${m}`),
-        signal,
-      );
-      throwIfAborted(signal);
-      await fs.writeFile(file, r.data);
-    } else {
-      progress(`Voice ${i + 1} of ${voiced.length}: reusing the earlier recording`);
-    }
-    // The trimmed copy is what the render and Kdenlive use; the original stays as the cached recording.
-    const trimmed = path.join(voiceDir, `${key}.trim.wav`);
-    if (!existsSync(trimmed)) await fs.writeFile(trimmed, trimWavSilence(await fs.readFile(file)));
-    const pcm = parseWav(await fs.readFile(trimmed));
-    voiceFor.set(s.key, { file: trimmed, seconds: pcm.data.length / (pcm.sampleRate * pcm.channels * 2) });
+    voiceFor.set(s.key, await ttsVoiceLine(cut, s.narration, voiceDir, m => progress(`Voice ${i + 1} of ${voiced.length}: ${m}`), signal));
   }
 
   progress("Preparing the edit…");
@@ -1252,7 +1306,7 @@ async function prepareEdit(projectId: string, cut: StoryCut, progress: (m: strin
       : Math.max(scene, v ? v.seconds + VOICE_PAD : includeVoice ? 0 : estimatedVoiceSeconds);
     if (duration > scene + 0.05) extended++;
     parts.push({
-      key: s.key, file: src.file, start: s.start, duration, hasAudio: src.info.hasAudio, voiceFile: v?.file ?? null, still: src.still,
+      key: s.key, assetId: s.assetId, file: src.file, start: s.start, duration, hasAudio: src.info.hasAudio, voiceFile: v?.file ?? null, still: src.still,
       sourceDuration: src.info.duration, voiceSeconds: v?.seconds ?? 0, narration: s.narration,
     });
   }
@@ -1292,10 +1346,10 @@ When the blueprint asks for automatic sound design, infer useful music and the s
 For every SFX cue, give a concise description of the audible event (e.g. "subtle clock ticking") in "description". Place SFX at the start of the exact spoken phrase in the supplied line. Use its exact lineId and a short exact phrase from that line. Place text cues at their spoken phrase too; keep each title short.
 Karaoke highlights one word at a time with approximate timing, not speech alignment.
 Transitions: "transition" is the default at every cut: "crossfade" (0.4 s dissolve; use it unless the blueprint asks otherwise), "cut" (hard cut), "dip-to-black", "wipe-left", "wipe-right", "wipe-up", "wipe-down", "circle" (iris) or "clock" (0.6 s wipes). Override single cuts in "shots" with "transitionIn" (the transition into that line's clip). Use wipes sparingly, for section or topic changes; cuts for fast punchy beats; dip-to-black for a big time jump. The video always ends with a short fade to black unless the default transition is "cut".
-Motion: "motion" "auto" gives every clip a slow camera move in a varied rotation (zooms and pans), "none" keeps clips still. Use "auto" unless the blueprint asks for static shots. "motionStrength": "subtle" (6%, default), "medium" (12%) or "strong" (20%). Override single clips in "shots" with "move": "zoom-in" (pushes in: emphasis, tension, a reveal), "zoom-out" (pulls back: context, endings), "pan-left", "pan-right", "pan-up", "pan-down" (travel across wide scenes, landscapes, groups) or "none". Only list lines in "shots" that need an override; leave it empty when the defaults fit.
+Motion: "motion" "auto" gives every clip a slow camera move in a varied rotation (zooms and pans), "none" keeps clips still. Use "auto" unless the blueprint asks for static shots. "motionStrength": "subtle" (6%, default), "medium" (12%) or "strong" (20%). Override single clips in "shots" with "move": "zoom-in" (pushes in: emphasis, tension, a reveal), "zoom-out" (pulls back: context, endings), "pan-left", "pan-right", "pan-up", "pan-down" (travel across wide scenes, landscapes, groups) or "none", and "strength" ("subtle", "medium" or "strong") when that clip's move should be stronger or softer than "motionStrength". Only list lines in "shots" that need an override; leave it empty when the defaults fit.
 If the blueprint asks for the same sound in several places, give each cue its own description words only if it should sound different; repeated cues get different files when the library has more than one fitting file.
 Every music cue must fit within durationSec: 0 <= startSec < endSec <= durationSec, volumeDb from -48 to 0, and fadeInSec/fadeOutSec from 0 to 8.
-Return JSON only: {"music":[{"assetId":"id","description":"playful lo-fi funk instrumental beat","startSec":0,"endSec":20,"volumeDb":-26,"fadeInSec":1,"fadeOutSec":1}],"soundEffects":[{"assetId":"id","description":"subtle clock ticking","lineId":"line-id","phrase":"thirty seconds","volumeDb":-18}],"textCues":[{"lineId":"line-id","phrase":"overthinking","text":"30 SECONDS OF OVERTHINKING","durationSec":2}],"karaoke":false,"transition":"crossfade","motion":"auto","motionStrength":"subtle","shots":[{"lineId":"line-id","transitionIn":"wipe-left","move":"zoom-in"}],"missing":[{"description":"No matching clock-tick sound was in the library."}]}. All cue lists must be arrays; use missing objects with a short description.`;
+Return JSON only: {"music":[{"assetId":"id","description":"playful lo-fi funk instrumental beat","startSec":0,"endSec":20,"volumeDb":-26,"fadeInSec":1,"fadeOutSec":1}],"soundEffects":[{"assetId":"id","description":"subtle clock ticking","lineId":"line-id","phrase":"thirty seconds","volumeDb":-18}],"textCues":[{"lineId":"line-id","phrase":"overthinking","text":"30 SECONDS OF OVERTHINKING","durationSec":2}],"karaoke":false,"transition":"crossfade","motion":"auto","motionStrength":"subtle","shots":[{"lineId":"line-id","transitionIn":"wipe-left","move":"zoom-in","strength":"strong"}],"missing":[{"description":"No matching clock-tick sound was in the library."}]}. All cue lists must be arrays; use missing objects with a short description.`;
 
 /** One phrase for the job notes: default transition, motion and how many single shots differ. */
 function describeLook(plan: KdenliveEditPlan): string {
@@ -1463,7 +1517,8 @@ async function createKdenliveEditPlan(
     const shot: (typeof shots)[number] = { lineId: row.lineId };
     if (row.transitionIn !== undefined) shot.transitionIn = pick<TransitionStyle>(TRANSITION_STYLES, row.transitionIn, transition, "transition");
     if (row.move !== undefined) shot.move = pick<CameraMove>(CAMERA_MOVES, row.move, "none", "camera move");
-    if (shot.transitionIn || shot.move) shots.push(shot);
+    if (row.strength !== undefined) shot.strength = pick<MotionStrength>(MOTION_STRENGTHS, row.strength, motionStrength, "motion strength");
+    if (shot.transitionIn || shot.move || shot.strength) shots.push(shot);
   }
 
   const resolvePhrase = (lineValue: unknown, phraseValue: unknown, kind: string) => {
@@ -1734,6 +1789,8 @@ async function runKdenlive(projectId: string, cut: StoryCut, job: StoryJob, prog
     if (/^karaoke-line-\d+-word-\d+\.svg$/.test(old)) await fs.rm(path.join(dir, old), { force: true });
   }
   const clips: KdenliveClip[] = [];
+  // Stock footage gets a warm, slightly softer grade so it sits beside illustrated pictures and cards.
+  const stockIds = new Set((await readProject(projectId)).assets.filter(a => a.tags.includes("stock")).map(a => a.id));
   let heldFrames = 0;
   for (const [i, p] of parts.entries()) {
     throwIfAborted(signal);
@@ -1767,7 +1824,8 @@ async function runKdenlive(projectId: string, cut: StoryCut, job: StoryJob, prog
     clips.push({
       file: p.file, sourceDuration: p.sourceDuration, hasAudio: p.hasAudio, still: !!p.still, start: p.start, duration: p.duration,
       voiceFile, voiceSeconds: p.voiceSeconds, label: p.narration, tailStillFile, captions,
-      transitionIn: shot?.transitionIn, move: shot?.move,
+      transitionIn: shot?.transitionIn, move: shot?.move, moveStrength: shot?.strength,
+      grade: stockIds.has(p.assetId) && !p.still ? "warm" : undefined,
     });
   }
   const name = (exportCut.title.trim() || "Story cut").replace(/[^\p{L}\p{N} _-]+/gu, "").trim().slice(0, 60) || "Story cut";

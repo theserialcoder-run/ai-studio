@@ -7,7 +7,7 @@
 import { promises as fs } from "node:fs";
 import path from "node:path";
 import { randomUUID } from "node:crypto";
-import { assetKindFromMime, makeProject, normalizeProject, nowIso, summarize } from "../projectModel";
+import { MAX_UPLOAD_BYTES, assetKindFromMime, makeProject, normalizeProject, nowIso, summarize } from "../projectModel";
 import type { Asset, Project, ProjectKind, ProjectSummary } from "../types";
 import { processState } from "./processState";
 
@@ -134,7 +134,7 @@ const MIME_BY_EXT: Record<string, string> = {
 };
 const EXT_BY_MIME = Object.fromEntries(Object.entries(MIME_BY_EXT).map(([e, m]) => [m, e]));
 
-export const MAX_UPLOAD_BYTES = 200 * 1024 * 1024;
+export { MAX_UPLOAD_BYTES };
 
 function extensionFor(name: string, mime: string): string {
   const m = /\.([A-Za-z0-9]{1,10})$/.exec(name);

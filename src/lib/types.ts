@@ -174,6 +174,8 @@ export interface StoryCutLine {
   offset: number; // script mode: seconds into the chosen scene where the clip starts
   fit: "" | "good" | "loose" | "poor"; // script mode: the AI's check of the clip's frames ("" = not checked)
   fitNote?: string; // script mode: the judge's reason, "line: … · clip: …" (absent for older checks)
+  /** The creator's own picture prompt for "AI picture": used word for word instead of the plan's or the AI's prompt. */
+  picturePrompt?: string;
   query: string; // stock mode: what to search for
   stock: StockOption[]; // stock mode: found clips, best first
   /** Scene plan: what this line's picture shows (framing, action, expression), written by the AI, editable. */

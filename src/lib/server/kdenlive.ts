@@ -31,6 +31,10 @@ export interface KdenliveClip {
   transitionIn?: TransitionStyle;
   /** Camera move on this clip; with `motion: "auto"` an absent move is chosen in rotation. */
   move?: CameraMove;
+  /** Strength of this clip's move; the export's `motionStrength` when absent. */
+  moveStrength?: MotionStrength;
+  /** "warm": a warm, slightly desaturated colour grade (used on stock footage). */
+  grade?: "warm";
 }
 
 export interface KdenliveAudioCue {
@@ -224,10 +228,27 @@ export function buildKdenlive(clips: KdenliveClip[], opts: {
     `    <property name="kdenlive:collapsed">0</property>`,
     `   </filter>`,
   ].join("\n");
+  // Kdenlive's avfilter colour effects; like every clip filter they span the clip's source frames.
+  // (avfilter.colorbalance does nothing in MLT on YUV footage; colortemperature does, checked with melt.)
+  const gradeFilters = (inF: number, length: number) => [
+    `   <filter id="filter_grade_${nextFilterId++}" in="${inF}" out="${inF + length - 1}">`,
+    `    <property name="mlt_service">avfilter.colortemperature</property>`,
+    `    <property name="kdenlive_id">avfilter.colortemperature</property>`,
+    `    <property name="av.temperature">5600</property>`,
+    `    <property name="av.pl">0.5</property>`,
+    `   </filter>`,
+    `   <filter id="filter_grade_${nextFilterId++}" in="${inF}" out="${inF + length - 1}">`,
+    `    <property name="mlt_service">avfilter.eq</property>`,
+    `    <property name="kdenlive_id">avfilter.eq</property>`,
+    `    <property name="av.saturation">0.88</property>`,
+    `    <property name="av.contrast">0.96</property>`,
+    `   </filter>`,
+  ].join("\n");
   const videoEntry = (p: VideoPiece) => {
     const { bin, inF, len: length, fadeIn, fadeOut } = p;
-    const rect = p.move ? moveRect(p.move, length, strength) : null;
+    const rect = p.move ? moveRect(p.move, length, p.strength ?? strength) : null;
     const filters = [
+      ...(p.grade ? [gradeFilters(inF, length)] : []),
       ...(rect ? [transformFilter(rect, inF, length)] : []),
       ...(fadeIn ? [fadeFilter("in", inF, Math.min(fadeFrames, length))] : []),
       ...(fadeOut ? [fadeFilter("out", inF + Math.max(0, length - fadeFrames), Math.min(fadeFrames, length))] : []),
@@ -245,7 +266,7 @@ export function buildKdenlive(clips: KdenliveClip[], opts: {
   // goes back to the first playlist when it isn't mixed. Cuts stay where they were, so voice timing is unchanged.
   // No crossfade where the footage can't run on (source end / frozen tail) or a clip is shorter than the mix.
   // Wipes are the same mix with a luma pattern. Dips to black are fades on both sides of the cut.
-  interface VideoPiece { bin: ReturnType<typeof binClip>; inF: number; at: number; len: number; lane: 0 | 1; fadeIn: boolean; fadeOut: boolean; spare: number; move: CameraMove | null }
+  interface VideoPiece { bin: ReturnType<typeof binClip>; inF: number; at: number; len: number; lane: 0 | 1; fadeIn: boolean; fadeOut: boolean; spare: number; move: CameraMove | null; strength?: MotionStrength; grade?: "warm" }
   const pieces: VideoPiece[] = [];
   const mixes: { at: number; len: number; reverse: boolean; style: TransitionStyle }[] = [];
   let autoMove = 0;
@@ -262,7 +283,7 @@ export function buildKdenlive(clips: KdenliveClip[], opts: {
     const hasTail = !!c.tailStillFile && used < slot;
     const style = styleOf(c.transitionIn);
     const move = c.move ?? (opts.motion === "auto" ? AUTO_MOVES[autoMove++ % AUTO_MOVES.length] : null);
-    const piece: VideoPiece = { bin, inF, at, len: used, lane: 0, fadeIn: style === "dip-to-black", fadeOut: false, spare: c.still ? Infinity : avail - used, move: move === "none" ? null : move };
+    const piece: VideoPiece = { bin, inF, at, len: used, lane: 0, fadeIn: style === "dip-to-black", fadeOut: false, spare: c.still ? Infinity : avail - used, move: move === "none" ? null : move, strength: c.moveStrength, grade: c.grade };
     const prev = pieces[pieces.length - 1];
     if (prev && style === "dip-to-black") prev.fadeOut = true;
     const mixFrames = mixFramesFor(style);

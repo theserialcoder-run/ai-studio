@@ -100,8 +100,8 @@ export interface KdenliveEditPlan {
   /** "auto": every clip gets a slow camera move (varied: zooms and pans); "none": still frames unless a shot asks. Absent in plans made before motion existed. */
   motion?: "auto" | "none";
   motionStrength?: MotionStrength;
-  /** Per-line overrides: the transition into the line's clip and its camera move. */
-  shots?: { lineId: ID; transitionIn?: TransitionStyle; move?: CameraMove }[];
+  /** Per-line overrides: the transition into the line's clip, its camera move and that move's strength. */
+  shots?: { lineId: ID; transitionIn?: TransitionStyle; move?: CameraMove; strength?: MotionStrength }[];
 }
 
 /** Transitions the Kdenlive export can build. Wipes use Kdenlive's luma patterns (dissolve if they aren't installed). */
@@ -166,6 +166,8 @@ export interface StoryJob {
   blueprintDraft?: KdenliveBlueprintDraft;
   /** kdenlive AI edit: review every line's clip again instead of keeping lines already checked. */
   recheckClips?: boolean;
+  /** stock: the saved `lines` hold the whole script (finished lines + the rest unchanged), so a stopped run can be imported. */
+  linesComplete?: boolean;
   /** check: ids of the lines this check (and the interrupted checks it resumed) rated, so Resume skips only those. */
   checkedIds?: ID[];
   /** check: true = every line; false = only lines without a rating (absent on older jobs, which checked every line). */

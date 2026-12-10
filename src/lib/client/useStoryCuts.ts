@@ -37,7 +37,9 @@ export function useStoryCuts(ws: Workspace) {
     if (!project) return;
     const hasResult = (j: StoryJobView) => !!(j.segments || j.output || j.lines || j.cast?.length || (j.descriptions && Object.keys(j.descriptions).length));
     // Failed jobs can carry partial results (e.g. scenes found before the AI hit a limit): keep those too.
-    const ready = jobs.filter(j => j.status !== "running" && hasResult(j) && !project.importedGenerationIds.includes(j.id) && !importing.current.has(j.id));
+    // "Find clips" only when its saved lines hold the whole script: a partial result of a re-split script is just
+    // the first lines, and importing it replaced the whole script (and deleted the clips of every other line).
+    const ready = jobs.filter(j => j.status !== "running" && hasResult(j) && !(j.kind === "stock" && j.status !== "succeeded" && !j.linesComplete) && !project.importedGenerationIds.includes(j.id) && !importing.current.has(j.id));
     for (const j of ready) {
       importing.current.add(j.id);
       const label = j.kind === "detect" ? `Found ${j.segments?.length ?? 0} scenes`
