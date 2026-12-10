@@ -120,6 +120,7 @@ export function ProductionStudio() {
   const [kdenliveMusicChoice, setKdenliveMusicChoice] = useState("auto");
   const [kdenliveAnalyzeAudio, setKdenliveAnalyzeAudio] = useState(true);
   const [kdenliveRecheckClips, setKdenliveRecheckClips] = useState(false);
+  const [kdenliveKeepClips, setKdenliveKeepClips] = useState(false);
   const [kdenliveMusicCandidates, setKdenliveMusicCandidates] = useState<ID[]>([]);
   const [pickMusicCandidates, setPickMusicCandidates] = useState(false);
   const [lineQuery, setLineQuery] = useState<Record<ID, string>>({});
@@ -361,7 +362,7 @@ export function ProductionStudio() {
     }
   }
 
-  async function start(kind: StoryJobView["kind"], extra: { overwrite?: boolean; sensitivity?: number; rescan?: boolean; resume?: boolean; youtube?: boolean; archive?: boolean; ccOnly?: boolean; skipVoice?: boolean; aiEdit?: boolean; analyzeAudio?: boolean; editPrompt?: string; musicChoice?: string; musicCandidates?: ID[]; retrySourceJobId?: ID; recheckClips?: boolean; lineIds?: ID[]; includeLoose?: boolean; recheckAll?: boolean; onlineSource?: string; imageProvider?: string; imageStyle?: string; approvedPaid?: boolean } = {}) {
+  async function start(kind: StoryJobView["kind"], extra: { overwrite?: boolean; sensitivity?: number; rescan?: boolean; resume?: boolean; youtube?: boolean; archive?: boolean; ccOnly?: boolean; skipVoice?: boolean; aiEdit?: boolean; analyzeAudio?: boolean; editPrompt?: string; musicChoice?: string; musicCandidates?: ID[]; retrySourceJobId?: ID; recheckClips?: boolean; keepClips?: boolean; lineIds?: ID[]; includeLoose?: boolean; recheckAll?: boolean; onlineSource?: string; imageProvider?: string; imageStyle?: string; approvedPaid?: boolean } = {}) {
     if (!cut) return;
     setBusy(kind);
     try {
@@ -420,6 +421,7 @@ export function ProductionStudio() {
       musicChoice: j.musicChoice,
       musicCandidates: j.musicCandidates,
       recheckClips: j.recheckClips,
+      keepClips: j.keepClips,
       ...(j.aiEdit ? { retrySourceJobId: j.id } : {}),
     });
   }
@@ -2115,7 +2117,7 @@ export function ProductionStudio() {
       {lineMode && <p className="muted small">The AI editor follows your edit direction from <button className="text-button" onClick={() => goStep("plan")}>Plan</button> and the audio from <button className="text-button" onClick={() => goStep("sound")}>Sound</button>, reviews each line&apos;s clip, then builds an editable Kdenlive project (it opens by itself when ready).</p>}
       <div className={`button-row${lineMode ? " story-kdenlive-actions" : ""}`}>
         {lineMode && <button className="button primary" disabled={!!busy || running.has("kdenlive") || running.has("check") || running.has("auto") || !renderable || tools?.ok === false || (kdenliveMusicChoice === "selected" && !availableMusicCandidateIds.length)}
-          onClick={() => void start("kdenlive", { skipVoice: skipKdenliveVoice, aiEdit: true, analyzeAudio: kdenliveAnalyzeAudio, editPrompt: cut.editPrompt, musicChoice: kdenliveMusicChoice, musicCandidates: availableMusicCandidateIds, recheckClips: kdenliveRecheckClips })}>
+          onClick={() => void start("kdenlive", { skipVoice: skipKdenliveVoice, aiEdit: true, analyzeAudio: kdenliveAnalyzeAudio, editPrompt: cut.editPrompt, musicChoice: kdenliveMusicChoice, musicCandidates: availableMusicCandidateIds, recheckClips: kdenliveRecheckClips && !kdenliveKeepClips, keepClips: kdenliveKeepClips })}>
           {running.has("kdenlive") ? "AI editing…" : "AI edit & open in Kdenlive"}
         </button>}
         <button className={`button ${lineMode ? "secondary" : "primary"}`} disabled={!!busy || running.has("render") || !renderable || tools?.ok === false} onClick={() => void start("render")}>
@@ -2141,12 +2143,18 @@ export function ProductionStudio() {
       </label>
       {lineMode && <>
         <label className="check inline">
+          <input type="checkbox" checked={kdenliveKeepClips} onChange={e => setKdenliveKeepClips(e.target.checked)} />
+          <span>Keep my clip choices <small className="muted">(no AI clip review: the AI edit only adds sound, music, transitions and motion)</small></span>
+        </label>
+        {!kdenliveKeepClips && <>
+        <label className="check inline">
           <input type="checkbox" checked={kdenliveRecheckClips} onChange={e => setKdenliveRecheckClips(e.target.checked)} />
           <span>Review all clips again</span>
         </label>
         <small className="muted">{kdenliveRecheckClips
           ? "The AI looks at the frames of every line's clip options again, using your edit direction (slow: a few minutes per 10 lines)."
-          : "Clips already checked are kept; the AI only reviews new lines and lines whose clip or text you changed."}</small>
+          : "Clips already checked are kept; the AI only reviews new lines and lines whose clip or text you changed (it may swap them for a better option)."}</small>
+        </>}
       </>}
       {outputs.length > 0 && <>
         <span className="field-label">LATEST RENDER</span>

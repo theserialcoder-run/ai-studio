@@ -166,6 +166,10 @@ export interface StoryJob {
   blueprintDraft?: KdenliveBlueprintDraft;
   /** kdenlive AI edit: review every line's clip again instead of keeping lines already checked. */
   recheckClips?: boolean;
+  /** AI edit: keep every line's clip as chosen (no AI clip review); the AI plans only sound, music and the look. */
+  keepClips?: boolean;
+  /** AI edit: a plan written outside the app (same JSON as the AI's answer), used instead of asking the text AI. */
+  readyPlan?: Record<string, unknown>;
   /** stock: the saved `lines` hold the whole script (finished lines + the rest unchanged), so a stopped run can be imported. */
   linesComplete?: boolean;
   /** check: ids of the lines this check (and the interrupted checks it resumed) rated, so Resume skips only those. */

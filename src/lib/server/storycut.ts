@@ -121,7 +121,7 @@ async function loadCut(projectId: string, cutId: string): Promise<StoryCut> {
 }
 
 /** Validates and queues a background job. */
-export async function startStoryJob(projectId: string, body: { kind?: unknown; cutId?: unknown; overwrite?: unknown; sensitivity?: unknown; rescan?: unknown; resume?: unknown; youtube?: unknown; archive?: unknown; ccOnly?: unknown; skipVoice?: unknown; aiEdit?: unknown; analyzeAudio?: unknown; editPrompt?: unknown; musicChoice?: unknown; musicCandidates?: unknown; retrySourceJobId?: unknown; recheckClips?: unknown; lineIds?: unknown; includeLoose?: unknown; recheckAll?: unknown; onlineSource?: unknown; imageProvider?: unknown; imageStyle?: unknown; approvedPaid?: unknown }): Promise<StoryJob> {
+export async function startStoryJob(projectId: string, body: { kind?: unknown; cutId?: unknown; overwrite?: unknown; sensitivity?: unknown; rescan?: unknown; resume?: unknown; youtube?: unknown; archive?: unknown; ccOnly?: unknown; skipVoice?: unknown; aiEdit?: unknown; analyzeAudio?: unknown; editPrompt?: unknown; musicChoice?: unknown; musicCandidates?: unknown; retrySourceJobId?: unknown; recheckClips?: unknown; keepClips?: unknown; readyPlan?: unknown; lineIds?: unknown; includeLoose?: unknown; recheckAll?: unknown; onlineSource?: unknown; imageProvider?: unknown; imageStyle?: unknown; approvedPaid?: unknown }): Promise<StoryJob> {
   const kind = body.kind as StoryJobKind;
   if (!["detect", "describe", "render", "auto", "stock", "check", "kdenlive", "footage-search", "restock", "imagine", "ytclips"].includes(kind)) bad("kind must be detect, describe, render, auto, stock, check, kdenlive, footage-search, restock, imagine or ytclips.");
   const cut = await loadCut(projectId, String(body.cutId ?? ""));
@@ -202,6 +202,11 @@ export async function startStoryJob(projectId: string, body: { kind?: unknown; c
     if (previous.lines?.length) reusedReview = { lines: previous.lines, notes: previous.notes };
   }
   if (aiEdit && editPrompt.length > 12_000) bad("Edit instructions and cues must be 12,000 characters or fewer.");
+  // A ready-made edit plan (e.g. written by Claude Code when the text AI is busy): a JSON object in the AI's answer
+  // format; it goes through the same validation as the AI's answer.
+  const readyPlan = body.readyPlan && typeof body.readyPlan === "object" && !Array.isArray(body.readyPlan) && JSON.stringify(body.readyPlan).length <= 200_000
+    ? body.readyPlan as Record<string, unknown> : null;
+  if (body.readyPlan !== undefined && !readyPlan) bad("readyPlan must be a JSON object (at most 200 kB).");
   const musicChoice = typeof body.musicChoice === "string" && body.musicChoice ? body.musicChoice : "auto";
   let musicCandidates: ID[] = [];
   if (aiEdit && musicChoice === "selected") {
@@ -251,6 +256,8 @@ export async function startStoryJob(projectId: string, body: { kind?: unknown; c
     id: randomUUID(), kind, cutId: cut.id, cutTitle: cut.title, status: "running", error: null, notes: "", createdAt: nowIso(), finishedAt: null,
     ...(kind === "kdenlive" ? { skipVoice, aiEdit, ...(aiEdit ? { analyzeAudio, editPrompt, musicChoice, ...(musicChoice === "selected" ? { musicCandidates } : {}) } : {}) } : {}),
     ...(kind === "kdenlive" && aiEdit && body.recheckClips === true ? { recheckClips: true } : {}),
+    ...(kind === "kdenlive" && aiEdit && body.keepClips === true ? { keepClips: true } : {}),
+    ...(kind === "kdenlive" && aiEdit && readyPlan ? { readyPlan } : {}),
     ...(includeLoose ? { includeLoose } : {}),
     ...(kind === "imagine" ? { imageProvider: imageProviderId, imageStyle } : {}),
     ...(kind === "ytclips" ? { ccOnly: body.ccOnly === true } : {}),
@@ -1465,17 +1472,24 @@ async function createKdenliveEditPlan(
   let data: Record<string, unknown>;
   let provider: string;
   const savedDraft = [job.blueprintDraft, ...savedDrafts].find(draft => draft?.key === blueprintKey);
-  if (savedDraft?.key === blueprintKey && typeof savedDraft.provider === "string"
+  if (job.readyPlan) {
+    progress("Using the ready-made edit plan (no text AI call)…");
+    data = job.readyPlan;
+    provider = "a ready-made plan";
+  } else if (savedDraft?.key === blueprintKey && typeof savedDraft.provider === "string"
     && savedDraft.response && typeof savedDraft.response === "object" && !Array.isArray(savedDraft.response)) {
     progress("Nothing the edit plan depends on has changed; reusing the saved AI plan…");
     data = savedDraft.response;
     provider = savedDraft.provider;
   } else {
     progress("Planning the blueprint and matching your audio library…");
+    // judge: when the main model is busy, rotate through the other full Flash models (never "lite": the plan
+    // decides every sound and transition). 8192 tokens: hidden thinking counts against the limit.
     const response = await chat({
       system: KDENLIVE_PLAN_SYSTEM,
       json: true,
-      maxTokens: 3000,
+      judge: true,
+      maxTokens: 8192,
       onRetry: progress,
       signal,
       messages: [{ role: "user", content: JSON.stringify(prompt) }],
@@ -1712,7 +1726,9 @@ async function runKdenlive(projectId: string, cut: StoryCut, job: StoryJob, prog
   let musicCues: KdenliveAudioCue[] = [];
   let soundEffects: KdenliveAudioCue[] = [];
   let textCues: KdenliveOverlayCue[] = [];
-  if (job.aiEdit) {
+  if (job.aiEdit && job.keepClips) {
+    aiNotes = " Kept your clip choices (no AI clip review).";
+  } else if (job.aiEdit) {
     let review: { lines: StoryCutLine[]; notes: string };
     const segmentIds = new Set(cut.segments.map(segment => segment.id));
     const savedById = new Map(reusedReview?.lines.map(line => [line.id, line]) ?? []);
