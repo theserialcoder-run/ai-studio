@@ -1806,7 +1806,11 @@ async function runKdenlive(projectId: string, cut: StoryCut, job: StoryJob, prog
   }
   const clips: KdenliveClip[] = [];
   // Stock footage gets a warm, slightly softer grade so it sits beside illustrated pictures and cards.
-  const stockIds = new Set((await readProject(projectId)).assets.filter(a => a.tags.includes("stock")).map(a => a.id));
+  const projectNow = await readProject(projectId);
+  const stockIds = new Set(projectNow.assets.filter(a => a.tags.includes("stock")).map(a => a.id));
+  // Project files are stored as files/<assetId>.<ext>: show their real names in Kdenlive's bin.
+  const assetNames = new Map(projectNow.assets.map(a => [a.id, a.name]));
+  const clipName = (file: string) => assetNames.get(path.basename(file).replace(/\.[^.]+$/, ""));
   let heldFrames = 0;
   for (const [i, p] of parts.entries()) {
     throwIfAborted(signal);
@@ -1859,6 +1863,7 @@ async function runKdenlive(projectId: string, cut: StoryCut, job: StoryJob, prog
     motion: editPlan?.motion,
     motionStrength: editPlan?.motionStrength,
     lumaDir: await kdenliveLumaDir(),
+    clipName,
   }));
   const srt = buildSrt(clips);
   if (srt) await fs.writeFile(path.join(dir, `${name}.srt`), srt);

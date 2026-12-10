@@ -127,6 +127,8 @@ export function buildKdenlive(clips: KdenliveClip[], opts: {
   motionStrength?: MotionStrength;
   /** Folder of Kdenlive's HD luma patterns; without it wipes become dissolves. */
   lumaDir?: string | null;
+  /** The name shown in Kdenlive's Project Bin for a file (default: its file name). */
+  clipName?: (file: string) => string | undefined;
 }): string {
   const uuid = `{${randomUUID()}}`;
   const out: string[] = [];
@@ -146,7 +148,7 @@ export function buildKdenlive(clips: KdenliveClip[], opts: {
     const clipUuid = `{${randomUUID()}}`;
     const len = kind === "image" ? Math.max(1, frames(seconds || 3600)) : Math.max(1, frames(seconds));
     const service = kind === "image" ? "qimage" : "avformat-novalidate";
-    const name = file.split("/").pop() ?? file;
+    const name = opts.clipName?.(file) || (file.split("/").pop() ?? file);
     producers.push([
       `<producer id="${base}" in="0" out="${len - 1}">`,
       prop("length", len), prop("eof", loop ? "loop" : "pause"), prop("resource", file), prop("mlt_service", service),
@@ -466,6 +468,14 @@ export function buildKdenlive(clips: KdenliveClip[], opts: {
     prop("kdenlive:docproperties.guides", JSON.stringify(guides)),
     prop("kdenlive:docproperties.projectfolder", opts.root),
     prop("kdenlive:docproperties.storagefolder", opts.root),
+    // Proxy clips on: Kdenlive edits with small 640 px copies of big videos (made in the background) and renders from
+    // the originals. Parameters = Kdenlive's own default "x264" proxy profile (share/kdenlive/encodingprofiles.rc).
+    prop("kdenlive:docproperties.enableproxy", 1),
+    prop("kdenlive:docproperties.generateproxy", 1),
+    prop("kdenlive:docproperties.proxyminsize", 1000),
+    prop("kdenlive:docproperties.proxyparams", "-vf scale=640:-2 -fps_mode cfr -c:v libx264 -g 1 -bf 0 -vb 0 -crf 20 -preset veryfast -c:a aac -ab 128k"),
+    prop("kdenlive:docproperties.proxyextension", "mov"),
+    prop("kdenlive:docproperties.generateimageproxy", 0),
     prop("xml_retain", 1),
     ...binEntries,
     `</playlist>`,
