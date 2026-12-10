@@ -1,5 +1,7 @@
-// The creator's own recorded voiceover: one file for the whole script, matched to the script lines by its
-// pauses and each line's word count, then cut into one piece per line for the render and the Kdenlive export.
+// The creator's own recorded voiceover: one file for the whole script, matched to the script lines by its words
+// (Whisper on the CPU hears each word's time; each line is cut in the quietest moment between its last word and the
+// next line's first), or, if that can't run, by its pauses and each line's word count. Then cut into one piece per
+// line for the render and the Kdenlive export.
 // Nothing is saved here: the split returns time ranges and the client stores them on the lines. Server-only.
 import { createHash } from "node:crypto";
 import { existsSync, promises as fs } from "node:fs";
@@ -10,6 +12,7 @@ import { encodeWav, parseWav, trimWavSilence, type Pcm } from "./ai/audio";
 import { ProviderError } from "./ai/http";
 import { decodeToWav } from "./media";
 import { findFile, projectCacheDir, readProject, StorageError } from "./storage";
+import { heardWords, type HeardWord } from "./transcribe";
 
 const RATE = 24000; // same as Kokoro, so own and generated lines mix the same way
 const FRAME = 0.02; // seconds per loudness frame
@@ -119,6 +122,68 @@ function chooseCuts(words: number[], pauses: Pause[], speechStart: number, speec
   return cuts;
 }
 
+const norm = (w: string) => w.toLowerCase().replace(/[’`]/g, "'").replace(/[^a-z0-9]/g, "");
+
+/** Longest common subsequence of the script's words and the heard words: script word index → heard word index. */
+function alignWords(script: string[], heard: string[]): Map<number, number> {
+  const n = script.length, m = heard.length;
+  const L = Array.from({ length: n + 1 }, () => new Uint16Array(m + 1));
+  for (let i = n - 1; i >= 0; i--) for (let j = m - 1; j >= 0; j--) {
+    L[i][j] = script[i] && script[i] === heard[j] ? L[i + 1][j + 1] + 1 : Math.max(L[i + 1][j], L[i][j + 1]);
+  }
+  const out = new Map<number, number>();
+  for (let i = 0, j = 0; i < n && j < m;) {
+    if (script[i] && script[i] === heard[j]) { out.set(i, j); i++; j++; }
+    else if (L[i + 1][j] >= L[i][j + 1]) i++;
+    else j++;
+  }
+  return out;
+}
+
+/** Line boundaries from the heard words: the quietest frame between one line's last word and the next one's first.
+ *  Lines with no heard word share the time between their neighbours by word count. */
+function cutsFromWords(lines: { text: string; words: number }[], heard: HeardWord[], db: Float64Array, duration: number): { bounds: number[]; heardShare: number[] } {
+  const script: string[] = [], owner: number[] = [];
+  lines.forEach((l, k) => { for (const w of l.text.split(/\s+/)) { const x = norm(w); if (x) { script.push(x); owner.push(k); } } });
+  const map = alignWords(script, heard.map(h => norm(h.w)));
+  const first: (number | null)[] = lines.map(() => null), last: (number | null)[] = lines.map(() => null);
+  const hits = lines.map(() => 0), counts = lines.map(() => 0);
+  script.forEach((_, i) => {
+    const k = owner[i]; counts[k]++;
+    const j = map.get(i);
+    if (j === undefined) return;
+    hits[k]++;
+    if (first[k] === null) first[k] = heard[j].s;
+    last[k] = heard[j].e;
+  });
+  const quietest = (a: number, b: number) => {
+    let best = (a + b) / 2, low = Infinity;
+    for (let f = Math.ceil(a / FRAME); f * FRAME <= b && f < db.length; f++) if (db[f] < low) { low = db[f]; best = f * FRAME; }
+    return best;
+  };
+  const n = lines.length;
+  const bounds: (number | null)[] = new Array(n + 1).fill(null);
+  const firstHeard = first.find(x => x !== null), lastHeard = [...last].reverse().find(x => x !== null);
+  bounds[0] = Math.max(0, (firstHeard ?? 0) - 0.15);
+  bounds[n] = Math.min(duration, (lastHeard ?? duration) + 0.3);
+  for (let k = 1; k < n; k++) {
+    const a = last[k - 1], b = first[k];
+    if (a === null || b === null) continue;
+    bounds[k] = b > a ? quietest(a, b) : (a + b) / 2;
+  }
+  // Fill unknown boundaries between known ones by word count.
+  for (let k = 1; k < n; k++) {
+    if (bounds[k] !== null) continue;
+    let j = k + 1;
+    while (bounds[j] === null) j++;
+    const from = bounds[k - 1]!, to = bounds[j]!;
+    const w = lines.slice(k - 1, j).map(l => l.words), total = w.reduce((x, y) => x + y, 0) || 1;
+    let acc = 0;
+    for (let i = k; i < j; i++) { acc += w[i - k]; bounds[i] = from + ((to - from) * acc) / total; }
+  }
+  return { bounds: bounds.map(b => b!), heardShare: hits.map((h, k) => (counts[k] ? h / counts[k] : 1)) };
+}
+
 export interface SplitResult { ranges: ({ lineId: ID } & VoiceRange)[]; check: ID[]; duration: number; notes: string }
 
 /** POST storycuts/voiceover {cutId, assetId, lines: [{id, text}]} → one time range per line. */
@@ -130,7 +195,7 @@ export async function splitVoiceover(projectId: string, body: { cutId?: unknown;
   const lines = (Array.isArray(body.lines) ? body.lines : [])
     .map(l => (l && typeof l === "object" ? l as { id?: unknown; text?: unknown } : {}))
     .filter(l => typeof l.id === "string" && typeof l.text === "string" && l.text.trim())
-    .map(l => ({ id: String(l.id), words: Math.max(1, countWords(String(l.text))) }));
+    .map(l => ({ id: String(l.id), text: String(l.text), words: Math.max(1, countWords(String(l.text))) }));
   if (!lines.length) throw new StorageError("This production has no script lines yet. Split the script into lines first (Visuals), then match the voiceover.", 400);
 
   const pcm = await decoded(projectId, assetId, signal);
@@ -144,6 +209,24 @@ export async function splitVoiceover(projectId: string, body: { cutId?: unknown;
     const { speechStart, speechEnd } = findPauses(db, threshold, 0.2);
     return { ranges: [{ lineId: lines[0].id, start: Math.max(0, speechStart - 0.1), end: Math.min(duration, speechEnd + 0.2) }], check: [], duration, notes: "One line: the whole recording." };
   }
+  // By the words first; by the pauses if the speech model can't run (e.g. offline before its first download).
+  let listenError = "";
+  try {
+    const f = await findFile(projectId, assetId);
+    const heard = await heardWords(f!.filePath, path.join(projectCacheDir(projectId), "voice", `own-${assetId}.words.json`), () => {}, signal);
+    const { bounds, heardShare } = cutsFromWords(lines, heard, db, duration);
+    const ranges = lines.map((l, k) => ({ lineId: l.id, start: round(bounds[k]), end: round(Math.max(bounds[k + 1], bounds[k] + 0.2)) }));
+    const check = ranges.filter((_, k) => heardShare[k] < 0.5).map(r => r.lineId);
+    const heardCount = Math.round(heardShare.reduce((a, x, k) => a + x * lines[k].words, 0));
+    return {
+      ranges, check, duration,
+      notes: `Matched ${lines.length} lines to your voiceover by its words (heard ${heardCount} of ${lines.reduce((a, l) => a + l.words, 0)} script words).${check.length ? ` ${check.length} line${check.length > 1 ? "s were" : " was"} hard to hear and placed by word count: listen to ${check.length > 1 ? "them" : "it"}.` : " Listen to a few lines to check."}`,
+    };
+  } catch (e) {
+    if (signal?.aborted) throw e;
+    listenError = e instanceof Error ? e.message : String(e);
+  }
+
   let found = findPauses(db, threshold, 0.2);
   if (found.pauses.length < lines.length - 1) found = findPauses(db, threshold, 0.1);
   if (found.pauses.length < lines.length - 1) {
@@ -160,7 +243,7 @@ export async function splitVoiceover(projectId: string, body: { cutId?: unknown;
   }).map(r => r.lineId);
   return {
     ranges, check, duration,
-    notes: `Matched ${lines.length} lines to ${Math.round(duration)} s of your voiceover at the pauses.${check.length ? ` ${check.length} line${check.length > 1 ? "s look" : " looks"} too short or too long: listen and move the cut if needed.` : " Listen to a few lines to check."}`,
+    notes: `Matched ${lines.length} lines to ${Math.round(duration)} s of your voiceover at the pauses (listening to the words failed: ${listenError.slice(0, 160)}).${check.length ? ` ${check.length} line${check.length > 1 ? "s look" : " looks"} too short or too long: listen and move the cut if needed.` : " Listen to a few lines to check."}`,
   };
 }
 

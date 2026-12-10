@@ -24,7 +24,7 @@ const post = (body: unknown, method = "POST"): RequestInit => ({ method, headers
 export const aiApi = {
   providers: () => call<ProvidersResponse>("/api/providers"),
   storyJobs: (pid: ID) => call<{ jobs: StoryJobView[]; tools: { ok: boolean; error?: string; stock?: string | null } }>(`/api/projects/${pid}/storycuts/jobs`),
-  startStoryJob: (pid: ID, body: { kind: StoryJob["kind"]; cutId: ID; overwrite?: boolean; sensitivity?: number; rescan?: boolean; resume?: boolean; youtube?: boolean; archive?: boolean; ccOnly?: boolean; skipVoice?: boolean; aiEdit?: boolean; analyzeAudio?: boolean; editPrompt?: string; musicChoice?: string; musicCandidates?: ID[]; retrySourceJobId?: ID; recheckClips?: boolean; lineIds?: ID[]; includeLoose?: boolean; recheckAll?: boolean; onlineSource?: string; imageProvider?: string; imageStyle?: string; approvedPaid?: boolean }) =>
+  startStoryJob: (pid: ID, body: { kind: StoryJob["kind"]; cutId: ID; overwrite?: boolean; sensitivity?: number; rescan?: boolean; resume?: boolean; youtube?: boolean; archive?: boolean; ccOnly?: boolean; skipVoice?: boolean; aiEdit?: boolean; analyzeAudio?: boolean; editPrompt?: string; musicChoice?: string; musicCandidates?: ID[]; retrySourceJobId?: ID; recheckClips?: boolean; keepClips?: boolean; replan?: boolean; lineIds?: ID[]; includeLoose?: boolean; recheckAll?: boolean; onlineSource?: string; imageProvider?: string; imageStyle?: string; approvedPaid?: boolean }) =>
     call<{ job: StoryJob }>(`/api/projects/${pid}/storycuts/jobs`, post(body)).then(d => d.job),
   cancelStoryJob: (pid: ID, jobId: ID) =>
     call<{ job: StoryJob }>(`/api/projects/${pid}/storycuts/jobs`, post({ action: "cancel", jobId })).then(d => d.job),
@@ -36,6 +36,8 @@ export const aiApi = {
     call<{ lines: StoryCutLine[]; notes: string; provider: string }>(`/api/projects/${pid}/storycuts/script`, post({ cutId, action: "match" })),
   stockSwap: (pid: ID, cutId: ID, lineId: ID, optionId: string) =>
     call<{ asset: Asset; segment: StoryCutSegment }>(`/api/projects/${pid}/storycuts/stock`, post({ action: "swap", cutId, lineId, optionId })),
+  videoScenes: (pid: ID, cutId: ID, assetId: ID, sensitivity: number) =>
+    call<{ segments: StoryCutSegment[] }>(`/api/projects/${pid}/storycuts/scenes`, post({ cutId, assetId, sensitivity })).then(d => d.segments),
   stockSearch: (pid: ID, cutId: ID, lineId: ID, query: string, kind: "video" | "photo") =>
     call<{ options: StockOption[]; query: string }>(`/api/projects/${pid}/storycuts/stock`, post({ action: "search", cutId, lineId, query, kind })),
   askHistory: (pid: ID, cutId: ID) => call<{ messages: AskMessage[] }>(`/api/projects/${pid}/storycuts/ask?cutId=${encodeURIComponent(cutId)}`).then(d => d.messages),

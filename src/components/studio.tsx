@@ -99,9 +99,14 @@ export function EmptyState({ children }: { children: ReactNode }) {
 
 const KIND_ICON: Record<AssetKind, string> = { image: "▧", video: "▷", audio: "♪", document: "≡", other: "◇" };
 
-export function AssetPreview({ asset, controls }: { asset: Asset; controls?: boolean }) {
+export function AssetPreview({ asset, controls, still }: { asset: Asset; controls?: boolean; /** Videos: a cached JPEG frame (2 s in) instead of a <video>, which often shows only black. */ still?: boolean }) {
   const { project } = useStudio();
   const url = fileUrl(project.id, asset.id);
+  if (asset.kind === "video" && still && !controls) {
+    const frame = (t: number) => `/api/projects/${project.id}/storycuts/still?asset=${asset.id}&t=${t.toFixed(1)}`;
+    // eslint-disable-next-line @next/next/no-img-element
+    return <img className="asset-preview" src={frame(2)} alt={asset.name} loading="lazy" onError={e => { if (!e.currentTarget.src.endsWith("t=0.0")) e.currentTarget.src = frame(0); }} />;
+  }
   if (asset.kind === "image") {
     // eslint-disable-next-line @next/next/no-img-element
     return <img className="asset-preview" src={url} alt={asset.name} loading="lazy" />;
@@ -157,32 +162,67 @@ export function UploadButton({ label, accept, multiple = true, onFiles, classNam
   );
 }
 
+/** Picker categories, first match wins (a file is listed once). Built from tags, kind and the name. */
+export const PICK_CATEGORIES: { key: string; label: string; test: (a: Asset) => boolean }[] = [
+  { key: "ray", label: "Ray", test: a => a.tags.includes("ray") },
+  { key: "cards", label: "Motion graphics", test: a => a.tags.includes("motion-graphic") },
+  { key: "memes", label: "Memes", test: a => a.tags.includes("meme") || /meme/i.test(a.name) },
+  { key: "ai", label: "AI pictures", test: a => a.tags.includes("ai-image") || a.tags.includes("generated") },
+  { key: "stock", label: "Stock clips", test: a => a.tags.includes("stock") },
+  { key: "youtube", label: "YouTube", test: a => a.tags.includes("youtube") || a.tags.includes("online-clip") || /youtube/i.test(a.name) },
+  { key: "pictures", label: "Pictures", test: a => a.kind === "image" },
+  { key: "videos", label: "Your videos", test: a => a.kind === "video" },
+  { key: "other", label: "Other", test: () => true },
+];
+export const pickCategory = (a: Asset) => PICK_CATEGORIES.find(c => c.test(a))!.key;
+
 /** Choose existing assets from the project library. */
-export function AssetPicker({ kinds = ["image"], exclude = [], selected = [], onPick, onClose, title = "Choose from asset library", newestFirst = false, single = false }: {
+export function AssetPicker({ kinds = ["image"], exclude = [], selected = [], onPick, onClose, title = "Choose from asset library", newestFirst = false, single = false, categorized = false }: {
   kinds?: AssetKind[]; exclude?: ID[]; selected?: ID[]; onPick: (ids: ID[]) => void; onClose: () => void; title?: string;
   /** Show the latest files first. */ newestFirst?: boolean;
   /** One click picks one file and closes. */ single?: boolean;
+  /** Category chips (Ray, memes, stock…) and, under "All", one section per category. */ categorized?: boolean;
 }) {
   const { project } = useStudio();
   const [chosen, setChosen] = useState<ID[]>(selected);
   const [query, setQuery] = useState("");
+  const [category, setCategory] = useState("all");
   const q = query.trim().toLowerCase();
   const all = project.assets.filter(a => kinds.includes(a.kind) && !exclude.includes(a.id));
-  const options = (newestFirst ? [...all].reverse() : all).filter(a => !q || `${a.name} ${a.tags.join(" ")} ${a.notes}`.toLowerCase().includes(q));
+  const searched = (newestFirst ? [...all].reverse() : all).filter(a => !q || `${a.name} ${a.tags.join(" ")} ${a.notes}`.toLowerCase().includes(q));
+  const counts = new Map<string, number>();
+  if (categorized) for (const a of searched) counts.set(pickCategory(a), (counts.get(pickCategory(a)) ?? 0) + 1);
+  const options = categorized && category !== "all" ? searched.filter(a => pickCategory(a) === category) : searched;
+  const item = (a: Asset) => (
+    <button key={a.id} type="button" className={`picker-item${chosen.includes(a.id) ? " selected" : ""}`}
+      onClick={() => single ? (onPick([a.id]), onClose()) : setChosen(c => (c.includes(a.id) ? c.filter(x => x !== a.id) : [...c, a.id]))}>
+      <AssetPreview asset={a} still />
+      <span title={a.name}>{a.name}</span>
+    </button>
+  );
   return (
     <Modal title={title} onClose={onClose} wide>
       {all.length > 8 && <input className="field picker-search" type="search" placeholder="Search by name, tag or notes…" value={query} onChange={e => setQuery(e.target.value)} autoFocus />}
+      {categorized && (
+        <div className="chip-select picker-categories" role="radiogroup" aria-label="Category">
+          <button type="button" className={`chip${category === "all" ? " on" : ""}`} aria-pressed={category === "all"} onClick={() => setCategory("all")}>All {searched.length}</button>
+          {PICK_CATEGORIES.filter(c => counts.get(c.key)).map(c => (
+            <button key={c.key} type="button" className={`chip${category === c.key ? " on" : ""}`} aria-pressed={category === c.key} onClick={() => setCategory(c.key)}>{c.label} {counts.get(c.key)}</button>
+          ))}
+        </div>
+      )}
       {options.length === 0
         ? <EmptyState>{all.length ? "Nothing matches that search." : "No matching assets in this project yet. Upload files in the Assets library or use the upload button."}</EmptyState>
-        : <div className="picker-grid">
-            {options.map(a => (
-              <button key={a.id} type="button" className={`picker-item${chosen.includes(a.id) ? " selected" : ""}`}
-                onClick={() => single ? (onPick([a.id]), onClose()) : setChosen(c => (c.includes(a.id) ? c.filter(x => x !== a.id) : [...c, a.id]))}>
-                <AssetPreview asset={a} />
-                <span>{a.name}</span>
-              </button>
-            ))}
-          </div>}
+        : categorized && category === "all"
+          ? <div className="picker-sections">
+              {PICK_CATEGORIES.filter(c => counts.get(c.key)).map(c => (
+                <section key={c.key}>
+                  <h4 className="picker-section-title">{c.label} <small className="muted">{counts.get(c.key)}</small></h4>
+                  <div className="picker-grid">{options.filter(a => pickCategory(a) === c.key).map(item)}</div>
+                </section>
+              ))}
+            </div>
+          : <div className="picker-grid">{options.map(item)}</div>}
       <div className="button-row modal-actions">
         {!single && <button className="button primary" disabled={!chosen.length} onClick={() => { onPick(chosen); onClose(); }}>Add {chosen.length || ""} selected</button>}
         <button className="button secondary" onClick={onClose}>Cancel</button>

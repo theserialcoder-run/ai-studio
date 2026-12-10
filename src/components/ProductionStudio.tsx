@@ -11,7 +11,7 @@ import { DEFAULT_IMAGE_STYLE, IMAGE_STYLE_PRESETS, STORY_IMAGE_PROVIDERS, STORY_
 import { newId } from "@/lib/projectModel";
 import type { Asset, ID, StoryCut, StoryCutLine, StoryCutSegment } from "@/lib/types";
 import { Dropdown } from "./Dropdown";
-import { AssetPicker, EmptyState, Modal, UploadButton, useStudio } from "./studio";
+import { AssetPicker, EmptyState, Modal, PICK_CATEGORIES, pickCategory, UploadButton, useStudio } from "./studio";
 import { LibraryPickButton } from "./VideoLibrary";
 import { ProductionAi } from "./ProductionAi";
 import { VoicePreview } from "./VoicePreview";
@@ -38,6 +38,7 @@ function parseTime(text: string): number | null {
 
 const frameUrl = (projectId: ID, name: string) => `/api/projects/${projectId}/storycuts/frames/${name}`;
 /** The frame where a line's piece starts (extracted and cached by the server). */
+const lineVoiceUrl = (projectId: ID, cutId: ID, lineId: ID) => `/api/projects/${projectId}/storycuts/linevoice?cutId=${cutId}&lineId=${lineId}`;
 const stillUrl = (projectId: ID, assetId: ID, time: number) => `/api/projects/${projectId}/storycuts/still?asset=${assetId}&t=${(Math.round(time * 10) / 10).toFixed(1)}`;
 const FIT_LABEL = { good: "good fit", loose: "loose fit", poor: "poor fit" } as const;
 
@@ -96,10 +97,16 @@ export function ProductionStudio() {
   const [planning, setPlanning] = useState(false);
   const [addId, setAddId] = useState("");
   const [pickLineId, setPickLineId] = useState<ID | null>(null);
+  /** "Copy clip" in a line window: the clip (scene + start second) to paste on another line. */
+  const [copiedClip, setCopiedClip] = useState<{ sceneId: ID; offset: number; lineNo: number } | null>(null);
   /** The video whose scenes the scene picker shows (null = the list of videos). */
   const [pickVideoId, setPickVideoId] = useState<ID | null>(null);
   /** Clips ticked for deletion in the scene picker (asset ids); null = not selecting. */
   const [pickDelete, setPickDelete] = useState<Set<ID> | null>(null);
+  const [pickDropScenes, setPickDropScenes] = useState<Set<ID> | null>(null);
+  /** Choose scene: category chip and search text of the videos list. */
+  const [pickCat, setPickCat] = useState("all");
+  const [pickSearch, setPickSearch] = useState("");
   // Visuals: the storyboard filter and the line open in the editor window.
   const [lineFilter, setLineFilter] = useState<"all" | "weak" | "none">("all");
   const [openLineId, setOpenLineId] = useState<ID | null>(null);
@@ -113,6 +120,8 @@ export function ProductionStudio() {
   const [kdenliveMusicChoice, setKdenliveMusicChoice] = useState("auto");
   const [kdenliveAnalyzeAudio, setKdenliveAnalyzeAudio] = useState(true);
   const [kdenliveRecheckClips, setKdenliveRecheckClips] = useState(false);
+  const [kdenliveKeepClips, setKdenliveKeepClips] = useState(false);
+  const [kdenliveReplan, setKdenliveReplan] = useState(false);
   const [kdenliveMusicCandidates, setKdenliveMusicCandidates] = useState<ID[]>([]);
   const [pickMusicCandidates, setPickMusicCandidates] = useState(false);
   const [lineQuery, setLineQuery] = useState<Record<ID, string>>({});
@@ -138,8 +147,11 @@ export function ProductionStudio() {
   const running = new Set(cutJobs.filter(j => j.status === "running").map(j => j.kind));
   const [voCheck, setVoCheck] = useState<ID[]>([]);
   const voAudio = useRef<{ el: HTMLAudioElement; end: number } | null>(null);
+  const lineAudio = useRef<HTMLAudioElement | null>(null);
+  /** Where the text cursor last was in each line's text box (for "Split line"). */
+  const lineCaret = useRef<Map<ID, number>>(new Map());
 
-  /** Matches the production's own voiceover to its lines (pauses + word counts) and stores each line's range. */
+  /** Matches the production's own voiceover to its lines (by its heard words; pauses + word counts as a fallback) and stores each line's range. */
   async function matchVoiceover(assetId: ID) {
     if (!cut) return;
     const spoken = cut.lines.filter(l => l.text.trim());
@@ -162,6 +174,24 @@ export function ProductionStudio() {
     } finally {
       setBusy("");
     }
+  }
+
+  /** The line's own voice (the same recording the edit uses), played with its clip or on its own. */
+  function lineVoice(cutId: ID, lineId: ID, at = 0): HTMLAudioElement {
+    if (!lineAudio.current) {
+      lineAudio.current = new Audio();
+      trackMedia(lineAudio.current, "Line voice");
+    }
+    const el = lineAudio.current;
+    const src = lineVoiceUrl(project.id, cutId, lineId);
+    if (!el.src.endsWith(src)) { el.src = src; el.preload = "auto"; }
+    const start = () => { el.currentTime = Math.max(0, at); void el.play().catch(() => { /* not ready or refused */ }); };
+    if (el.readyState >= 1) start(); else el.addEventListener("loadedmetadata", start, { once: true });
+    return el;
+  }
+
+  function stopLineVoice() {
+    lineAudio.current?.pause();
   }
 
   /** Plays one line's part of the voiceover (stops at its end). */
@@ -333,7 +363,7 @@ export function ProductionStudio() {
     }
   }
 
-  async function start(kind: StoryJobView["kind"], extra: { overwrite?: boolean; sensitivity?: number; rescan?: boolean; resume?: boolean; youtube?: boolean; archive?: boolean; ccOnly?: boolean; skipVoice?: boolean; aiEdit?: boolean; analyzeAudio?: boolean; editPrompt?: string; musicChoice?: string; musicCandidates?: ID[]; retrySourceJobId?: ID; recheckClips?: boolean; lineIds?: ID[]; includeLoose?: boolean; recheckAll?: boolean; onlineSource?: string; imageProvider?: string; imageStyle?: string; approvedPaid?: boolean } = {}) {
+  async function start(kind: StoryJobView["kind"], extra: { overwrite?: boolean; sensitivity?: number; rescan?: boolean; resume?: boolean; youtube?: boolean; archive?: boolean; ccOnly?: boolean; skipVoice?: boolean; aiEdit?: boolean; analyzeAudio?: boolean; editPrompt?: string; musicChoice?: string; musicCandidates?: ID[]; retrySourceJobId?: ID; recheckClips?: boolean; keepClips?: boolean; replan?: boolean; lineIds?: ID[]; includeLoose?: boolean; recheckAll?: boolean; onlineSource?: string; imageProvider?: string; imageStyle?: string; approvedPaid?: boolean } = {}) {
     if (!cut) return;
     setBusy(kind);
     try {
@@ -392,6 +422,7 @@ export function ProductionStudio() {
       musicChoice: j.musicChoice,
       musicCandidates: j.musicCandidates,
       recheckClips: j.recheckClips,
+      keepClips: j.keepClips,
       ...(j.aiEdit ? { retrySourceJobId: j.id } : {}),
     });
   }
@@ -426,7 +457,11 @@ export function ProductionStudio() {
     if (!model?.info.configured) { notify("No picture model is set up. Free option: FLUX.1 schnell on Cloudflare (see Settings → AI providers)."); return; }
     const count = lineIds?.length ?? cut.lines.filter(l => l.text.trim() && (l.fit === "poor" || (includeLoose && l.fit === "loose"))).length;
     const paid = model.info.billing === "paid";
-    if (paid && !confirm(`${model.info.label} is paid. ${model.info.costNote}\n\nThis makes ${count} picture${count === 1 ? "" : "s"}. Continue?`)) return;
+    // Always ask first, with the cost and what this model already made today (pictures carry the model's id as a tag).
+    const today = new Date().toDateString();
+    const madeToday = project.assets.filter(a => a.tags.includes(providerId) && new Date(a.createdAt).toDateString() === today).length;
+    const cost = paid ? `PAID: ${model.info.costNote}` : model.info.billing === "free-allocation" ? `Free daily allowance: ${model.info.costNote}` : model.info.costNote;
+    if (!confirm(`Make ${count} AI picture${count === 1 ? "" : "s"} with ${model.info.label}?\n\n${cost}\nPictures made with this model today: ${madeToday}.\n\n${lineIds?.length && lineIds.every(id => cut.lines.find(x => x.id === id)?.picturePrompt?.trim()) ? "Uses your own picture prompt." : "The text AI also writes the picture prompts (one call to your text AI, e.g. Gemini's free quota) unless the scene plan already has shots or you wrote your own prompt."}`)) return;
     void start("imagine", { imageProvider: providerId, imageStyle: style, ...(lineIds ? { lineIds } : { includeLoose }), ...(paid ? { approvedPaid: true } : {}) });
   }
 
@@ -586,7 +621,7 @@ export function ProductionStudio() {
   function renderAssetPick() {
     if (!pickAssetFor || !cut) return null;
     const n = cut.lines.findIndex(l => l.id === pickAssetFor) + 1;
-    return <AssetPicker kinds={["video", "image"]} newestFirst single title={`Choose a video or picture for line ${n}`}
+    return <AssetPicker kinds={["video", "image"]} newestFirst single categorized title={`Choose a video or picture for line ${n}`}
       onPick={ids => { if (ids[0]) void assetOwnClip(pickAssetFor, ids[0]); }} onClose={() => setPickAssetFor(null)} />;
   }
 
@@ -696,6 +731,32 @@ export function ProductionStudio() {
                 {renderYoutubeClips()}
               </details>
     </div>;
+  }
+
+  /** Line window: make an AI picture for this one line, with a model choice and the creator's own prompt (saved on the line). */
+  function renderLinePicture(l: StoryCutLine, lineJob: boolean) {
+    const models = storyImageModels();
+    const value = imageModelId();
+    const chosen = models.find(m => m.id === value);
+    return <details className="picture-prompt">
+      <summary>AI picture{l.picturePrompt ? " · your prompt" : ""}</summary>
+      <label className="small">Your picture prompt (used word for word; empty = the scene plan&apos;s shot or the AI writes one)
+        <textarea className="field textarea-small" value={l.picturePrompt ?? ""} maxLength={1500}
+          placeholder="e.g. A young man in a grey hoodie stands frozen at an office vending machine, eyes wide, while a smiling woman walks up behind him holding two coffees. Bright office, afternoon light."
+          onChange={e => editLine(l.id, x => { if (e.target.value.trim()) x.picturePrompt = e.target.value; else delete x.picturePrompt; })} />
+      </label>
+      <small className="muted">The picture style below is added to it{cut?.characterId ? ", and the main character's reference photos are sent if the model takes them" : ""}.</small>
+      <div className="button-row">
+        <Dropdown ariaLabel="Picture model" value={value} onChange={v => setImageProviderId(v)}
+          options={models.map(m => ({
+            value: m.id,
+            label: `${m.info.label}${m.info.configured ? "" : " (not set up)"}`,
+            hint: m.info.billing === "paid" ? "paid" : m.info.billing === "self-hosted" ? "your GPU" : "free",
+            disabled: !m.info.configured,
+          }))} />
+        <button className="button secondary" disabled={!!busy || lineJob || !chosen?.info.configured} onClick={() => imagine(value, undefined, undefined, [l.id])}>Make picture</button>
+      </div>
+    </details>;
   }
 
   function renderImagine() {
@@ -822,6 +883,17 @@ export function ProductionStudio() {
     editCut(c => { const l = c.lines.find(x => x.id === lineId); if (l) fn(l); }, activity);
   }
 
+  /** Puts the copied clip on this line; its old clip stays as an alternative. */
+  function pasteClip(lineId: ID) {
+    const clip = copiedClip;
+    if (!clip || !cut?.segments.some(s => s.id === clip.sceneId)) { notify("The copied clip is no longer in this production."); return; }
+    editLine(lineId, x => {
+      if (x.sceneId === clip.sceneId) return;
+      x.options = [...(x.sceneId ? [x.sceneId] : []), ...x.options.filter(o => o !== clip.sceneId && o !== x.sceneId)].slice(0, MAX_TAKES);
+      x.sceneId = clip.sceneId; x.offset = clip.offset; x.fit = ""; delete x.fitNote;
+    }, `Pasted the clip of line ${clip.lineNo}`);
+  }
+
   function moveLine(index: number, dir: -1 | 1) {
     editCut(c => {
       const j = index + dir;
@@ -832,6 +904,30 @@ export function ProductionStudio() {
   }
 
   /** Inserts an empty line after `index` and opens it, so it's clear the new line is the empty one. */
+  /** Splits a line in two at the text cursor (or after its first sentence). The first part keeps the clip; the
+   *  second becomes a new line right below with no clip yet, in the same planned scene. Other lines are untouched. */
+  function splitLine(index: number) {
+    const line = cut?.lines[index];
+    if (!line) return;
+    const text = line.text;
+    let at = lineCaret.current.get(line.id) ?? -1;
+    if (at <= 0 || at >= text.trim().length) at = (/[.!?…]["”']?\s+/.exec(text)?.index ?? -1) + 1;
+    if (at <= 0) { notify("Click in the line's text where it should split, then press Split line."); return; }
+    while (at < text.length && /[.!?…"”']/.test(text[at])) at++;
+    const first = text.slice(0, at).trim(), rest = text.slice(at).trim();
+    if (!first || !rest) { notify("Click in the line's text where it should split, then press Split line."); return; }
+    const id = newId();
+    editCut(c => {
+      const x = c.lines.find(y => y.id === line.id);
+      if (!x) return;
+      x.text = first; x.fit = ""; delete x.fitNote; delete x.voiceRange;
+      c.lines.splice(c.lines.indexOf(x) + 1, 0, { id, text: rest, sceneId: null, options: [], offset: 0, fit: "", query: "", stock: [] });
+      for (const s of c.visualScenes) { const k = s.lineIds.indexOf(x.id); if (k >= 0) s.lineIds.splice(k + 1, 0, id); }
+    }, `Split line ${index + 1}`);
+    lineCaret.current.delete(line.id);
+    notify(`Split line ${index + 1}: “${first}” keeps its clip; “${rest}” is the new line ${index + 2} and needs a clip.${cut?.voiceoverId ? " Match your voiceover to the lines again." : ""}`);
+  }
+
   function addLineBelow(index: number) {
     const id = newId();
     editCut(x => { x.lines.splice(index + 1, 0, { id, text: "", sceneId: null, options: [], offset: 0, fit: "", query: "", stock: [] }); }, "Added a script line");
@@ -851,7 +947,7 @@ export function ProductionStudio() {
     if (ownLines && !confirm(`Find clips again? ${ownLines} of your ${cut.lines.length} lines use scenes from your own uploaded videos. This search replaces them: every line gets a ${source === "youtube" ? "YouTube" : tools?.stock ?? "Pixabay"} clip instead, and the scenes and clip choices you made are removed from this ${noun.one}.\n\nYour uploaded videos are not deleted: they stay in the project and in Footage.\n\nTo keep your footage and use stock clips only where it is weak, press Cancel, switch back to “My own footage” and use “Replace weak clips with stock footage” instead.`)) return;
     if (!ownLines && cut.lines.length && !confirm(source === "youtube"
       ? "Find clips again? Every line is planned and searched on YouTube again."
-      : "Find clips again? Lines whose text and search are unchanged keep their Pixabay clip; the rest are searched again.")) return;
+      : "Find clips again? If the script hasn't changed, the lines stay and keep their clips (a clip whose file was removed is downloaded again). Your own files that match a line are added as alternatives, and “Check clips” picks the best one.")) return;
     if (source !== "pixabay" && !ytCcOnly && !confirm("YouTube clips from ordinary videos stay their owners' property. On a monetized channel they can bring Content ID claims (the owner takes that video's ad money) or a reused-content review. Each clip's notes record its source. Continue?")) return;
     void start("stock", { onlineSource: source, ccOnly: ytCcOnly });
   }
@@ -871,12 +967,9 @@ export function ProductionStudio() {
         c.segments.push(r.segment);
         const old = l.sceneId;
         l.sceneId = r.segment.id;
-        // Drop the replaced clip if no other line uses it.
-        if (old && !c.lines.some(x => x.sceneId === old)) {
-          const seg = c.segments.find(x => x.id === old);
-          c.segments = c.segments.filter(x => x.id !== old);
-          if (seg) dropUnusedStock(d, [seg.assetId]);
-        }
+        // The replaced clip stays on the line as "earlier clip", so one click brings it back.
+        if (old) l.options = [old, ...l.options.filter(o => o !== old)].slice(0, 4);
+        l.fit = ""; delete l.fitNote;
         c.updatedAt = nowIso();
       }, "Swapped a stock clip");
     } catch (e) {
@@ -884,6 +977,35 @@ export function ProductionStudio() {
     } finally {
       setBusy("");
     }
+  }
+
+  /** Puts an earlier clip of the line back (the current one becomes an earlier clip). */
+  function backToClip(lineId: ID, segmentId: ID) {
+    editLine(lineId, l => {
+      const now = l.sceneId;
+      l.sceneId = segmentId;
+      l.options = [...(now ? [now] : []), ...l.options.filter(o => o !== segmentId && o !== now)].slice(0, 4);
+      l.offset = 0; l.fit = ""; delete l.fitNote;
+    }, "Went back to an earlier clip");
+  }
+
+  /** ✕ on a line's alternative: a found stock clip (not downloaded) or an earlier clip. An earlier clip that no
+   *  line uses any more leaves the production; a downloaded stock clip / AI picture also leaves Assets. */
+  function forgetAlternative(lineId: ID, kind: "stock" | "earlier", id: string) {
+    if (!cut) return;
+    if (kind === "stock") {
+      editLine(lineId, l => { l.stock = l.stock.filter(o => o.id !== id); }, "Removed a clip suggestion from a line");
+      return;
+    }
+    const seg = cut.segments.find(s => s.id === id);
+    const usedElsewhere = cut.lines.some(l => l.id !== lineId && (l.sceneId === id || l.options.includes(id)));
+    const ownScene = !!seg && cut.sources.some(src => src.assetId === seg.assetId);
+    editCut(c => {
+      const l = c.lines.find(x => x.id === lineId);
+      if (l) l.options = l.options.filter(o => o !== id);
+      if (seg && !usedElsewhere && !ownScene) c.segments = c.segments.filter(x => x.id !== id);
+    }, "Removed an earlier clip from a line");
+    if (seg && !usedElsewhere && !ownScene) ws.mutate(d => dropUnusedStock(d, [seg.assetId]));
   }
 
   async function searchLine(lineId: ID, kind: "video" | "photo") {
@@ -965,6 +1087,30 @@ export function ProductionStudio() {
     return <img src={frameUrl(project.id, seg.frames[0])} alt="" loading="lazy" />;
   }
 
+  /** Plays only the part of the clip the line uses, and stops at its end (replay starts it again). */
+  function renderPiece(seg: StoryCutSegment, piece: { from: number; to: number }, cutId: ID, line: StoryCutLine) {
+    const from = seg.start + piece.from, to = Math.min(seg.end, seg.start + piece.to);
+    const voiced = !!line.text.trim();
+    return (
+      <video key={`${seg.id}-${from}-${to}`} className="scene-cut-video" src={`${fileUrl(project.id, seg.assetId)}#t=${from.toFixed(2)},${to.toFixed(2)}`} controls autoPlay preload="metadata"
+        title={voiced ? "Plays with the line's voice (as in the edit: the voice starts 0.15 s in)" : undefined}
+        onTimeUpdate={e => { const v = e.currentTarget; if (v.currentTime >= to - 0.03) { v.pause(); v.currentTime = to; } }}
+        onPlay={e => {
+          const v = e.currentTarget;
+          if (v.currentTime >= to - 0.05 || v.currentTime < from - 0.5) v.currentTime = from;
+          if (voiced) lineVoice(cutId, line.id, v.currentTime - from - 0.15);
+        }}
+        onPause={() => { if (voiced) stopLineVoice(); }}
+        onSeeked={e => { const v = e.currentTarget; if (voiced && !v.paused) lineVoice(cutId, line.id, v.currentTime - from - 0.15); }} />
+    );
+  }
+
+  /** ▶ Listen: the line's voice alone (also for pictures, which have no player). */
+  function renderListen(cutId: ID, line: StoryCutLine) {
+    if (!line.text.trim()) return null;
+    return <button type="button" className="tiny-button" onClick={() => lineVoice(cutId, line.id)} title="Play this line's voice (made locally the first time, then reused by the edit)">🔊 Listen</button>;
+  }
+
   function renderLine(l: StoryCutLine, i: number, c: StoryCut) {
     const seg = c.segments.find(s => s.id === l.sceneId);
     const words = countWords(l.text);
@@ -979,13 +1125,14 @@ export function ProductionStudio() {
       <div key={l.id} className="scene-cut">
         <div className="scene-cut-media">
           {seg && previewId === l.id && !info.isImage
-            ? <video key={`${seg.id}-${piece.from}-${piece.to}`} className="scene-cut-video" src={`${fileUrl(project.id, seg.assetId)}#t=${(seg.start + piece.from).toFixed(2)},${(seg.start + piece.to).toFixed(2)}`} controls autoPlay preload="metadata" />
+            ? renderPiece(seg, piece, c.id, l)
             : <button type="button" className="scene-cut-frames" onClick={() => (!seg ? setPickLineId(l.id) : info.isImage ? setFullView(seg) : setPreviewId(l.id))} title={!seg ? "Choose a scene" : info.isImage ? "Show the picture full size" : "Play the part used for this line"}>
                 {/* eslint-disable-next-line @next/next/no-img-element */}
                 {seg ? <img src={info.isImage ? fileUrl(project.id, seg.assetId) : stillUrl(project.id, seg.assetId, seg.start + piece.from)} alt="" loading="lazy" onError={e => { const k = seg.frames[0] && frameUrl(project.id, seg.frames[0]); if (k && !e.currentTarget.src.endsWith(k)) e.currentTarget.src = k; }} /> : renderThumb(seg)}
                 {seg && renderKindBadge(info.isImage)}
               </button>}
           <small className="muted">{seg ? `${info.isImage ? "Picture" : "Video"} · ${info.source}${info.date ? ` · ${info.date}` : ""}${info.isImage ? "" : ` · uses ${piece.from.toFixed(1)}–${piece.to.toFixed(1)} s of ${len.toFixed(1)} s`}` : "No scene chosen"}
+            {renderListen(c.id, l)}
             {l.fit && <span className={`fit-badge ${l.fit}`} title={l.fitNote ? `The AI's verdict after looking at this clip's frames. ${l.fitNote}` : "The AI's verdict after looking at this clip's frames"}>{FIT_LABEL[l.fit]}</span>}</small>
           {l.fit && l.fitNote && <small className="muted scene-desc" title={l.fitNote}>{l.fitNote}</small>}
           {seg?.description && <small className="muted scene-desc" title={seg.description}>{seg.description}</small>}
@@ -1002,12 +1149,13 @@ export function ProductionStudio() {
         <div className="scene-cut-text">
           <label>
             <span className="label-row">LINE {i + 1}<span className={`budget${fit}`} title="Speaking time vs. scene length. The video follows the voice; a line longer than its scene runs on past the scene's cut.">{speak.toFixed(1)} s{seg ? ` / ${len.toFixed(1)} s scene` : ""}</span></span>
-            <textarea className="field textarea-small" value={l.text} onChange={e => editLine(l.id, x => { x.text = e.target.value; x.fit = ""; })} />
+            <textarea className="field textarea-small" value={l.text} onChange={e => editLine(l.id, x => { x.text = e.target.value; x.fit = ""; })} onSelect={e => lineCaret.current.set(l.id, e.currentTarget.selectionStart)} />
           </label>
           <div className="row-actions">
             <button className="tiny-button" disabled={i === 0} onClick={() => moveLine(i, -1)} title="Move this line (text and clip) one place earlier" aria-label="Move this line earlier">↑ Earlier</button>
             <button className="tiny-button" disabled={i === c.lines.length - 1} onClick={() => moveLine(i, 1)} title="Move this line (text and clip) one place later" aria-label="Move this line later">↓ Later</button>
             <button className="tiny-button" title="Insert a new, empty narration line after this one (all later lines move down one number)" onClick={() => addLineBelow(i)}>+ New line below</button>
+            <button className="tiny-button" title="Split this line in two where the text cursor is (or after its first sentence). The first part keeps the clip; the rest becomes a new line below" onClick={() => splitLine(i)}>✂ Split line</button>
             <button className="tiny-button danger-text" onClick={() => removeLine(l)}>Remove</button>
           </div>
         </div>
@@ -1057,26 +1205,45 @@ export function ProductionStudio() {
     const fit = !seg || !words || isPhoto ? "" : speak <= len ? " ok" : speak <= len * 1.5 ? " warn" : " over";
     const chosen = chosenStockId(l, c);
     const lineBusy = busy === `line:${l.id}`;
+    const piece = linePiece(l.offset, len, l.text, c.voice.speed);
     return (
       <div key={l.id} className="scene-cut">
         <div className="scene-cut-media">
           {seg && previewId === l.id && !isPhoto
-            ? <video className="scene-cut-video" src={fileUrl(project.id, seg.assetId)} controls autoPlay preload="metadata" />
+            ? renderPiece(seg, piece, c.id, l)
             : <button type="button" className="scene-cut-frames" onClick={() => seg && (isPhoto ? setFullView(seg) : setPreviewId(l.id))} title={seg ? (isPhoto ? "Show the picture full size (it gets a slow zoom in the video)" : "Play this clip") : "No clip yet"}>
                 {/* eslint-disable-next-line @next/next/no-img-element */}
                 {seg ? (() => { const src = takeThumb(seg); return src ? <img src={src} alt="" loading="lazy" /> : renderThumb(seg); })() : renderThumb(seg)}
                 {seg && renderKindBadge(isPhoto)}
               </button>}
           <small className="muted">{seg ? `${isPhoto ? "Picture" : `Video · ${len.toFixed(1)} s`} · ${takeInfo(seg).source}${l.query ? ` · “${l.query}”` : ""}` : "No clip yet"}
-            {seg && <button type="button" className="tiny-button" onClick={() => setFullView(seg)} title="Show it big">⤢ Full view</button>}</small>
+            {seg && <button type="button" className="tiny-button" onClick={() => setFullView(seg)} title="Show it big">⤢ Full view</button>}
+            {renderListen(c.id, l)}</small>
           {l.stock.length > 0 && (
             <div className="alt-row" aria-label="Other clips found">
-              {l.stock.filter(o => o.id !== chosen).slice(0, 3).map(o => (
-                <button key={o.id} type="button" className="alt-thumb" disabled={!!busy} title={`Use this ${o.kind}${o.duration ? ` (${o.duration} s)` : ""} by ${o.author}`}
-                  onClick={() => void chooseStock(l.id, o.id)}>
-                  {/* eslint-disable-next-line @next/next/no-img-element */}
-                  <img src={frameUrl(project.id, o.thumb)} alt="" loading="lazy" />
-                </button>
+              {l.stock.filter(o => o.id !== chosen).map(o => (
+                <span key={o.id} className="alt-item">
+                  <button type="button" className="alt-thumb" disabled={!!busy} title={`Use this ${o.kind}${o.duration ? ` (${o.duration} s)` : ""} by ${o.author}`}
+                    onClick={() => void chooseStock(l.id, o.id)}>
+                    {/* eslint-disable-next-line @next/next/no-img-element */}
+                    <img src={frameUrl(project.id, o.thumb)} alt="" loading="lazy" />
+                  </button>
+                  <button type="button" className="alt-x" disabled={!!busy} title="Doesn't fit: remove this suggestion" aria-label="Remove this suggestion" onClick={() => forgetAlternative(l.id, "stock", o.id)}>✕</button>
+                </span>
+              ))}
+            </div>
+          )}
+          {l.options.some(o => o !== l.sceneId && c.segments.some(x => x.id === o)) && (
+            <div className="alt-row" aria-label="Earlier clips of this line">
+              <small className="muted">Earlier:</small>
+              {l.options.filter(o => o !== l.sceneId).map(o => c.segments.find(x => x.id === o)).filter((x): x is StoryCutSegment => !!x).map(x => (
+                <span key={x.id} className="alt-item">
+                  <button type="button" className="alt-thumb" disabled={!!busy} title={`Go back to this clip (${takeInfo(x).source})`} onClick={() => backToClip(l.id, x.id)}>
+                    {/* eslint-disable-next-line @next/next/no-img-element */}
+                    {(() => { const src = takeThumb(x); return src ? <img src={src} alt="" loading="lazy" /> : renderThumb(x); })()}
+                  </button>
+                  <button type="button" className="alt-x" disabled={!!busy} title="Doesn't fit: remove it from this line" aria-label="Remove this earlier clip" onClick={() => forgetAlternative(l.id, "earlier", x.id)}>✕</button>
+                </span>
               ))}
             </div>
           )}
@@ -1088,19 +1255,25 @@ export function ProductionStudio() {
             <button className="tiny-button" disabled={!!busy} onClick={() => void searchLine(l.id, "photo")}>Photos</button>
           </div>
           <div className="row-actions">
+            {c.segments.length > 0 && <button className="tiny-button" title="Pick any clip of this production yourself: every video's scenes, grouped by video" onClick={() => setPickLineId(l.id)}>Choose scene…</button>}
             {c.onlineSource !== "pixabay" && <button className="tiny-button" disabled={!!busy || anyLineJob} title="Find a few seconds of YouTube that show this line" onClick={() => youtubeClips([l.id])}>From YouTube</button>}
-            <button className="tiny-button" disabled={!!busy || anyLineJob} title="Make an AI picture for this line (uses the picture model and style below)" onClick={() => imagine(undefined, undefined, undefined, [l.id])}>AI picture</button>
           </div>
+          <div className="row-actions">
+            {l.sceneId && <button className="tiny-button" title="Copy this clip (and its start second) to paste it on another line" onClick={() => { setCopiedClip({ sceneId: l.sceneId!, offset: l.offset, lineNo: i + 1 }); notify(`Copied the clip of line ${i + 1}. Open another line and press “Paste clip”.`); }}>{copiedClip?.sceneId === l.sceneId ? "Copied ✓" : "Copy clip"}</button>}
+            {copiedClip && copiedClip.sceneId !== l.sceneId && <button className="tiny-button" title="Use the copied clip on this line (its current clip stays as an alternative)" onClick={() => pasteClip(l.id)}>Paste clip from line {copiedClip.lineNo}</button>}
+          </div>
+          {renderLinePicture(l, anyLineJob)}
         </div>
         <div className="scene-cut-text">
           <label>
             <span className="label-row">LINE {i + 1}<span className={`budget${fit}`} title="Speaking time vs. clip length. A long line holds the clip's last frame.">{speak.toFixed(1)} s{seg && !isPhoto ? ` / ${len.toFixed(1)} s clip` : ""}</span></span>
-            <textarea className="field textarea-small" value={l.text} onChange={e => editLine(l.id, x => { x.text = e.target.value; x.fit = ""; })} />
+            <textarea className="field textarea-small" value={l.text} onChange={e => editLine(l.id, x => { x.text = e.target.value; x.fit = ""; })} onSelect={e => lineCaret.current.set(l.id, e.currentTarget.selectionStart)} />
           </label>
           <div className="row-actions">
             <button className="tiny-button" disabled={i === 0} onClick={() => moveLine(i, -1)} title="Move this line (text and clip) one place earlier" aria-label="Move this line earlier">↑ Earlier</button>
             <button className="tiny-button" disabled={i === c.lines.length - 1} onClick={() => moveLine(i, 1)} title="Move this line (text and clip) one place later" aria-label="Move this line later">↓ Later</button>
             <button className="tiny-button" title="Insert a new, empty narration line after this one (all later lines move down one number)" onClick={() => addLineBelow(i)}>+ New line below</button>
+            <button className="tiny-button" title="Split this line in two where the text cursor is (or after its first sentence). The first part keeps the clip; the rest becomes a new line below" onClick={() => splitLine(i)}>✂ Split line</button>
             <button className="tiny-button danger-text" onClick={() => removeLine(l)}>Remove</button>
           </div>
         </div>
@@ -1127,9 +1300,8 @@ export function ProductionStudio() {
   function renderScenePicker(c: StoryCut) {
     const line = c.lines.find(l => l.id === pickLineId);
     if (!line) return null;
-    const close = () => { setPickLineId(null); setPickVideoId(null); setPickDelete(null); };
+    const close = () => { setPickLineId(null); setPickVideoId(null); setPickDelete(null); setPickDropScenes(null); setPickSearch(""); };
     const usedElsewhere = new Set(c.lines.filter(l => l.id !== line.id && l.sceneId).map(l => l.sceneId));
-    const sceneNo = new Map(c.segments.map((s, i) => [s.id, i + 1]));
     const videos: { assetId: ID; scenes: StoryCutSegment[] }[] = [];
     for (const s of c.segments) {
       const v = videos.find(x => x.assetId === s.assetId);
@@ -1156,6 +1328,43 @@ export function ProductionStudio() {
       setPickDelete(null);
       notify(`Deleted ${ids.length} clip${ids.length === 1 ? "" : "s"}.`);
     };
+    const sceneOnLine = new Map<ID, number>();
+    c.lines.forEach((l, i) => { if (l.sceneId && !sceneOnLine.has(l.sceneId)) sceneOnLine.set(l.sceneId, i + 1); });
+    const dropTickedScenes = () => {
+      const ids = [...(pickDropScenes ?? [])].filter(id => !sceneOnLine.has(id));
+      if (!ids.length || !video) return;
+      const left = video.scenes.filter(s => !ids.includes(s.id)).length;
+      if (!confirm(`Remove ${ids.length} scene${ids.length === 1 ? "" : "s"} from this ${noun}?\n\nThey disappear from the picker and from every line's earlier clips.${left ? "" : " That is every scene of this video: a downloaded stock clip or AI picture also leaves Assets; your own videos stay in Assets."}`)) return;
+      editCut(x => {
+        x.segments = x.segments.filter(s => !ids.includes(s.id));
+        for (const l of x.lines) l.options = l.options.filter(o => !ids.includes(o));
+        if (!left) x.sources = x.sources.filter(s => s.assetId !== video.assetId);
+      }, `Removed ${ids.length} scenes from a ${noun}`);
+      if (!left) { ws.mutate(d => dropUnusedStock(d, [video.assetId])); setPickVideoId(null); }
+      setPickDropScenes(null);
+      notify(`Removed ${ids.length} scene${ids.length === 1 ? "" : "s"}.`);
+    };
+    /** Scene detection on this one video; new scenes are added after the ones it already has (those stay, lines use them). */
+    const findAllScenes = async () => {
+      if (!video) return;
+      setBusy(`scenes:${video.assetId}`);
+      try {
+        await ws.saveNow();
+        const found = await aiApi.videoScenes(project.id, c.id, video.assetId, sensitivity);
+        // A found scene that mostly overlaps one we have is the same moment: keep ours. A clip spanning the whole
+        // video (an own clip added as one piece) isn't a scene, so it never hides the scenes inside it.
+        const whole = Math.max(0, ...found.map(f => f.end));
+        const have = video.scenes.filter(h => !(h.start <= 0.5 && h.end >= whole - 1 && found.length > 1));
+        const fresh = found.filter(f => !have.some(h => Math.min(h.end, f.end) - Math.max(h.start, f.start) > 0.6 * Math.min(h.end - h.start, f.end - f.start)));
+        if (fresh.length) editCut(x => { x.segments.push(...fresh); }, `Found ${fresh.length} scenes in a video`);
+        notify(fresh.length ? `Found ${found.length} scenes; added ${fresh.length} new.` : `Found ${found.length} scenes; you already had them all.`);
+      } catch (e) {
+        notify(e instanceof Error ? e.message : String(e));
+      } finally {
+        setBusy("");
+      }
+    };
+    const videoAsset = video ? assetById(project, video.assetId) : undefined;
     const choose = (s: StoryCutSegment) => {
       editLine(line.id, x => {
         if (x.sceneId === s.id) return;
@@ -1163,6 +1372,26 @@ export function ProductionStudio() {
         x.sceneId = s.id; x.offset = 0; x.fit = "";
       }, "Changed a line's scene");
       close();
+    };
+    const catOf = (assetId: ID) => { const a = assetById(project, assetId); return a ? pickCategory(a) : "other"; };
+    const q = pickSearch.trim().toLowerCase();
+    const shown = videos.filter(v => { const a = assetById(project, v.assetId); return !q || `${a?.name ?? ""} ${a?.tags.join(" ") ?? ""}`.toLowerCase().includes(q); });
+    const catCounts = new Map<string, number>();
+    for (const v of shown) catCounts.set(catOf(v.assetId), (catCounts.get(catOf(v.assetId)) ?? 0) + 1);
+    const renderVideoCard = (v: { assetId: ID; scenes: StoryCutSegment[] }) => {
+              const used = v.scenes.filter(s => usedElsewhere.has(s.id)).length;
+              const line = onLine.get(v.assetId);
+              const ticked = !!pickDelete?.has(v.assetId);
+              return (
+                <button key={v.assetId} type="button" disabled={!!pickDelete && !!line} title={pickDelete && line ? `On line ${line}: change that line's clip first` : undefined}
+                  className={`scene-pick${pickDelete ? ticked ? " selected" : "" : v.assetId === currentVideo ? " selected" : ""}`}
+                  onClick={() => pickDelete ? setPickDelete(d => { const n = new Set(d); if (n.has(v.assetId)) n.delete(v.assetId); else n.add(v.assetId); return n; }) : setPickVideoId(v.assetId)}>
+                  {pickDelete && <span className="asset-check" aria-hidden="true">{ticked ? "✓" : ""}</span>}
+                  {renderThumb(v.scenes[0])}
+                  <small><b title={name(v.assetId)}>{name(v.assetId)}</b></small>
+                  <small className="muted">{v.scenes.length} scene{v.scenes.length === 1 ? "" : "s"}{line ? ` · on line ${line}` : used ? ` · ${used} used` : ""}{v.assetId === currentVideo ? " · this line's video" : ""}</small>
+                </button>
+              );
     };
     return (
       <Modal title={video ? `Choose a scene · ${name(video.assetId)}` : "Choose a video for this line"} onClose={close} wide>
@@ -1178,34 +1407,56 @@ export function ProductionStudio() {
                 </>
               : <button type="button" className="tiny-button" onClick={() => setPickDelete(new Set())}>Select clips to delete</button>}
           </div>
-          <div className="scene-picker">
-            {videos.map(v => {
-              const used = v.scenes.filter(s => usedElsewhere.has(s.id)).length;
-              const line = onLine.get(v.assetId);
-              const ticked = !!pickDelete?.has(v.assetId);
-              return (
-                <button key={v.assetId} type="button" disabled={!!pickDelete && !!line} title={pickDelete && line ? `On line ${line}: change that line's clip first` : undefined}
-                  className={`scene-pick${pickDelete ? ticked ? " selected" : "" : v.assetId === currentVideo ? " selected" : ""}`}
-                  onClick={() => pickDelete ? setPickDelete(d => { const n = new Set(d); if (n.has(v.assetId)) n.delete(v.assetId); else n.add(v.assetId); return n; }) : setPickVideoId(v.assetId)}>
-                  {pickDelete && <span className="asset-check" aria-hidden="true">{ticked ? "✓" : ""}</span>}
-                  {renderThumb(v.scenes[0])}
-                  <small><b title={name(v.assetId)}>{name(v.assetId)}</b></small>
-                  <small className="muted">{v.scenes.length} scene{v.scenes.length === 1 ? "" : "s"}{line ? ` · on line ${line}` : used ? ` · ${used} used` : ""}{v.assetId === currentVideo ? " · this line's video" : ""}</small>
-                </button>
-              );
-            })}
+          {videos.length > 8 && <input className="field picker-search" type="search" placeholder="Search videos and pictures by name or tag…" value={pickSearch} onChange={e => setPickSearch(e.target.value)} />}
+          <div className="chip-select picker-categories" role="radiogroup" aria-label="Category">
+            <button type="button" className={`chip${pickCat === "all" ? " on" : ""}`} aria-pressed={pickCat === "all"} onClick={() => setPickCat("all")}>All {shown.length}</button>
+            {PICK_CATEGORIES.filter(k => catCounts.get(k.key)).map(k => (
+              <button key={k.key} type="button" className={`chip${pickCat === k.key ? " on" : ""}`} aria-pressed={pickCat === k.key} onClick={() => setPickCat(k.key)}>{k.label} {catCounts.get(k.key)}</button>
+            ))}
           </div>
+          {!shown.length && <EmptyState>Nothing matches that search.</EmptyState>}
+          {pickCat === "all"
+            ? <div className="picker-sections">
+                {PICK_CATEGORIES.filter(k => catCounts.get(k.key)).map(k => (
+                  <section key={k.key}>
+                    <h4 className="picker-section-title">{k.label} <small className="muted">{catCounts.get(k.key)}</small></h4>
+                    <div className="scene-picker">{shown.filter(v => catOf(v.assetId) === k.key).map(renderVideoCard)}</div>
+                  </section>
+                ))}
+              </div>
+            : <div className="scene-picker">{shown.filter(v => catOf(v.assetId) === pickCat).map(renderVideoCard)}</div>}
         </>) : (
           <>
-            {videos.length > 1 && <div className="button-row"><button type="button" className="tiny-button" onClick={() => setPickVideoId(null)}>← All videos ({videos.length})</button></div>}
+            <div className="button-row picker-select-bar">
+              {videos.length > 1 && <button type="button" className="tiny-button" onClick={() => { setPickVideoId(null); setPickDropScenes(null); }}>← All videos ({videos.length})</button>}
+              {pickDropScenes
+                ? <>
+                    <strong>{pickDropScenes.size} ticked</strong>
+                    <button type="button" className="tiny-button" onClick={() => setPickDropScenes(new Set(video.scenes.map(s => s.id).filter(id => !sceneOnLine.has(id))))}>Tick all not on a line</button>
+                    <button type="button" className="tiny-button" onClick={() => setPickDropScenes(new Set())}>Untick all</button>
+                    <button type="button" className="button secondary danger-text" disabled={!pickDropScenes.size} onClick={dropTickedScenes}>Delete {pickDropScenes.size || ""} ticked</button>
+                    <button type="button" className="tiny-button" onClick={() => setPickDropScenes(null)}>Done</button>
+                  </>
+                : <>
+                    {videoAsset?.kind === "video" && <button type="button" className="tiny-button" disabled={!!busy} title="Find every scene of this video (scene detection on this computer: about 1–2 minutes per minute of video, the first time; then saved)" onClick={() => void findAllScenes()}>{busy === `scenes:${video.assetId}` ? "Finding scenes…" : "Find all scenes"}</button>}
+                    <button type="button" className="tiny-button danger-text" title="Tick the scenes you don't need and delete them from this production (the video file stays in Assets)" onClick={() => setPickDropScenes(new Set())}>Delete scenes…</button>
+                  </>}
+            </div>
             <div className="scene-picker">
-              {video.scenes.map(s => (
-                <button key={s.id} type="button" className={`scene-pick${s.id === line.sceneId ? " selected" : ""}`} onClick={() => choose(s)}>
-                  {renderThumb(s)}
-                  <small><b>Scene {sceneNo.get(s.id)}</b> · {segmentLength(s).toFixed(1)} s{usedElsewhere.has(s.id) ? " · used" : ""}</small>
-                  <small className="muted">{s.description || "No description"}</small>
-                </button>
-              ))}
+              {[...video.scenes].sort((a, b) => a.start - b.start).map(s => {
+                const on = sceneOnLine.get(s.id);
+                const ticked = !!pickDropScenes?.has(s.id);
+                return (
+                  <button key={s.id} type="button" disabled={!!pickDropScenes && !!on} title={pickDropScenes && on ? `On line ${on}: change that line's clip first` : undefined}
+                    className={`scene-pick${pickDropScenes ? ticked ? " selected" : "" : s.id === line.sceneId ? " selected" : ""}`}
+                    onClick={() => pickDropScenes ? setPickDropScenes(d => { const n = new Set(d); if (n.has(s.id)) n.delete(s.id); else n.add(s.id); return n; }) : choose(s)}>
+                    {pickDropScenes && <span className="asset-check" aria-hidden="true">{ticked ? "✓" : ""}</span>}
+                    {renderThumb(s)}
+                    <small><b>{formatTime(s.start)}</b> · {segmentLength(s).toFixed(1)} s{on ? ` · on line ${on}` : usedElsewhere.has(s.id) ? " · used" : ""}</small>
+                    <small className="muted">{s.description || "No description"}</small>
+                  </button>
+                );
+              })}
             </div>
           </>
         )}
@@ -1492,7 +1743,7 @@ export function ProductionStudio() {
         <h3>Your own voiceover</h3>
         {!vo ? (
           <>
-            <p className="muted small">Recorded the narration yourself? Upload it as one file (MP3, WAV, M4A… or a video&apos;s sound, up to 200 MB). Read the script in order with a short pause (about half a second) between lines: Wonderboy finds the pauses, matches them to your lines and uses your recording instead of the generated voice. Each clip then follows your timing.</p>
+            <p className="muted small">Recorded the narration yourself? Upload it as one file (MP3, WAV, M4A… or a video&apos;s sound, up to 200 MB). Read the script in order: Wonderboy listens to your recording on this computer (free, a few minutes the first time), finds where each line&apos;s words are and uses your recording instead of the generated voice. A short pause between lines gives the cleanest cuts. Each clip then follows your timing.</p>
             <div className="button-row">{upload}</div>
           </>
         ) : (
@@ -1503,7 +1754,7 @@ export function ProductionStudio() {
             <div className="button-row">
               <button className="button secondary" disabled={!!busy || !spoken.length} onClick={() => {
                 if (!matched.length || confirm("Match the voiceover to the lines again? Cuts you moved by hand are replaced.")) void matchVoiceover(vo.id);
-              }}>{busy === "voiceover" ? "Matching…" : "Match to lines"}</button>
+              }}>{busy === "voiceover" ? "Listening and matching… (a few minutes the first time)" : "Match to lines"}</button>
               {upload}
               <button className="tiny-button" onClick={() => {
                 if (confirm("Stop using your recording and generate the voice instead? The file stays in Assets.")) editCut(c => { delete c.voiceoverId; for (const l of c.lines) delete l.voiceRange; }, "Switched back to the generated voice");
@@ -1567,14 +1818,14 @@ export function ProductionStudio() {
 
   const renderStockSearch = () => (
     <>
-      <p className="muted small">Each line gets the clip that fits its meaning best from {tools?.stock ?? "Pixabay"} (free for monetized videos). Lines with nothing good can get an AI picture below.</p>
+      <p className="muted small">Find clips gives each line a clip from {tools?.stock ?? "Pixabay"} (free for monetized videos) and adds your own files in Assets that match it as alternatives. “Check clips” then looks at all of them and keeps the best, preferring your own file when it fits as well. Lines with nothing good can get an AI picture below.</p>
       {tools && !tools.stock && <p className="warn-text">Needs a free Pixabay API key: sign up at pixabay.com, copy your key from pixabay.com/api/docs, add <code>PIXABAY_API_KEY=…</code> to .env.local, then close the Wonderboy window and start it again.</p>}
       {!ai.providers?.activeLlm && ai.providers && <p className="muted small">No AI key set: lines and searches come straight from your bracket notes. With GEMINI_API_KEY the AI splits the script and writes better searches.</p>}
       <div className="find-clips">
         <button className="button primary big" disabled={!cut.script.trim() || !!busy || running.has("stock") || (cut.onlineSource !== "youtube" && !!tools && !tools.stock)} onClick={findStock}>
           {running.has("stock") ? "Finding clips…" : cut.lines.length ? "Find clips again" : "Find clips for my script"}
         </button>
-        {cut.lines.length > 0 && !running.has("stock") && <small className="warn-text">⚠ Find clips again starts over: every line gets a new clip, and the clips you picked, uploaded or drew for single lines are removed from this video (the files stay in the project). To fix only some lines, open them in the storyboard instead.</small>}
+        {cut.lines.length > 0 && !running.has("stock") && <small className="muted">If the script is unchanged, Find clips again keeps every line and its clip, fills in lines that have none, and adds your matching files from Assets as alternatives for “Check clips”. If you changed the script, it is split again and every line gets a new clip. To fix only some lines, open them in the storyboard instead.</small>}
         {renderLive(stockJob)}
         {!running.has("stock") && <small className="muted">Clips are 5–30 MB each. A 2–3 minute script takes a few minutes.</small>}
       </div>
@@ -1809,7 +2060,7 @@ export function ProductionStudio() {
         <button type="button" className={`chip${scriptMode ? " on" : ""}`} aria-pressed={scriptMode} onClick={() => editCut(c => { c.mode = "script"; }, "Switched a production to my own footage")}>My own footage (uploaded)</button>
       </div>
       <small className="muted">{stockMode
-        ? "Every line gets a free stock clip that is safe for monetized videos. Lines with no good clip can get an AI picture."
+        ? "Each line gets a free stock clip (safe for monetized videos), and your own videos and pictures in Assets that match it; “Check clips” keeps the best, yours first when it fits as well. Lines with no good clip can get an AI picture."
         : "The AI picks a scene for every line from videos you upload or add from Footage. Lines with a weak scene can get a free stock clip or an AI picture."}</small>
       {cut.lines.length > 0
         ? <details className="setup-fold">
@@ -1867,7 +2118,7 @@ export function ProductionStudio() {
       {lineMode && <p className="muted small">The AI editor follows your edit direction from <button className="text-button" onClick={() => goStep("plan")}>Plan</button> and the audio from <button className="text-button" onClick={() => goStep("sound")}>Sound</button>, reviews each line&apos;s clip, then builds an editable Kdenlive project (it opens by itself when ready).</p>}
       <div className={`button-row${lineMode ? " story-kdenlive-actions" : ""}`}>
         {lineMode && <button className="button primary" disabled={!!busy || running.has("kdenlive") || running.has("check") || running.has("auto") || !renderable || tools?.ok === false || (kdenliveMusicChoice === "selected" && !availableMusicCandidateIds.length)}
-          onClick={() => void start("kdenlive", { skipVoice: skipKdenliveVoice, aiEdit: true, analyzeAudio: kdenliveAnalyzeAudio, editPrompt: cut.editPrompt, musicChoice: kdenliveMusicChoice, musicCandidates: availableMusicCandidateIds, recheckClips: kdenliveRecheckClips })}>
+          onClick={() => void start("kdenlive", { skipVoice: skipKdenliveVoice, aiEdit: true, analyzeAudio: kdenliveAnalyzeAudio, editPrompt: cut.editPrompt, musicChoice: kdenliveMusicChoice, musicCandidates: availableMusicCandidateIds, recheckClips: kdenliveRecheckClips && !kdenliveKeepClips, keepClips: kdenliveKeepClips, replan: kdenliveReplan })}>
           {running.has("kdenlive") ? "AI editing…" : "AI edit & open in Kdenlive"}
         </button>}
         <button className={`button ${lineMode ? "secondary" : "primary"}`} disabled={!!busy || running.has("render") || !renderable || tools?.ok === false} onClick={() => void start("render")}>
@@ -1891,14 +2142,24 @@ export function ProductionStudio() {
         <input type="checkbox" checked={skipKdenliveVoice} onChange={e => setSkipKdenliveVoice(e.target.checked)} />
         <span>Kdenlive without narration <small className="muted">(clips only; timing is estimated from the script)</small></span>
       </label>
+      <label className="check inline">
+        <input type="checkbox" checked={kdenliveReplan} onChange={e => setKdenliveReplan(e.target.checked)} />
+        <span>Plan again with AI <small className="muted">(otherwise, if the edit direction hasn&apos;t changed, the last plan is reused: no AI call, no quota)</small></span>
+      </label>
       {lineMode && <>
+        <label className="check inline">
+          <input type="checkbox" checked={kdenliveKeepClips} onChange={e => setKdenliveKeepClips(e.target.checked)} />
+          <span>Keep my clip choices <small className="muted">(no AI clip review: the AI edit only adds sound, music, transitions and motion)</small></span>
+        </label>
+        {!kdenliveKeepClips && <>
         <label className="check inline">
           <input type="checkbox" checked={kdenliveRecheckClips} onChange={e => setKdenliveRecheckClips(e.target.checked)} />
           <span>Review all clips again</span>
         </label>
         <small className="muted">{kdenliveRecheckClips
           ? "The AI looks at the frames of every line's clip options again, using your edit direction (slow: a few minutes per 10 lines)."
-          : "Clips already checked are kept; the AI only reviews new lines and lines whose clip or text you changed."}</small>
+          : "Clips already checked are kept; the AI only reviews new lines and lines whose clip or text you changed (it may swap them for a better option)."}</small>
+        </>}
       </>}
       {outputs.length > 0 && <>
         <span className="field-label">LATEST RENDER</span>

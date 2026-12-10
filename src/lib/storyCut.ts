@@ -87,6 +87,8 @@ export interface KdenliveEditPlan {
     lineId: ID;
     phrase: string;
     volumeDb: number;
+    /** Seconds the sound plays (default: until its line ends). */
+    durationSec?: number;
   }[];
   textCues: {
     lineId: ID;
@@ -100,8 +102,8 @@ export interface KdenliveEditPlan {
   /** "auto": every clip gets a slow camera move (varied: zooms and pans); "none": still frames unless a shot asks. Absent in plans made before motion existed. */
   motion?: "auto" | "none";
   motionStrength?: MotionStrength;
-  /** Per-line overrides: the transition into the line's clip and its camera move. */
-  shots?: { lineId: ID; transitionIn?: TransitionStyle; move?: CameraMove }[];
+  /** Per-line overrides: the transition into the line's clip, its camera move and that move's strength. */
+  shots?: { lineId: ID; transitionIn?: TransitionStyle; move?: CameraMove; strength?: MotionStrength }[];
 }
 
 /** Transitions the Kdenlive export can build. Wipes use Kdenlive's luma patterns (dissolve if they aren't installed). */
@@ -166,6 +168,14 @@ export interface StoryJob {
   blueprintDraft?: KdenliveBlueprintDraft;
   /** kdenlive AI edit: review every line's clip again instead of keeping lines already checked. */
   recheckClips?: boolean;
+  /** AI edit: keep every line's clip as chosen (no AI clip review); the AI plans only sound, music and the look. */
+  keepClips?: boolean;
+  /** AI edit: a plan written outside the app (same JSON as the AI's answer), used instead of asking the text AI. */
+  readyPlan?: Record<string, unknown>;
+  /** When the plan was reused from an earlier AI edit (its finish time). */
+  reusedPlanFrom?: string;
+  /** stock: the saved `lines` hold the whole script (finished lines + the rest unchanged), so a stopped run can be imported. */
+  linesComplete?: boolean;
   /** check: ids of the lines this check (and the interrupted checks it resumed) rated, so Resume skips only those. */
   checkedIds?: ID[];
   /** check: true = every line; false = only lines without a rating (absent on older jobs, which checked every line). */

@@ -19,6 +19,8 @@ const CANDIDATES = 3; // videos looked at per line
 const TILES = 12; // storyboard thumbnails per video sent to the AI
 const MIN_VIDEO = 5, MAX_VIDEO = 40 * 60; // seconds
 const LEAD = 1; // seconds before the chosen moment
+/** Extra seconds downloaded before and after each clip, so it can be extended in the edit. */
+const HANDLE = 5;
 
 const QUERY_SYSTEM = `You find short clips on YouTube for lines of a narrated YouTube video whose own footage doesn't show them.
 You get the whole script (for its topic and tone) and the numbered lines that need a clip.
@@ -141,7 +143,7 @@ export async function youtubeClipsForLines(projectId: string, cut: StoryCut, lin
         if (!infos.length) { missing.push(`${i + 1}`); continue; }
         const need = Math.max(3, secondsFor(line.text, cut.voice.speed));
         const answer = await chat({
-          system: PICK_SYSTEM, json: true, maxTokens: 512, onRetry: progress, signal, judge: true,
+          system: PICK_SYSTEM, json: true, maxTokens: 4096, onRetry: progress, signal, judge: true,
           messages: [{ role: "user", content: `LINE (the narrator needs ${need.toFixed(1)} s): "${line.text.trim()}"\n\nThe images below are in order.\n${text.join("\n")}`, images }],
         });
         const a = parseJsonObject(answer.text);
@@ -151,26 +153,30 @@ export async function youtubeClipsForLines(projectId: string, cut: StoryCut, lin
         const at = Math.max(0, Math.min(Number(a.time) || 0, Math.max(0, info.duration - need)));
 
         // 4. Download only that piece.
-        progress(`${tag}: downloading ${Math.ceil(need + 3)} s of “${info.title.slice(0, 50)}”…`);
-        const from = Math.max(0, at - LEAD);
-        const file = await downloadSection(info.url, from, Math.min(info.duration || from + need + 3, from + need + 3), 1080, work, signal);
+        // With HANDLE seconds before and after the moment, so the edit (e.g. in Kdenlive) can extend the clip.
+        progress(`${tag}: downloading ${Math.ceil(need + 3 + LEAD + 2 * HANDLE)} s of “${info.title.slice(0, 50)}”…`);
+        const from = Math.max(0, at - LEAD - HANDLE);
+        const file = await downloadSection(info.url, from, Math.min(info.duration || at + need + 3 + HANDLE, at + need + 3 + HANDLE), 1080, work, signal);
         const p = await probe(file, signal);
+        // The scene itself: from LEAD before the moment to 3 s after the voice (inside the downloaded piece).
+        const sceneStart = Math.max(0, at - LEAD - from);
+        const sceneEnd = Math.max(sceneStart + 1, Math.min(p.duration, at + need + 3 - from));
         const licence = /creative commons/i.test(info.license) ? "cc" : "copyrighted";
         const thumb = `yt-${randomUUID()}.jpg`;
-        await extractFrame(file, Math.min(LEAD, p.duration / 2), path.join(framesDir, thumb), signal).catch(() => {});
+        await extractFrame(file, Math.min(sceneStart + LEAD, p.duration / 2), path.join(framesDir, thumb), signal).catch(() => {});
         const asset = await saveGeneratedFileFromPath(projectId, file, "video/mp4", `YouTube ${info.id} at ${Math.round(at)}s - ${info.title.slice(0, 50)}`.replace(/[\\/:*?"<>|]/g, "-"));
         asset.tags = ["online-clip", "youtube", licence];
         asset.notes = `${Math.round(p.duration)} s from “${info.title}” by ${info.author || "unknown"} (${info.url}&t=${Math.round(from)}s), search “${query}”. `
           + (licence === "cc" ? `Licence: ${info.license}: credit the creator in your description.` : "Standard YouTube licence: the owner keeps all rights. Using it can bring a Content ID claim or a reused-content review.");
         const segment: StoryCutSegment = {
-          id: randomUUID(), assetId: asset.id, start: 0, end: Math.max(1, p.duration),
+          id: randomUUID(), assetId: asset.id, start: sceneStart, end: sceneEnd,
           frames: [thumb], description: `YouTube: ${typeof a.shows === "string" ? a.shows.slice(0, 200) : query} (“${info.title.slice(0, 80)}”, ${info.author})`, narration: "", skip: false,
         };
         usedVideos.add(`yt:${info.id}`);
         result.assets.push(asset);
         result.segments.push(segment);
         const updated: StoryCutLine = {
-          ...line, sceneId: segment.id, offset: Math.min(LEAD, Math.max(0, p.duration - need)), fit: "", query,
+          ...line, sceneId: segment.id, offset: Math.min(LEAD, Math.max(0, sceneEnd - sceneStart - need)), fit: "", query,
           options: [segment.id, ...(line.sceneId ? [line.sceneId] : []), ...line.options.filter(o => o !== line.sceneId)].slice(0, 5),
         };
         delete updated.fitNote;

@@ -294,7 +294,9 @@ export interface PlannedLine { text: string; query: string; kind: "video" | "pho
 const PLAN_SYSTEM = `You prepare a narrated YouTube script for free stock footage.
 The script may contain production notes in [brackets] or (parentheses): timestamps, section titles, and the clips/images/scenes the creator wants.
 1. Extract only the words the narrator speaks, in order. Split them into lines of one or two sentences, at most MAX_WORDS words each. Keep the wording exactly. Never put notes, timestamps or section titles into the narration.
-2. For each line write "query": 2–5 plain English words to search a stock-footage site, describing what is literally visible (e.g. "man spills coffee on shirt"). Use the creator's notes for that part of the script as the main guide.
+2. For each line write "query": 2–5 plain English words to search a stock-footage site, describing the real moment the line is ABOUT, as a camera would film it: who, doing what, where (e.g. "man spills coffee on shirt"). Use the creator's notes for that part of the script as the main guide.
+   Search for what the line means, never for its words: "Your brain does all the work for free" → "man lying awake overthinking", not "brain" or "work"; "Call a meeting" said by the brain about a tiny trip → "office meeting room group"; "It plays it again, in 4K" → "man awake in dark bedroom". Read idioms and jokes by their meaning. Abstract lines (thoughts, the brain, feelings) become the person's visible situation or reaction.
+   Lines addressed to "you" show the same kind of person each time (an ordinary young adult), so the video reads as one person's day.
    Stock sites have no movies, TV shows, cartoons, brands or celebrities: turn any such reference into a generic visual ("Mr. Bean dropping his food" → "man drops food on floor").
 3. "type": "photo" only when the notes ask for an image, photo or still; otherwise "video".
 4. Vary the queries so neighbouring lines don't show the same thing.
@@ -381,7 +383,7 @@ async function planLines(script: string, maxWords: number, progress: (m: string)
 
 /* ------------------------------------------------------------- the job */
 
-export interface StockResult { lines: StoryCutLine[]; segments: StoryCutSegment[]; assets: Asset[]; notes: string }
+export interface StockResult { lines: StoryCutLine[]; segments: StoryCutSegment[]; assets: Asset[]; notes: string; /** every line of the script is in `lines` (safe to import a stopped run) */ complete?: boolean }
 
 /**
  * Plans lines from the script, searches each, downloads the top pick.
@@ -396,48 +398,146 @@ export async function planScriptLines(cut: StoryCut, progress: (m: string) => vo
   return plan;
 }
 
+/** Network drops (Wi-Fi, sleep, a slow server) are retried after 5, 15 and 45 s; other errors are not. */
+async function retryNetwork<T>(what: () => Promise<T>, progress: (m: string) => void, signal?: AbortSignal): Promise<T> {
+  for (let attempt = 0; ; attempt++) {
+    try {
+      return await what();
+    } catch (e) {
+      if (signal?.aborted) throw e;
+      const msg = e instanceof Error ? e.message : String(e);
+      const network = /could not reach|fetch failed|network|socket|econnreset|etimedout|enotfound|eai_again|timed? ?out|aborted/i.test(msg);
+      if (!network || attempt >= 3) throw e;
+      const wait = [5, 15, 45][attempt];
+      progress(`The connection dropped (${msg.slice(0, 80)}); trying again in ${wait} s…`);
+      await new Promise<void>((resolve, reject) => {
+        const t = setTimeout(resolve, wait * 1000);
+        signal?.addEventListener("abort", () => { clearTimeout(t); reject(new ProviderError("Cancelled.", 499)); }, { once: true });
+      });
+    }
+  }
+}
+
+/** True when the cut's lines are still this script's narration (same words, nearly all of it), so the split can stay. */
+function linesFitScript(cut: StoryCut): boolean {
+  if (!cut.lines.length) return false;
+  const norm = (t: string) => t.toLowerCase().replace(/[^\p{L}\p{N}]+/gu, " ").trim();
+  const script = ` ${norm(cut.script)} `;
+  if (!cut.lines.every(l => l.text.trim() && script.includes(` ${norm(l.text)} `))) return false;
+  const narration = cut.script.replace(/\[[^\]]*\]|\([^)]*\)/g, " ").replace(/^\s*title\s*:.*$/gim, "");
+  return countWords(cut.lines.map(l => l.text).join(" ")) >= 0.85 * countWords(narration);
+}
+
+/**
+ * "Find clips for my script" (stock mode), without any AI call after the split:
+ * - the lines stay as they are when the script hasn't changed (ids, searches, voice ranges, planned shots kept);
+ *   otherwise the script is split again (one AI call, or the bracket notes);
+ * - a line keeps its clip; a line whose clip file is gone gets its earlier pick downloaded again; others get the
+ *   first stock result for their search;
+ * - up to 2 of the project's own files whose descriptions match the line's scene are added as alternatives.
+ * "Check clips" then looks at the frames and picks between the stock clip and those files (6 lines per AI call).
+ * `save` is called after every line so partial results survive a failure (e.g. the hourly limit).
+ */
 export async function runStockSearch(projectId: string, cut: StoryCut, progress: (m: string) => void, save: (r: StockResult) => Promise<void>, signal?: AbortSignal): Promise<StockResult> {
   requireProvider();
-  const plan = await planScriptLines(cut, progress, signal);
+  const keep = linesFitScript(cut);
+  const plan = keep
+    ? { lines: cut.lines.map(l => ({ text: l.text, query: l.query || keywords(l.shot || l.text), kind: "video" as const })), by: "your current lines (the script is unchanged)" }
+    : await planScriptLines(cut, progress, signal);
 
-  // Keep clips already chosen for identical lines from an earlier run (no re-download).
-  const previous = new Map(cut.lines.filter(l => l.sceneId).map(l => [`${l.text}|${l.query}`, l]));
-  const keptSegments = new Map(cut.segments.map(s => [s.id, s]));
-  const used = new Set<string>();
+  const project = await readProject(projectId).catch(() => null);
+  const segById = new Map(cut.segments.map(s => [s.id, s]));
+  const assetIds = new Set(project?.assets.map(a => a.id) ?? []);
   const result: StockResult = { lines: [], segments: [], assets: [], notes: "" };
-  let missing = 0;
+  const used = new Set<string>(); // stock clips on a line, so neighbours don't repeat one
+  const onLines = new Set<string>(); // files chosen for a line (never offered to another as an alternative)
+  const ownSegment = new Map<string, StoryCutSegment>(); // one segment per own file, shared by every line offering it
+  const addSegment = (sg: StoryCutSegment) => { if (!result.segments.some(x => x.id === sg.id)) result.segments.push(sg); };
+  let missing = 0, kept = 0, refetched = 0, withOwn = 0;
+  // With the lines kept, every save holds the whole script: the finished lines plus the rest as they were. A run
+  // that stops part-way (network, limit, cancel) is then imported, and the next run continues after the done lines.
+  const snapshot = (): StockResult => {
+    if (!keep) return result;
+    const rest = cut.lines.slice(result.lines.length);
+    const segments = [...result.segments];
+    for (const l of rest) for (const id of [l.sceneId, ...l.options]) {
+      const sg = id ? segById.get(id) : undefined;
+      if (sg && assetIds.has(sg.assetId) && !segments.some(x => x.id === sg.id)) segments.push(sg);
+    }
+    return { ...result, lines: [...result.lines, ...rest], segments, complete: true };
+  };
+
+  // Chosen clips first, so a file on one line is never offered to another.
+  const previous = plan.lines.map((p, i) => {
+    const old = keep ? cut.lines[i] : undefined;
+    const seg = old?.sceneId ? segById.get(old.sceneId) : undefined;
+    const alive = !!seg && assetIds.has(seg.assetId);
+    if (alive) onLines.add(seg!.assetId);
+    return { old, seg: alive ? seg : undefined };
+  });
 
   for (const [i, p] of plan.lines.entries()) {
     throwIfAborted(signal);
-    const old = previous.get(`${p.text}|${p.query}`);
-    const oldSeg = old?.sceneId ? keptSegments.get(old.sceneId) : undefined;
-    if (old && oldSeg) {
-      result.lines.push({ ...old, id: randomUUID() });
-      result.segments.push(oldSeg);
-      for (const o of old.stock) used.add(o.id);
-      continue;
-    }
-    progress(`Line ${i + 1} of ${plan.lines.length}: searching “${p.query}”…`);
-    const seconds = countWords(p.text) / (2.4 * cut.voice.speed) + 0.5;
-    const options = await searchStock(projectId, p.query, p.kind, seconds, used, signal);
-    const line: StoryCutLine = { id: randomUUID(), text: p.text, sceneId: null, options: [], offset: 0, fit: "", query: p.query, stock: options };
-    if (options[0]) {
-      used.add(options[0].id);
-      progress(`Line ${i + 1} of ${plan.lines.length}: downloading the clip…`);
-      const { asset, segment } = await fetchStock(projectId, options[0], signal);
-      result.assets.push(asset);
-      result.segments.push(segment);
-      line.sceneId = segment.id;
+    const { old, seg } = previous[i];
+    const line: StoryCutLine = old
+      ? { ...old, options: [], stock: [...old.stock] }
+      : { id: randomUUID(), text: p.text, sceneId: null, options: [], offset: 0, fit: "", query: p.query, stock: [] };
+    const tag = `Line ${i + 1} of ${plan.lines.length}`;
+    if (seg) {
+      line.sceneId = seg.id;
+      addSegment(seg);
+      kept++;
     } else {
-      missing++;
+      // The clip picked earlier (its file was removed), else the first result of a new search.
+      let options = line.stock;
+      if (!options.length || !old) {
+        progress(`${tag}: searching “${p.query}”…`);
+        options = await retryNetwork(() => searchStock(projectId, p.query, p.kind, secondsFor(p.text, cut.voice.speed), used, signal), progress, signal);
+        line.stock = options;
+      } else refetched++;
+      const chosen = options.find(o => !used.has(o.id)) ?? options[0];
+      if (chosen) {
+        progress(`${tag}: downloading the clip…`);
+        const { asset, segment } = await retryNetwork(() => fetchStock(projectId, chosen, signal), progress, signal);
+        result.assets.push(asset);
+        addSegment(segment);
+        line.sceneId = segment.id;
+        line.stock = [chosen, ...options.filter(o => o.id !== chosen.id)];
+        onLines.add(asset.id);
+        line.fit = ""; line.offset = 0; delete line.fitNote;
+      } else missing++;
+    }
+    for (const o of line.stock.slice(0, 1)) used.add(o.id);
+
+    // Alternatives from the creator's own files, for "Check clips" to compare with the chosen clip.
+    if (project) {
+      const own = await ownCandidates(projectId, project, cut, `${line.query} ${line.shot ?? ""}`, onLines, signal);
+      const alternatives: string[] = [];
+      for (const o of own.slice(0, 2)) {
+        const sg = o.segment ?? ownSegment.get(o.asset.id) ?? { id: randomUUID(), assetId: o.asset.id, start: 0, end: o.duration, frames: [o.thumb], description: `From your assets: ${o.asset.name}`, narration: "", skip: false };
+        if (!o.segment) ownSegment.set(o.asset.id, sg);
+        addSegment(sg);
+        alternatives.push(sg.id);
+      }
+      const before = old?.options.join(",") ?? "";
+      line.options = alternatives;
+      if (alternatives.length) withOwn++;
+      // New alternatives mean the line needs a new look.
+      if (alternatives.join(",") !== before) { line.fit = ""; delete line.fitNote; }
     }
     result.lines.push(line);
     result.notes = `${result.lines.length} of ${plan.lines.length} lines done.`;
-    await save(result);
+    await save(snapshot());
   }
-  result.notes = `${result.lines.length} lines planned from ${plan.by}; ${result.assets.length} clips downloaded.${missing ? ` ${missing} line${missing > 1 ? "s" : ""} found nothing: search with other words.` : ""} Clips: ${stockProviderName()} (free licence; credits below).`;
+  const parts = [
+    `${plan.lines.length} lines from ${plan.by}`,
+    kept ? `${kept} kept their clip` : "",
+    result.assets.length ? `${result.assets.length} clip${result.assets.length === 1 ? "" : "s"} downloaded${refetched ? ` (${refetched} earlier pick${refetched === 1 ? "" : "s"} again)` : ""}` : "",
+    withOwn ? `${withOwn} line${withOwn === 1 ? " has" : "s have"} your own files as alternatives: “Check clips” compares them and picks the best` : "no file in your Assets matched a line",
+  ].filter(Boolean);
+  result.notes = `${parts.join("; ")}.${missing ? ` ${missing} line${missing > 1 ? "s" : ""} found nothing: search with other words.` : ""} Clips: ${stockProviderName()} (free licence; credits below).`;
   throwIfAborted(signal);
-  return result;
+  return { ...result, complete: true };
 }
 
 export function secondsFor(text: string, speed: number) {
@@ -469,6 +569,9 @@ Return JSON only: {"lines":[{"line":<number>,"pick":"A"}]}`;
 const MATCH_STOP = new Set(["the", "and", "with", "for", "his", "her", "their", "from", "into", "onto", "that", "this", "while", "who", "shot", "medium", "close", "wide", "camera", "video", "photo", "pixabay", "pexels", "free", "licence", "commercial", "use", "by", "on", "in", "of", "at", "to", "a", "an", "is", "are", "main", "character", "picture", "scene", "line", "image", "jpeg", "mp4", "jpg", "png"]);
 const matchWords = (text: string) => new Set(text.toLowerCase().replace(/[^a-z\s]/g, " ").split(/\s+/).filter(w => w.length > 2 && !MATCH_STOP.has(w)).map(w => w.replace(/(ing|ed|es|s)$/, "")).filter(w => w.length > 2));
 
+/** File names that YouTube downloader sites give (YTDown, SnapYT, y2mate, SaveFrom…): copyrighted for a monetized channel. */
+const YOUTUBE_DOWNLOAD = /youtube|ytdown|snapyt|y2mate|savefrom|ssyoutube|yt1s|ytmp/i;
+
 interface OwnCandidate { asset: Asset; segment: StoryCutSegment | null; thumb: string; duration: number }
 
 /**
@@ -481,12 +584,25 @@ async function ownCandidates(projectId: string, project: Awaited<ReturnType<type
   if (!want.size) return [];
   // Files with scenes in this cut are compared scene by scene (a long video of your own has many moments); others as a whole.
   const usedScenes = new Set(cut.lines.map(l => l.sceneId).filter(Boolean));
+  // What other productions know about a file: its scene descriptions and the searches/shots of the lines that used
+  // it. Stock clips are named "Pixabay video 3188 by …", so without this they could never match anything.
+  const known = new Map<string, string[]>();
+  for (const other of project.storyCuts) {
+    if (other.id === cut.id) continue;
+    const segs = new Map(other.segments.map(s => [s.id, s]));
+    for (const s of other.segments) if (s.description) known.set(s.assetId, [...(known.get(s.assetId) ?? []), s.description]);
+    for (const l of other.lines) {
+      const s = l.sceneId ? segs.get(l.sceneId) : undefined;
+      if (s && (l.fit === "good" || l.fit === "loose" || !l.fit)) known.set(s.assetId, [...(known.get(s.assetId) ?? []), l.query ?? "", l.shot ?? ""]);
+    }
+  }
+  const characterRefs = new Set(project.characters.flatMap(c => c.referenceAssetIds));
   const ranked = project.assets
     // Copyrighted YouTube downloads stay out on a monetized channel (the creator can still pick one by hand).
     .filter(a => (a.kind === "video" || a.kind === "image") && !onLines.has(a.id) && !a.tags.includes("ai-image") && !a.tags.includes("generated")
-      && !a.tags.includes("copyrighted") && !/youtube|^ytdown/i.test(a.name))
+      && !a.tags.includes("copyrighted") && !YOUTUBE_DOWNLOAD.test(a.name) && !characterRefs.has(a.id) && !a.tags.includes("character"))
     .flatMap(a => {
-      const base = `${a.name} ${a.tags.join(" ")} ${a.notes}`;
+      const base = `${a.name} ${a.tags.join(" ")} ${a.notes} ${(known.get(a.id) ?? []).join(" ")}`;
       const scenes = cut.segments.filter(s => s.assetId === a.id && !s.skip && !usedScenes.has(s.id));
       return scenes.length ? scenes.map(segment => ({ a, segment, text: `${base} ${segment.description}` })) : [{ a, segment: null as StoryCutSegment | null, text: base }];
     })
@@ -600,7 +716,7 @@ export async function restockLines(projectId: string, cut: StoryCut, lineIds: st
         for (const t of thumbs) images.push({ mimeType: "image/jpeg", data: (await fs.readFile(path.join(framesDir(projectId), t))).toString("base64") });
         const label = (k: number) => `image ${k + 1} = ${String.fromCharCode(65 + k)}${k < own.length ? " (the creator's own file)" : ""}`;
         const r = await chat({
-          system: RESTOCK_PICK_SYSTEM, json: true, maxTokens: 256, onRetry: progress, signal, judge: true,
+          system: RESTOCK_PICK_SYSTEM, json: true, maxTokens: 4096, onRetry: progress, signal, judge: true,
           messages: [{ role: "user", content: `The images below are in order: ${thumbs.map((_, k) => label(k)).join(", ")}.\nLINE 1: "${line.text.trim()}"${line.shot ? `\nPLANNED SHOT: ${line.shot.trim()}` : ""}`, images }],
         });
         const rows = parseJsonObject(r.text).lines;

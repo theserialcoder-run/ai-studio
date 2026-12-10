@@ -1,11 +1,48 @@
 "use client";
 import { useMemo, useState } from "react";
 import { fileUrl, formatBytes, removeAsset, shotNumber, timeAgo } from "@/lib/projectModel";
-import type { Asset, AssetKind, ID, Project } from "@/lib/types";
+import type { Asset, ID, Project } from "@/lib/types";
 import { Dropdown } from "./Dropdown";
 import { AssetPreview, EmptyState, Modal, UploadButton, assetLabel, useStudio } from "./studio";
 
-const KINDS: (AssetKind | "all")[] = ["all", "image", "video", "audio", "document", "other"];
+/** What a file is for, so the library reads like folders. Decided from its kind, tags and where it is used. */
+const CATEGORIES = [
+  { id: "my-videos", label: "My videos" },
+  { id: "stock", label: "Stock clips" },
+  { id: "online", label: "YouTube & online clips" },
+  { id: "renders", label: "Finished videos" },
+  { id: "characters", label: "Character pictures" },
+  { id: "ai-pictures", label: "AI pictures" },
+  { id: "pictures", label: "Pictures" },
+  { id: "music", label: "Music" },
+  { id: "sfx", label: "Sound effects" },
+  { id: "voice", label: "Voice & narration" },
+  { id: "other", label: "Other files" },
+] as const;
+type Category = typeof CATEGORIES[number]["id"];
+
+function categoryOf(p: Project, a: Asset): Category {
+  const t = new Set(a.tags.map(x => x.toLowerCase()));
+  if (a.kind === "audio") {
+    if (t.has("generated") || t.has("voiceover")) return "voice";
+    if (t.has("music") || t.has("song") || t.has("bgm")) return "music";
+    if (t.has("sfx") || t.has("sound effect") || t.has("effect")) return "sfx";
+    // Untagged: a short file (under ~600 KB, about 25 s of MP3) is an effect; tag it to be sure.
+    return a.size < 600_000 ? "sfx" : "music";
+  }
+  if (a.kind === "video") {
+    if (p.storyCuts.some(c => c.outputAssetIds.includes(a.id)) || t.has("generated")) return "renders";
+    if (t.has("stock")) return "stock";
+    if (t.has("online-clip") || t.has("youtube") || /youtube|ytdown|snapyt|y2mate|savefrom|ssyoutube|yt1s|ytmp/i.test(a.name)) return "online";
+    return "my-videos";
+  }
+  if (a.kind === "image") {
+    if (p.characters.some(c => c.referenceAssetIds.includes(a.id) || c.variations.some(v => v.assetIds.includes(a.id)))) return "characters";
+    if (t.has("ai-image") || t.has("generated")) return "ai-pictures";
+    return t.has("stock") ? "stock" : "pictures";
+  }
+  return "other";
+}
 
 interface Usage { key: string; label: string; unlink: (d: Project) => void }
 
@@ -45,7 +82,7 @@ function linkAsset(d: Project, target: string, assetId: ID) {
 
 export function AssetLibrary() {
   const { ws, project } = useStudio();
-  const [kind, setKind] = useState<AssetKind | "all">("all");
+  const [category, setCategory] = useState<Category | "all">("all");
   const [query, setQuery] = useState("");
   const [unusedOnly, setUnusedOnly] = useState(false);
   const [openId, setOpenId] = useState<ID | null>(null);
@@ -58,9 +95,15 @@ export function AssetLibrary() {
     return m;
   }, [project]);
 
+  const categories = useMemo(() => new Map(project.assets.map(a => [a.id, categoryOf(project, a)])), [project]);
+  const counts = useMemo(() => {
+    const m = new Map<Category, number>();
+    for (const c of categories.values()) m.set(c, (m.get(c) ?? 0) + 1);
+    return m;
+  }, [categories]);
   const q = query.trim().toLowerCase();
   const list = project.assets
-    .filter(a => kind === "all" || a.kind === kind)
+    .filter(a => category === "all" || categories.get(a.id) === category)
     .filter(a => !q || a.name.toLowerCase().includes(q) || a.tags.some(t => t.toLowerCase().includes(q)) || a.notes.toLowerCase().includes(q))
     .filter(a => !unusedOnly || !usageCount.get(a.id))
     .slice()
@@ -80,6 +123,19 @@ export function AssetLibrary() {
     stopSelecting();
   };
 
+  const renderCard = (a: Asset) => (
+    <button key={a.id} className={`asset-card${selecting && selected.has(a.id) ? " selected" : ""}`} aria-pressed={selecting ? selected.has(a.id) : undefined}
+      onClick={() => selecting ? toggle(a.id) : setOpenId(a.id)}>
+      {selecting && <span className="asset-check" aria-hidden="true">{selected.has(a.id) ? "✓" : ""}</span>}
+      <AssetPreview asset={a} />
+      <span className="asset-card-body">
+        <strong title={a.name}>{a.name}</strong>
+        <small>{assetLabel(a)} · {usageCount.get(a.id) ? `used ${usageCount.get(a.id)}×` : "unused"}</small>
+        {a.tags.length > 0 && <span className="chip-row">{a.tags.slice(0, 3).map(t => <span key={t} className="chip static">{t}</span>)}</span>}
+      </span>
+    </button>
+  );
+
   return (
     <div className="content">
       <div className="section-head">
@@ -89,31 +145,32 @@ export function AssetLibrary() {
 
       <div className="panel toolbar">
         <label className="grow">SEARCH<input className="field" value={query} onChange={e => setQuery(e.target.value)} placeholder="Name, tag or note" /></label>
-        <label>TYPE
-          <Dropdown value={kind} onChange={v => setKind(v as AssetKind | "all")}
-            options={KINDS.map(k => ({ value: k, label: k === "all" ? "All types" : k }))} />
-        </label>
         <label className="check inline"><input type="checkbox" checked={unusedOnly} onChange={e => setUnusedOnly(e.target.checked)} /><span>Unused only</span></label>
         <button type="button" className="button secondary" onClick={() => selecting ? stopSelecting() : setSelecting(true)}>{selecting ? "Done" : "Select"}</button>
       </div>
 
+      <div className="chip-select asset-categories" role="radiogroup" aria-label="Show files">
+        <button type="button" className={`chip${category === "all" ? " on" : ""}`} aria-pressed={category === "all"} onClick={() => setCategory("all")}>All {project.assets.length}</button>
+        {CATEGORIES.filter(c => counts.get(c.id)).map(c => (
+          <button key={c.id} type="button" className={`chip${category === c.id ? " on" : ""}`} aria-pressed={category === c.id} onClick={() => setCategory(c.id)}>{c.label} {counts.get(c.id)}</button>
+        ))}
+      </div>
 
       {list.length === 0
         ? <EmptyState>{project.assets.length ? "No files match these filters." : "No files yet. Upload images, videos, audio or documents."}</EmptyState>
-        : <div className="asset-grid">
-            {list.map(a => (
-              <button key={a.id} className={`asset-card${selecting && selected.has(a.id) ? " selected" : ""}`} aria-pressed={selecting ? selected.has(a.id) : undefined}
-                onClick={() => selecting ? toggle(a.id) : setOpenId(a.id)}>
-                {selecting && <span className="asset-check" aria-hidden="true">{selected.has(a.id) ? "✓" : ""}</span>}
-                <AssetPreview asset={a} />
-                <span className="asset-card-body">
-                  <strong title={a.name}>{a.name}</strong>
-                  <small>{assetLabel(a)} · {usageCount.get(a.id) ? `used ${usageCount.get(a.id)}×` : "unused"}</small>
-                  {a.tags.length > 0 && <span className="chip-row">{a.tags.slice(0, 3).map(t => <span key={t} className="chip static">{t}</span>)}</span>}
-                </span>
-              </button>
-            ))}
-          </div>}
+        : category === "all"
+          // "All" reads like folders: one section per category, in a fixed order.
+          ? CATEGORIES.map(c => {
+            const items = list.filter(a => categories.get(a.id) === c.id);
+            return items.length > 0 && (
+              <section key={c.id} className="asset-section">
+                <h4>{c.label} <span className="muted">{items.length}</span></h4>
+                <div className="asset-grid">{items.map(renderCard)}</div>
+              </section>
+            );
+          })
+          : <div className="asset-grid">{list.map(renderCard)}</div>}
+
 
       {project.assets.length > 0 && (
         // Pinned to the bottom of the window, so selecting and deleting never needs a scroll back up.

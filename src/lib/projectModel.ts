@@ -144,6 +144,8 @@ export function assetKindFromMime(mime: string): AssetKind {
 
 /** Other takes kept per script line (older ones fall off the list). */
 export const MAX_TAKES = 12;
+/** Largest file a project upload takes (they are buffered in memory). Bigger videos go through the Video Library (Footage, streamed, 8 GB). */
+export const MAX_UPLOAD_BYTES = 200 * 1024 * 1024;
 
 export function normalizeProject(raw: unknown): Project {
   const r = (raw && typeof raw === "object" ? raw : {}) as Record<string, unknown>;
@@ -263,6 +265,7 @@ export function normalizeProject(raw: unknown): Project {
         offset: Math.min(600, Math.max(0, num(l.offset, 0))),
         fit: l.fit === "good" || l.fit === "loose" || l.fit === "poor" ? l.fit : "" as const,
         ...(str(l.fitNote) && (l.fit === "good" || l.fit === "loose" || l.fit === "poor") ? { fitNote: str(l.fitNote).slice(0, 300) } : {}),
+        ...(str(l.picturePrompt).trim() ? { picturePrompt: str(l.picturePrompt).slice(0, 1500) } : {}),
         query: str(l.query).slice(0, 200),
         stock: arr(l.stock).map(o => ({
           id: str(o.id), kind: o.kind === "photo" ? "photo" as const : "video" as const,

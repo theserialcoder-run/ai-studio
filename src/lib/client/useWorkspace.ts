@@ -9,7 +9,7 @@ import { useCallback, useEffect, useRef, useState } from "react";
 import { api, ApiError } from "./api";
 import { libraryApi } from "./library";
 import { migrateLegacyProject } from "./legacy";
-import { logActivity, nowIso, summarize } from "../projectModel";
+import { MAX_UPLOAD_BYTES, logActivity, nowIso, summarize } from "../projectModel";
 import type { Asset, ID, Project, ProjectKind, ProjectSummary } from "../types";
 
 export type SaveState = "idle" | "saving" | "saved" | "error" | "conflict";
@@ -226,12 +226,21 @@ export function useWorkspace() {
   const uploadFiles = useCallback(async (files: File[], link?: (draft: Project, assets: Asset[]) => void, activity?: string): Promise<Asset[]> => {
     const p = projectRef.current;
     if (!p || files.length === 0) return [];
+    // Too big for a project upload: say so plainly (the server would only refuse it) and point to Footage.
+    const big = files.filter(f => f.size > MAX_UPLOAD_BYTES);
+    const mb = (n: number) => `${Math.round(n / 1024 / 1024)} MB`;
+    const tooBig = big.length
+      ? `${big.map(f => `“${f.name}” (${mb(f.size)})`).join(", ")} ${big.length === 1 ? "is" : "are"} over the ${mb(MAX_UPLOAD_BYTES)} limit for Assets. Add big videos in the Footage tab (up to 8 GB), then put them in a production with “Pick from Footage” in a line's window.`
+      : "";
+    files = files.filter(f => f.size <= MAX_UPLOAD_BYTES);
+    if (!files.length) throw new Error(tooBig);
     const assets = await api.upload(p.id, files);
     if (projectRef.current?.id !== p.id) return assets; // user switched projects mid-upload
     mutate(d => {
       d.assets.push(...assets);
       link?.(d, assets);
     }, activity ?? `Uploaded ${assets.length === 1 ? `“${assets[0].name}”` : `${assets.length} files`}`);
+    if (tooBig) throw new Error(`Uploaded ${assets.length} file${assets.length === 1 ? "" : "s"}. ${tooBig}`);
     return assets;
   }, [mutate]);
 

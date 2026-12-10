@@ -62,35 +62,41 @@ export async function imagineLines(projectId: string, cut: StoryCut, lineIds: st
   const project = await readProject(projectId);
   const person = project.characters.find(c => c.id === cut.characterId) ?? null;
   const sceneOf = new Map(cut.visualScenes.flatMap(s => s.lineIds.map(id => [id, s] as const)));
-  const planned = targets.every(l => l.shot?.trim() && sceneOf.has(l.id));
+  const own = (l: StoryCutLine) => l.picturePrompt?.trim() ?? "";
+  // Lines with the creator's own prompt need nothing written for them.
+  const toWrite = targets.filter(l => !own(l));
+  const planned = toWrite.every(l => l.shot?.trim() && sceneOf.has(l.id));
 
   // 1. Picture prompts. With a scene plan they come from it (no AI call): the line's shot, its scene's place and
   // outfit, and the main character's look. Otherwise the AI writes them for all lines at once (one person, one look).
   const prompts = new Map<string, string>(targets.map(l => [l.id, l.text.trim()]));
   let character = person ? [person.appearance, person.clothing && `default clothing: ${person.clothing}`].filter(Boolean).join("; ") : "";
   let promptsBy = "the line text (no AI)";
-  if (planned) {
-    for (const l of targets) {
+  if (!toWrite.length) {
+    promptsBy = "your own prompt";
+  } else if (planned) {
+    for (const l of toWrite) {
       const scene = sceneOf.get(l.id)!;
       const who = `The main character: ${person?.appearance.trim() || "an ordinary young adult"}${scene.outfit ? `, wearing ${scene.outfit}` : ""}.`;
       prompts.set(l.id, `${l.shot!.trim()}\nPlace: ${scene.place || scene.title}.\n${who}`.slice(0, 1500));
     }
     promptsBy = "the scene plan";
   } else if (activeLlm()) {
-    progress(`Designing pictures for ${targets.length} line${targets.length === 1 ? "" : "s"}…`);
+    progress(`Designing pictures for ${toWrite.length} line${toWrite.length === 1 ? "" : "s"}…`);
     const r = await chat({
       system: PROMPT_SYSTEM, json: true, maxTokens: 4096, onRetry: progress, signal, judge: true,
-      messages: [{ role: "user", content: `SCRIPT:\n${cut.script.trim().slice(0, 15000)}\n\nPICTURE STYLE: ${style}${person ? `\n\nTHE RECURRING PERSON (use this as "character"): ${character || person.name}` : ""}\n\nLINES THAT NEED A PICTURE:\n${targets.map((l, i) => `${i + 1}. ${l.text.trim()}`).join("\n")}` }],
+      messages: [{ role: "user", content: `SCRIPT:\n${cut.script.trim().slice(0, 15000)}\n\nPICTURE STYLE: ${style}${person ? `\n\nTHE RECURRING PERSON (use this as "character"): ${character || person.name}` : ""}\n\nLINES THAT NEED A PICTURE:\n${toWrite.map((l, i) => `${i + 1}. ${l.text.trim()}`).join("\n")}` }],
     });
     const data = parseJsonObject(r.text);
     if (!person) character = typeof data.character === "string" ? data.character.trim().slice(0, 300) : "";
     for (const row of Array.isArray(data.lines) ? data.lines as { line?: unknown; prompt?: unknown }[] : []) {
-      const target = targets[Number(row.line) - 1];
+      const target = toWrite[Number(row.line) - 1];
       const p = typeof row.prompt === "string" ? row.prompt.replace(/\s+/g, " ").trim().slice(0, 1200) : "";
       if (target && p) prompts.set(target.id, p);
     }
     promptsBy = r.provider;
   }
+  for (const l of targets) if (own(l)) prompts.set(l.id, own(l).slice(0, 1500));
 
   // 2. Draw, fit to 1920×1080, save. One at a time (free allowances and the GPU both prefer it).
   const caps = info.caps;
