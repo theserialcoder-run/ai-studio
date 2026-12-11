@@ -80,6 +80,8 @@ export interface KdenliveEditPlan {
     volumeDb: number;
     fadeInSec: number;
     fadeOutSec: number;
+    /** Where in the file the music starts (default 0: its beginning), e.g. to begin a dramatic track at its climax. */
+    fromSec?: number;
   }[];
   soundEffects: {
     assetId: ID;
@@ -89,12 +91,18 @@ export interface KdenliveEditPlan {
     volumeDb: number;
     /** Seconds the sound plays (default: until its line ends). */
     durationSec?: number;
+    /** "after": the sound lands right after the phrase's last word (a rimshot after the punchline); default on its first word. */
+    at?: "start" | "after";
   }[];
   textCues: {
     lineId: ID;
     phrase: string;
     text: string;
     durationSec: number;
+    /** "glow" (default when absent): cream text with an orange glow; "neon": a neon sign, for a rare special moment. */
+    style?: "glow" | "neon";
+    /** Where on screen, so it never covers a face: "top", "middle", "low" (default, about 70% down) or "bottom". */
+    position?: CaptionPosition;
   }[];
   karaoke: boolean;
   /** Default transition at every cut (a shot's `transitionIn` overrides it). */
@@ -104,7 +112,28 @@ export interface KdenliveEditPlan {
   motionStrength?: MotionStrength;
   /** Per-line overrides: the transition into the line's clip, its camera move and that move's strength. */
   shots?: { lineId: ID; transitionIn?: TransitionStyle; move?: CameraMove; strength?: MotionStrength }[];
+  /** Pauses after a line, so the video breathes: "hold" keeps the line's picture on screen after the voice, "blank" cuts
+   *  to a dark screen. Either can carry a caption (the narration's own words) and a sound from the library. */
+  beats?: KdenliveBeat[];
+  /** Breathing room for a fast narration: "sentenceSec" of silence is cut into your own voiceover between the
+   *  sentences of a line (at the quietest moment between the words), "lineSec" is added after every line. */
+  pauses?: { sentenceSec?: number; lineSec?: number };
 }
+
+export interface KdenliveBeat {
+  afterLineId: ID;
+  /** 0.4–4 s */
+  seconds: number;
+  screen: "hold" | "blank";
+  text?: string;
+  style?: "glow" | "neon";
+  sound?: { assetId: ID; description: string; volumeDb: number };
+}
+
+export const CAPTION_POSITIONS = ["top", "middle", "low", "bottom"] as const;
+export type CaptionPosition = typeof CAPTION_POSITIONS[number];
+/** Caption centre line (y, 1080p) for each position. */
+export const CAPTION_Y: Record<CaptionPosition, number> = { top: 175, middle: 540, low: 760, bottom: 905 };
 
 /** Transitions the Kdenlive export can build. Wipes use Kdenlive's luma patterns (dissolve if they aren't installed). */
 export const TRANSITION_STYLES = ["crossfade", "cut", "dip-to-black", "wipe-left", "wipe-right", "wipe-up", "wipe-down", "circle", "clock"] as const;
@@ -170,6 +199,8 @@ export interface StoryJob {
   recheckClips?: boolean;
   /** AI edit: keep every line's clip as chosen (no AI clip review); the AI plans only sound, music and the look. */
   keepClips?: boolean;
+  /** Kdenlive export (API only): don't open Kdenlive when the project is written. */
+  noOpen?: boolean;
   /** AI edit: a plan written outside the app (same JSON as the AI's answer), used instead of asking the text AI. */
   readyPlan?: Record<string, unknown>;
   /** When the plan was reused from an earlier AI edit (its finish time). */

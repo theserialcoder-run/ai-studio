@@ -8,7 +8,7 @@ import { existsSync, promises as fs } from "node:fs";
 import path from "node:path";
 import type { ID, Project } from "../types";
 import { countWords } from "../storyCut";
-import { encodeWav, parseWav, trimWavSilence, type Pcm } from "./ai/audio";
+import { encodeWav, parseWav, silenceBounds, trimWavSilence, type Pcm } from "./ai/audio";
 import { ProviderError } from "./ai/http";
 import { decodeToWav } from "./media";
 import { findFile, projectCacheDir, readProject, StorageError } from "./storage";
@@ -248,6 +248,99 @@ export async function splitVoiceover(projectId: string, body: { cutId?: unknown;
 }
 
 const round = (t: number) => Math.round(t * 100) / 100;
+
+/**
+ * When each script word of these lines is heard, in seconds from the start of the line's trimmed voice (the file
+ * `ownVoiceLine` makes): the voiceover's cached Whisper words (`transcribe.ts`) aligned to the line's words by LCS;
+ * unheard words are placed between their neighbours. Lines are left out when the words aren't cached (never
+ * transcribes here: that takes minutes). Word i = the i-th word of the line as the edit plan counts them.
+ */
+/**
+ * Whisper's word starts drift around pauses (measured on a 4-minute voiceover: a third of the words after a pause
+ * were >0.15 s off, up to 0.6 s): it often starts the word inside the pause, sometimes well after the voice resumes.
+ * The first heard word after each pause (>= 0.12 s quiet) is moved to where the voice really starts again. When Whisper
+ * was late, the words after it in that breath were late too and move with it; when it was early, only that word was.
+ * `times` are seconds in the voiceover file (null = not heard); `db` is the line's 20 ms loudness from `offset`.
+ */
+function snapToOnsets(times: (number | null)[], db: Float64Array, offset: number): void {
+  if (db.length < 10) return;
+  const threshold = Math.max(-50, percentile(db, 0.95) - 28);
+  const quiet: { from: number; to: number }[] = [];
+  let run = -1;
+  for (let f = 0; f <= db.length; f++) {
+    if (f < db.length && db[f] < threshold) { if (run < 0) run = f; continue; }
+    if (run >= 0 && run > 0 && f < db.length && (f - run) * FRAME >= 0.12) quiet.push({ from: offset + run * FRAME, to: offset + f * FRAME });
+    run = -1;
+  }
+  const original = times.slice();
+  let used = -1; // each word is snapped once, to the first pause it follows
+  quiet.forEach((q, qi) => {
+    const k = original.findIndex((t, i) => i > used && t !== null && t > q.from - 0.1);
+    if (k < 0) return;
+    used = k;
+    const delta = q.to - original[k]!;
+    if (Math.abs(delta) > 0.7 || Math.abs(delta) < 0.03) return;
+    times[k] = q.to;
+    if (delta < 0) {
+      const next = quiet[qi + 1]?.from ?? Infinity;
+      for (let j = k + 1; j < times.length; j++) {
+        const t = original[j];
+        if (t === null) continue;
+        if (t >= next + 0.1) break;
+        times[j] = Math.max(q.to + 0.05, t + delta);
+      }
+    }
+  });
+  // Keep the order: a word never starts before the one before it.
+  let last = -Infinity;
+  for (let i = 0; i < times.length; i++) {
+    const t = times[i];
+    if (t === null) continue;
+    if (t < last + 0.05) times[i] = last + 0.05;
+    last = times[i]!;
+  }
+}
+
+export async function ownWordStarts(projectId: string, assetId: ID, lines: { id: ID; range: VoiceRange; text: string }[], signal?: AbortSignal): Promise<Map<ID, number[]>> {
+  const out = new Map<ID, number[]>();
+  const cache = path.join(projectCacheDir(projectId), "voice", `own-${assetId}.words.json`);
+  let heard: HeardWord[];
+  try {
+    const parsed = JSON.parse(await fs.readFile(cache, "utf8")) as { words?: HeardWord[] };
+    heard = Array.isArray(parsed.words) ? parsed.words.filter(w => typeof w?.w === "string" && isFinite(w.s) && isFinite(w.e)) : [];
+  } catch {
+    return out;
+  }
+  if (!heard.length || !lines.length) return out;
+  const pcm = await decoded(projectId, assetId, signal);
+  for (const line of lines) {
+    const a = Math.max(0, Math.floor(line.range.start * pcm.sampleRate)) * 2;
+    const b = Math.min(pcm.data.length, Math.floor(line.range.end * pcm.sampleRate) * 2);
+    if (b - a < pcm.sampleRate * 2 * 0.2) continue; // bytes: mono 16-bit
+    const bounds = silenceBounds({ ...pcm, data: pcm.data.subarray(a, b) });
+    const origin = line.range.start + (bounds ? bounds.from / pcm.sampleRate : 0);
+    const end = line.range.start + (bounds ? bounds.to / pcm.sampleRate : (b - a) / 2 / pcm.sampleRate);
+    // Same word split as the edit plan's phrase lookup (storycut.ts phraseWordIndex), so indexes line up.
+    const said = (line.text.toLocaleLowerCase().match(/[\p{L}\p{N}]+(?:['’][\p{L}\p{N}]+)*/gu) ?? []).map(norm);
+    const got = heard.filter(w => w.s >= line.range.start - 0.05 && w.s < line.range.end);
+    if (!said.length || !got.length) continue;
+    const n = said.length;
+    const match = alignWords(said, got.map(w => norm(w.w)));
+    const times: (number | null)[] = said.map((_, i) => match.has(i) ? got[match.get(i)!].s : null);
+    snapToOnsets(times, frameDb({ ...pcm, data: pcm.data.subarray(a, b) }), line.range.start);
+    // Unheard words: evenly between the known neighbours (the voice's own start/end at the edges).
+    for (let i = 0; i < n; i++) {
+      if (times[i] !== null) continue;
+      let p = i - 1; while (p >= 0 && times[p] === null) p--;
+      let q = i + 1; while (q < n && times[q] === null) q++;
+      const t0 = p >= 0 ? times[p]! : origin, t1 = q < n ? times[q]! : end;
+      const i0 = p >= 0 ? p : -1, i1 = q < n ? q : n;
+      times[i] = t0 + (t1 - t0) * (i - i0) / (i1 - i0);
+    }
+    out.set(line.id, times.map(t => Math.max(0, round(t! - origin))));
+  }
+  return out;
+}
 
 /** The line's piece of the voiceover, silence-trimmed, as a WAV in the voice cache (made once per range). */
 export async function ownVoiceLine(projectId: string, assetId: ID, range: VoiceRange, voiceDir: string, signal?: AbortSignal): Promise<{ file: string; seconds: number }> {

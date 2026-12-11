@@ -34,7 +34,8 @@ export interface KdenliveClip {
   /** Strength of this clip's move; the export's `motionStrength` when absent. */
   moveStrength?: MotionStrength;
   /** "warm": a warm, slightly desaturated colour grade (used on stock footage). */
-  grade?: "warm";
+  /** "warm": the old stock look; "teal-orange": cinematic (teal shadows, warm highlights) via Kdenlive's Lift/Gamma/Gain. */
+  grade?: "warm" | "teal-orange";
 }
 
 export interface KdenliveAudioCue {
@@ -45,6 +46,8 @@ export interface KdenliveAudioCue {
   fadeInSec: number;
   fadeOutSec: number;
   loop?: boolean;
+  /** Seconds into the file where the cue starts (default 0). */
+  fromSec?: number;
 }
 
 export interface KdenliveOverlayCue {
@@ -53,6 +56,15 @@ export interface KdenliveOverlayCue {
   duration: number;
   fadeInSec?: number;
   fadeOutSec?: number;
+  /** Pops in (88% → 104% → 100% over 5 frames), scaled around this point of the 1920×1080 frame (the caption's centre). */
+  pop?: { x: number; y: number };
+}
+
+/** Transform keyframes (qtblend "rect") of a pop-in around (x, y): grows past full size, then settles. */
+export function popRect(x: number, y: number, len: number): string {
+  const at = (s: number) => `${Math.round(x * (1 - s))} ${Math.round(y * (1 - s))} ${Math.round(W * s)} ${Math.round(H * s)} 1`;
+  const keys: [number, number][] = [[0, 0.88], [3, 1.04], [5, 1]];
+  return keys.filter(([f]) => f < len).map(([f, s]) => `${f}=${at(s)}`).join(";");
 }
 
 const esc = (s: string) => s.replace(/&/g, "&amp;").replace(/</g, "&lt;").replace(/>/g, "&gt;").replace(/"/g, "&quot;");
@@ -136,16 +148,20 @@ export function buildKdenlive(clips: KdenliveClip[], opts: {
   const out: string[] = [];
   const producers: string[] = [];
   const binEntries: string[] = [];
-  const binIds = new Map<string, { id: number; uuid: string; base: string; len: number; file: string; hasAudio: boolean; still: boolean; loop: boolean; proxy?: { hash: string; proxy: string } }>();
+  const binIds = new Map<string, { id: number; uuid: string; base: string; len: number; file: string; hasAudio: boolean; still: boolean; loop: boolean; proxy?: { hash: string; proxy: string }; folder: number }>();
   // Kdenlive saves a proxied clip with the proxy as its resource and the original in kdenlive:originalurl
   // (rendering swaps the originals back in).
   const proxyProps = (file: string, proxy?: { hash: string; proxy: string }) => proxy
     ? [prop("resource", proxy.proxy), prop("kdenlive:proxy", proxy.proxy), prop("kdenlive:originalurl", file), prop("kdenlive:file_hash", proxy.hash)]
     : [prop("resource", file)];
-  let nextId = 2;
+  // Bin folders, so the clips are sorted by what they are (Kdenlive: kdenlive:folder.-1.<id> on the bin, folderid per clip).
+  const FOLDERS = ["Footage", "Voice", "Music", "Sound effects", "Captions"] as const;
+  type BinFolder = (typeof FOLDERS)[number];
+  const folderId = (folder: BinFolder) => 2 + FOLDERS.indexOf(folder);
+  let nextId = 2 + FOLDERS.length;
 
   // Bin clips: one per source file (footage) and one per voice line.
-  const binClip = (file: string, seconds: number, kind: "av" | "audio" | "image", hasAudio: boolean, loop = false) => {
+  const binClip = (file: string, seconds: number, kind: "av" | "audio" | "image", hasAudio: boolean, loop = false, folder: BinFolder = "Footage") => {
     const key = `${file}\u0000${kind}\u0000${loop}\u0000${frames(seconds)}`;
     const have = binIds.get(key);
     if (have) return have;
@@ -161,12 +177,12 @@ export function buildKdenlive(clips: KdenliveClip[], opts: {
       `<producer id="${base}" in="0" out="${len - 1}">`,
       prop("length", len), prop("eof", loop ? "loop" : "pause"), ...proxyProps(file, proxy), prop("mlt_service", service),
       ...(kind === "image" ? [prop("ttl", 25), prop("aspect_ratio", 1), prop("progressive", 1)] : [prop("seekable", 1)]),
-      prop("kdenlive:clipname", name), prop("kdenlive:folderid", -1), prop("kdenlive:id", id), prop("kdenlive:control_uuid", clipUuid),
+      prop("kdenlive:clipname", name), prop("kdenlive:folderid", folderId(folder)), prop("kdenlive:id", id), prop("kdenlive:control_uuid", clipUuid),
       prop("kdenlive:clip_type", kind === "audio" ? 1 : kind === "image" ? 2 : hasAudio ? 0 : 2),
       `</producer>`,
     ].join("\n"));
     binEntries.push(`  <entry producer="${base}" in="0" out="${len - 1}"/>`);
-    const rec = { id, uuid: clipUuid, base, len, file, hasAudio, still: kind === "image", loop, proxy };
+    const rec = { id, uuid: clipUuid, base, len, file, hasAudio, still: kind === "image", loop, proxy, folder: folderId(folder) };
     binIds.set(key, rec);
     return rec;
   };
@@ -181,7 +197,7 @@ export function buildKdenlive(clips: KdenliveClip[], opts: {
         `<producer id="${id}" in="0" out="${bin.len - 1}">`,
         prop("length", bin.len), prop("eof", bin.loop ? "loop" : "pause"), ...proxyProps(bin.file, bin.proxy), prop("mlt_service", bin.still ? "qimage" : "avformat-novalidate"),
         ...(bin.still ? [prop("ttl", 25), prop("aspect_ratio", 1)] : [prop("seekable", 1)]),
-        prop("kdenlive:clip_type", bin.still ? 2 : 0), prop("kdenlive:folderid", -1), prop("kdenlive:id", bin.id), prop("kdenlive:control_uuid", bin.uuid),
+        prop("kdenlive:clip_type", bin.still ? 2 : 0), prop("kdenlive:folderid", bin.folder), prop("kdenlive:id", bin.id), prop("kdenlive:control_uuid", bin.uuid),
         // Kdenlive's per-track flags: a video-track instance gives no sound, an audio-track instance no picture.
         prop("set.test_audio", track === "v" ? 1 : 0), prop("set.test_image", track === "v" ? 0 : 1),
         `</producer>`,
@@ -213,8 +229,8 @@ export function buildKdenlive(clips: KdenliveClip[], opts: {
       `   </filter>`,
     ].join("\n");
   };
-  const audioFadeFilter = (direction: "in" | "out", duration: number, fadeSeconds: number) => [
-    `   <filter id="filter_audiofade_${nextFilterId++}" in="0" out="${Math.max(0, frames(duration) - 1)}">`,
+  const audioFadeFilter = (direction: "in" | "out", duration: number, fadeSeconds: number, inF = 0) => [
+    `   <filter id="filter_audiofade_${nextFilterId++}" in="${inF}" out="${inF + Math.max(0, frames(duration) - 1)}">`,
     `    <property name="mlt_service">avfilter.afade</property>`,
     `    <property name="kdenlive_id">avfilter.afade</property>`,
     `    <property name="av.type">${direction}</property>`,
@@ -240,6 +256,21 @@ export function buildKdenlive(clips: KdenliveClip[], opts: {
   ].join("\n");
   // Kdenlive's avfilter colour effects; like every clip filter they span the clip's source frames.
   // (avfilter.colorbalance does nothing in MLT on YUV footage; colortemperature does, checked with melt.)
+  // Lift can only add (min 0): a little blue/green in the shadows = teal; gain warms the highlights. Checked with melt.
+  const tealOrange = (inF: number, length: number) => [
+    `   <filter id="filter_grade_${nextFilterId++}" in="${inF}" out="${inF + length - 1}">`,
+    `    <property name="mlt_service">lift_gamma_gain</property>`,
+    `    <property name="kdenlive_id">lift_gamma_gain</property>`,
+    ...Object.entries({ lift_r: 0, lift_g: 0.03, lift_b: 0.06, gamma_r: 1, gamma_g: 1, gamma_b: 1, gain_r: 1.1, gain_g: 1, gain_b: 0.86 })
+      .map(([k, v]) => `    <property name="${k}">${v}</property>`),
+    `   </filter>`,
+    `   <filter id="filter_grade_${nextFilterId++}" in="${inF}" out="${inF + length - 1}">`,
+    `    <property name="mlt_service">avfilter.eq</property>`,
+    `    <property name="kdenlive_id">avfilter.eq</property>`,
+    `    <property name="av.saturation">1.05</property>`,
+    `    <property name="av.contrast">1.06</property>`,
+    `   </filter>`,
+  ].join("\n");
   const gradeFilters = (inF: number, length: number) => [
     `   <filter id="filter_grade_${nextFilterId++}" in="${inF}" out="${inF + length - 1}">`,
     `    <property name="mlt_service">avfilter.colortemperature</property>`,
@@ -258,7 +289,7 @@ export function buildKdenlive(clips: KdenliveClip[], opts: {
     const { bin, inF, len: length, fadeIn, fadeOut } = p;
     const rect = p.move ? moveRect(p.move, length, p.strength ?? strength) : null;
     const filters = [
-      ...(p.grade ? [gradeFilters(inF, length)] : []),
+      ...(p.grade === "warm" ? [gradeFilters(inF, length)] : p.grade === "teal-orange" ? [tealOrange(inF, length)] : []),
       ...(rect ? [transformFilter(rect, inF, length)] : []),
       ...(fadeIn ? [fadeFilter("in", inF, Math.min(fadeFrames, length))] : []),
       ...(fadeOut ? [fadeFilter("out", inF + Math.max(0, length - fadeFrames), Math.min(fadeFrames, length))] : []),
@@ -276,13 +307,13 @@ export function buildKdenlive(clips: KdenliveClip[], opts: {
   // goes back to the first playlist when it isn't mixed. Cuts stay where they were, so voice timing is unchanged.
   // No crossfade where the footage can't run on (source end / frozen tail) or a clip is shorter than the mix.
   // Wipes are the same mix with a luma pattern. Dips to black are fades on both sides of the cut.
-  interface VideoPiece { bin: ReturnType<typeof binClip>; inF: number; at: number; len: number; lane: 0 | 1; fadeIn: boolean; fadeOut: boolean; spare: number; move: CameraMove | null; strength?: MotionStrength; grade?: "warm" }
+  interface VideoPiece { bin: ReturnType<typeof binClip>; inF: number; at: number; len: number; lane: 0 | 1; fadeIn: boolean; fadeOut: boolean; spare: number; move: CameraMove | null; strength?: MotionStrength; grade?: "warm" | "teal-orange" }
   const pieces: VideoPiece[] = [];
   const mixes: { at: number; len: number; reverse: boolean; style: TransitionStyle }[] = [];
   let autoMove = 0;
   const guides: { comment: string; pos: number; type: number }[] = [];
   let t = 0; // seconds
-  for (const [i, c] of clips.entries()) {
+  for (const c of clips) {
     const slot = frames(t + c.duration) - frames(t);
     const at = frames(t);
     const bin = binClip(c.file, c.sourceDuration, c.still ? "image" : "av", c.hasAudio);
@@ -321,7 +352,7 @@ export function buildKdenlive(clips: KdenliveClip[], opts: {
     }
     // Voice line
     if (c.voiceFile && c.voiceSeconds > 0) {
-      const vb = binClip(c.voiceFile, c.voiceSeconds, "audio", true);
+      const vb = binClip(c.voiceFile, c.voiceSeconds, "audio", true, false, "Voice");
       const vAt = frames(t + VOICE_DELAY);
       if (vAt > voicePos) voice.push(`  <blank length="${vAt - voicePos}"/>`);
       const vLen = Math.min(vb.len, Math.max(1, slot - (vAt - at)));
@@ -336,13 +367,14 @@ export function buildKdenlive(clips: KdenliveClip[], opts: {
       for (const caption of c.captions) {
         const length = Math.min(frames(caption.duration), remaining);
         if (length < 1) break;
-        const image = binClip(caption.file, caption.duration, "image", false);
+        const image = binClip(caption.file, caption.duration, "image", false, false, "Captions");
         captions.push(`  <entry producer="${instance(image, "v")}" in="0" out="${length - 1}">\n   <property name="kdenlive:id">${image.id}</property>\n  </entry>`);
         captionsPos += length;
         remaining -= length;
       }
     }
-    if (c.label.trim()) guides.push({ comment: `${i + 1}. ${c.label.trim().slice(0, 80)}`, pos: at, type: 0 });
+    // Numbered by spoken line: a pause screen (no label) between lines does not shift the numbers.
+    if (c.label.trim()) guides.push({ comment: `${guides.length + 1}. ${c.label.trim().slice(0, 80)}`, pos: at, type: 0 });
     t += c.duration;
   }
   const total = Math.max(1, frames(t));
@@ -375,28 +407,30 @@ export function buildKdenlive(clips: KdenliveClip[], opts: {
   const musicLanes = timelineLanes((opts.musicCues ?? []).filter(c => c.duration > 0 && c.start < total / FPS));
   const effectLanes = timelineLanes((opts.soundEffects ?? []).filter(c => c.duration > 0 && c.start < total / FPS));
   const textLanes = timelineLanes((opts.textCues ?? []).filter(c => c.duration > 0 && c.start < total / FPS));
-  const audioPlaylist = (cues: KdenliveAudioCue[]) => {
+  const audioPlaylist = (cues: KdenliveAudioCue[], folder: BinFolder) => {
     const entries: string[] = [];
     let pos = 0;
     for (const cue of cues) {
       const start = Math.max(0, frames(cue.start));
       const length = Math.max(1, Math.min(total - start, frames(cue.duration)));
       if (start > pos) entries.push(`  <blank length="${start - pos}"/>`);
-      const bin = binClip(cue.file, cue.duration, "audio", true, cue.loop === true);
+      // A cue can start part-way into its file; filters then span the same source frames as the clip.
+      const inF = Math.max(0, frames(cue.fromSec ?? 0));
+      const bin = binClip(cue.file, (cue.fromSec ?? 0) + cue.duration, "audio", true, cue.loop === true, folder);
       const fadeIn = Math.min(cue.fadeInSec, cue.duration);
       const fadeOut = Math.min(cue.fadeOutSec, cue.duration);
       const filters = [
-        `   <filter id="filter_audiolevel_${nextFilterId++}" in="0" out="${Math.max(0, length - 1)}">`,
+        `   <filter id="filter_audiolevel_${nextFilterId++}" in="${inF}" out="${inF + Math.max(0, length - 1)}">`,
         `    <property name="window">75</property>`,
         `    <property name="mlt_service">volume</property>`,
         `    <property name="kdenlive_id">volume</property>`,
         `    <property name="level">${cue.volumeDb}</property>`,
         `   </filter>`,
-        ...(fadeIn > 0 ? [audioFadeFilter("in", cue.duration, fadeIn)] : []),
-        ...(fadeOut > 0 ? [audioFadeFilter("out", cue.duration, fadeOut)] : []),
+        ...(fadeIn > 0 ? [audioFadeFilter("in", cue.duration, fadeIn, inF)] : []),
+        ...(fadeOut > 0 ? [audioFadeFilter("out", cue.duration, fadeOut, inF)] : []),
       ];
       entries.push([
-        `  <entry producer="${instance(bin, "a")}" in="0" out="${length - 1}">`,
+        `  <entry producer="${instance(bin, "a")}" in="${inF}" out="${inF + length - 1}">`,
         `   <property name="kdenlive:id">${bin.id}</property>`,
         ...filters,
         `  </entry>`,
@@ -413,10 +447,11 @@ export function buildKdenlive(clips: KdenliveClip[], opts: {
       const start = Math.max(0, frames(cue.start));
       const length = Math.max(1, Math.min(total - start, frames(cue.duration)));
       if (start > pos) entries.push(`  <blank length="${start - pos}"/>`);
-      const bin = binClip(cue.file, cue.duration, "image", false);
+      const bin = binClip(cue.file, cue.duration, "image", false, false, "Captions");
       const fadeIn = Math.min(frames(cue.fadeInSec ?? 0), length);
       const fadeOut = Math.min(frames(cue.fadeOutSec ?? 0), length);
       const filters = [
+        ...(cue.pop && length > 5 ? [transformFilter(popRect(cue.pop.x, cue.pop.y, length), 0, length)] : []),
         ...(fadeIn ? [fadeFilter("in", 0, fadeIn, true)] : []),
         ...(fadeOut ? [fadeFilter("out", length - fadeOut, fadeOut, true)] : []),
       ];
@@ -431,8 +466,8 @@ export function buildKdenlive(clips: KdenliveClip[], opts: {
     if (pos < total) entries.push(`  <blank length="${total - pos}"/>`);
     return entries;
   };
-  const musicEntries = musicLanes.map(audioPlaylist);
-  const effectEntries = effectLanes.map(audioPlaylist);
+  const musicEntries = musicLanes.map(lane => audioPlaylist(lane, "Music"));
+  const effectEntries = effectLanes.map(lane => audioPlaylist(lane, "Sound effects"));
   const textEntries = textLanes.map(overlayPlaylist);
 
   const playlist = (id: string, entries: string[], audio: boolean) =>
@@ -485,6 +520,7 @@ export function buildKdenlive(clips: KdenliveClip[], opts: {
     prop("kdenlive:docproperties.proxyextension", "mov"),
     prop("kdenlive:docproperties.generateimageproxy", 0),
     prop("xml_retain", 1),
+    ...FOLDERS.map(folder => prop(`kdenlive:folder.-1.${folderId(folder)}`, folder)),
     ...binEntries,
     `</playlist>`,
   ].join("\n"));
