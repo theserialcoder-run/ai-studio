@@ -354,6 +354,14 @@ export async function fitImage(input: string, output: string, width: number, hei
   if (r.code !== 0) throw ffError("Preparing the image", r.stderrTail);
 }
 
+/** A plain 1920×1080 screen in one colour (the dark "beat" screen between lines). */
+export async function blankImage(output: string, color: string, signal?: AbortSignal): Promise<void> {
+  await requireTools();
+  const r = await run(ffmpegBin(), ["-hide_banner", "-loglevel", "error", "-y", "-f", "lavfi", "-i", `color=c=${color}:s=1920x1080`,
+    "-frames:v", "1", output], { timeoutMs: 60_000, signal });
+  if (r.code !== 0) throw ffError("Making the blank screen", r.stderrTail);
+}
+
 /** Writes `input` as a JPEG no larger than `maxSide` on its longest side (aspect kept): reference images for image models. */
 export async function shrinkImage(input: string, output: string, maxSide: number, signal?: AbortSignal): Promise<void> {
   await requireTools();
@@ -371,29 +379,160 @@ export async function cropImage(input: string, x: number, y: number, w: number, 
   if (r.code !== 0) throw ffError("Cutting a thumbnail", r.stderrTail);
 }
 
+export type CaptionStyle = "glow" | "neon";
+
 /**
- * A 1920×1080 PNG title for a Kdenlive overlay track: the whole frame dimmed (black at `dim` opacity) with big
- * lettering centred on it (fill colour, a dark outline and a soft drop shadow). Drawn by ffmpeg's drawtext, which
- * draws the outline under the letters (Kdenlive's SVG renderer ignores paint-order and painted it over them).
+ * A 1920×1080 transparent PNG caption for a Kdenlive overlay track, centred at `centerY` (default 760: about 70% down,
+ * above YouTube's own captions). "glow": cream letters, a thin ink edge and a soft orange glow on a soft dark plate (so
+ * they read on bright footage); "neon": white letters
+ * glowing orange on a dark plate with a pink neon frame. Drawn by ffmpeg only: each glow is the text drawn on a
+ * transparent canvas of its own colour (so blurring only spreads alpha, no dark fringe), blurred and boosted.
+ * The font size shrinks for long text so a caption never runs off the frame.
+ * Words wrapped in *stars* are emphasised: hot amber letters with a stronger glow, in the same line (one-line captions).
  */
-export async function titleImage(text: string, output: string, opts: { fontFile: string; fontSize?: number; color?: string; dim?: number }, signal?: AbortSignal): Promise<void> {
+export async function captionImage(text: string, output: string, opts: { fontFile: string; style?: CaptionStyle; centerY?: number }, signal?: AbortSignal): Promise<void> {
   await requireTools();
+  // *word* marks emphasis; the stars are never drawn.
+  const marked = /\*[^*\n]+\*/.test(text) && !text.includes("\n");
+  const spans: [number, number][] = [];
+  let plain = "";
+  for (const [i, part] of text.split("*").entries()) {
+    if (marked && i % 2 === 1) spans.push([plain.length, plain.length + part.length]);
+    plain += part;
+  }
+  if (!marked) plain = text.replace(/\*/g, "");
   const textFile = `${output}.txt`;
-  await fs.writeFile(textFile, text);
+  await fs.writeFile(textFile, plain);
   const esc = (p: string) => p.replace(/\\/g, "\\\\").replace(/:/g, "\\:").replace(/'/g, "\\'");
-  const size = opts.fontSize ?? 190;
-  // The see-through black is the background itself (drawbox onto transparent pixels left them transparent).
-  const dim = Math.max(0, Math.min(0.9, opts.dim ?? 0.45));
-  const filter = [
-    `drawtext=fontfile='${esc(opts.fontFile)}':textfile='${esc(textFile)}':fontsize=${size}:fontcolor=${opts.color ?? "0xFFD84D"}`
-      + `:borderw=${Math.round(size / 16)}:bordercolor=0x15110C:shadowx=${Math.round(size / 25)}:shadowy=${Math.round(size / 20)}:shadowcolor=black@0.55`
-      + `:line_spacing=${Math.round(size / 8)}:text_align=C:x=(w-text_w)/2:y=(h-text_h)/2`,
-  ].join(",");
+  const style = opts.style ?? "glow";
+  const longest = Math.max(1, ...plain.split("\n").map(l => [...l].length));
+  const room = style === "neon" ? 1560 : 1700;
+  const size = Math.max(48, Math.min(style === "neon" ? 104 : 118, Math.floor(room / (0.6 * longest))));
+  const cy = Math.round(opts.centerY ?? 760);
+  const k = (n: number) => Math.max(1, Math.round(n * size / 118));
+  // With emphasis the line is placed by its measured ink (centred), so each word's place is known.
+  let xExpr = "(w-text_w)/2";
+  const regions: { x1: number; x2: number }[] = [];
+  if (spans.length) {
+    const measure = async (value: string) => {
+      const file = `${output}.m.txt`;
+      await fs.writeFile(file, value);
+      try { return await inkSpan(`fontfile='${esc(opts.fontFile)}':textfile='${esc(file)}':fontsize=${size}`, signal); } finally { await fs.rm(file, { force: true }); }
+    };
+    const full = await measure(plain);
+    const shift = Math.round(960 - (full.x1 + full.x2) / 2); // measured x + shift = final x
+    xExpr = String(INK_X + shift);
+    const half = 0.13 * size; // about half a space
+    for (const [a, b] of spans) {
+      const word = plain.slice(a, b).trim();
+      const end = (await measure(plain.slice(0, b).trimEnd())).x2;
+      const own = await measure(word);
+      const start = end - (own.x2 - own.x1);
+      const before = plain.slice(0, a).trim() ? (await measure(plain.slice(0, a).trimEnd())).x2 : null;
+      regions.push({ x1: Math.round((before === null ? 0 : (before + start) / 2) + shift), x2: Math.round((plain.slice(b).trim() ? end + half : 1920 + INK_X) + shift) });
+    }
+  }
+  const d = `fontfile='${esc(opts.fontFile)}':textfile='${esc(textFile)}':fontsize=${size}:text_align=C:x=${xExpr}:y=${cy}-text_h/2`;
+  // Emphasis: a stronger red-orange glow faded in and out at the word's edges (under the letters), then gold letters
+  // cut to the word (over the cream ones; the dark edge stays because the gold letters are the same shape).
+  const r = regions.map(g => ({ x1: Math.max(0, g.x1), x2: Math.min(1920, g.x2) }));
+  const emphasisGlow = (input: string, under: string, out: string): string[] => {
+    if (!r.length) return [];
+    const feather = k(40);
+    const window = r.map(g => `clip(min(X-${g.x1}\\,${g.x2}-X)/${feather}\\,0\\,1)`).join("+");
+    return [
+      `${input}drawtext=${d}:fontcolor=0xFF4A12:borderw=${k(12)}:bordercolor=0xFF4A12,gblur=sigma=${k(22)},geq=r='r(X\\,Y)':g='g(X\\,Y)':b='b(X\\,Y)':a='min(255\\,alpha(X\\,Y)*2.8*min(1\\,${window}))'[egw]`,
+      `${under}[egw]overlay=format=auto${out}`,
+    ];
+  };
+  const emphasisLetters = (input: string, base: string): string[] => {
+    if (!r.length) return [];
+    return [
+      `${input}drawtext=${d}:fontcolor=0xFFD25E:borderw=${k(3)}:bordercolor=0xFFD25E,split=${r.length}${r.map((_, i) => `[ec${i}]`).join("")}`,
+      ...r.map((g, i) => `[ec${i}]crop=${Math.max(1, g.x2 - g.x1)}:1080:${g.x1}:0[ecut${i}]`),
+      `${base}null[em0]`,
+      ...r.map((g, i) => `[em${i}][ecut${i}]overlay=x=${g.x1}:y=0:format=auto[em${i + 1}]`),
+    ];
+  };
+  const emphasisOut = r.length ? `[em${r.length}]` : "";
+  const graph = style === "glow"
+    ? [
+      `[0]split=${r.length ? 6 : 4}[a][b][c][p]${r.length ? "[x][y]" : ""}`,
+      // a soft dark plate behind the words, so they read on bright footage too
+      `[p]drawtext=${d}:fontcolor=0x000000@0:box=1:boxcolor=0x0A0910@0.55:boxborderw=${k(34)}|${k(46)},gblur=sigma=${k(14)}[pl]`,
+      `[a]drawtext=${d}:fontcolor=0xFF7A2F:borderw=${k(10)}:bordercolor=0xFF7A2F,gblur=sigma=${k(26)},lutrgb=a='min(255\\,val*2.4)'[g1]`,
+      `[b]drawtext=${d}:fontcolor=0xFF9A50:borderw=${k(4)}:bordercolor=0xFF9A50,gblur=sigma=${k(8)},lutrgb=a='min(255\\,val*2)'[g2]`,
+      // ink edge first, then the cream letters (a thin same-colour border thickens the variable font's default Light weight)
+      `[c]drawtext=${d}:fontcolor=0x1B1B2F:borderw=${k(8)}:bordercolor=0x1B1B2F,drawtext=${d}:fontcolor=0xFFF1DC:borderw=${k(3)}:bordercolor=0xFFF1DC[t]`,
+      "[pl][g1]overlay=format=auto[pg]", `[pg][g2]overlay=format=auto${r.length ? "[g0]" : "[g]"}`,
+      ...emphasisGlow("[x]", "[g0]", "[g]"),
+      `[g][t]overlay=format=auto${r.length ? "[base]" : ""}`,
+      ...emphasisLetters("[y]", "[base]"),
+    ]
+    : [
+      `[0]split=${r.length ? 6 : 4}[a][b][c][e]${r.length ? "[x][y]" : ""}`,
+      `[a]drawtext=${d}:fontcolor=0xFF4678@0:box=1:boxcolor=0xFF7896:boxborderw=${k(56)}|${k(64)},split[r1][r2]`,
+      `[r1]gblur=sigma=${k(26)},lutrgb=r=255:g=70:b=120:a='min(255\\,val*1.6)'[rg]`,
+      `[b]drawtext=${d}:fontcolor=0x000000@0:box=1:boxcolor=0x0E070C@0.88:boxborderw=${k(49)}|${k(57)}[plate]`,
+      `[c]drawtext=${d}:fontcolor=0xFF7A2F:borderw=${k(6)}:bordercolor=0xFF7A2F,gblur=sigma=${k(16)},lutrgb=a='min(255\\,val*2.2)'[tg]`,
+      `[e]drawtext=${d}:fontcolor=0xFFF8F0:borderw=${k(2)}:bordercolor=0xFFF8F0[t]`,
+      "[rg][r2]overlay=format=auto[x1]", "[x1][plate]overlay=format=auto[x2]", `[x2][tg]overlay=format=auto${r.length ? "[x3a]" : "[x3]"}`,
+      ...emphasisGlow("[x]", "[x3a]", "[x3]"),
+      `[x3][t]overlay=format=auto${r.length ? "[base]" : ""}`,
+      ...emphasisLetters("[y]", "[base]"),
+    ];
   try {
-    const r = await run(ffmpegBin(), ["-hide_banner", "-loglevel", "error", "-y", "-f", "lavfi", "-i", `color=c=black@${dim}:s=1920x1080,format=rgba`,
-      "-vf", filter, "-frames:v", "1", output], { timeoutMs: 60_000, signal });
-    if (r.code !== 0) throw ffError("Drawing a title", r.stderrTail);
+    const r = await run(ffmpegBin(), ["-hide_banner", "-loglevel", "error", "-y", "-f", "lavfi", "-i", `color=c=0xFF7A2F@0:s=1920x1080,format=rgba`,
+      "-filter_complex", graph.join(";"), ...(emphasisOut ? ["-map", emphasisOut] : []), "-frames:v", "1", output], { timeoutMs: 60_000, signal });
+    if (r.code !== 0) throw ffError("Drawing a caption", r.stderrTail);
   } finally {
     await fs.rm(textFile, { force: true });
   }
+}
+
+const INK_X = 100;
+
+/** Where drawn text puts ink, left to right (x1–x2), when drawn at x = INK_X: ffmpeg's bbox filter on white-on-black. */
+async function inkSpan(font: string, signal?: AbortSignal): Promise<{ x1: number; x2: number }> {
+  const r = await run(ffmpegBin(), ["-hide_banner", "-loglevel", "info", "-f", "lavfi", "-i", "color=c=black:s=3840x400",
+    "-vf", `drawtext=${font}:fontcolor=white:x=${INK_X}:y=100,bbox=min_val=60`, "-frames:v", "1", "-f", "null", "-"], { timeoutMs: 30_000, signal });
+  const m = [...r.stderrTail.matchAll(/x1:(\d+) x2:(\d+)/g)].at(-1);
+  if (r.code !== 0 || !m) throw ffError("Measuring a caption", r.stderrTail);
+  return { x1: Number(m[1]), x2: Number(m[2]) };
+}
+
+const leadCache = new Map<string, number>();
+
+/**
+ * Seconds of silence (below -40 dBFS) at the start of an audio file, at most 1.5 s; 0 when it starts with sound.
+ * Downloaded sound effects often begin with 0.1-0.7 s of nothing (a crow caw 0.71 s, an error buzzer 0.61 s), which
+ * made a sound placed exactly on its word be heard late. Cached per path + size + mtime for this process.
+ */
+export async function leadingSilence(file: string, signal?: AbortSignal): Promise<number> {
+  await requireTools();
+  const st = await fs.stat(file);
+  const key = `${file}|${st.size}|${st.mtimeMs}`;
+  if (leadCache.has(key)) return leadCache.get(key)!;
+  const r = await run(ffmpegBin(), ["-hide_banner", "-nostats", "-loglevel", "info", "-t", "3", "-i", file, "-map", "0:a:0", "-af", "silencedetect=n=-40dB:d=0.03", "-f", "null", "-"], { timeoutMs: 60_000, signal });
+  const start = /silence_start: (-?[\d.]+)/.exec(r.stderrTail);
+  const end = /silence_end: ([\d.]+)/.exec(r.stderrTail);
+  const value = r.code === 0 && start && Number(start[1]) <= 0.01 ? Math.min(1.5, end ? Number(end[1]) : 0) : 0;
+  leadCache.set(key, value);
+  return value;
+}
+
+const loudnessCache = new Map<string, number>();
+
+/** Integrated loudness (LUFS, EBU R128) of a whole file; cached per path + size + mtime for this process. */
+export async function integratedLoudness(file: string, signal?: AbortSignal): Promise<number | null> {
+  await requireTools();
+  const st = await fs.stat(file);
+  const key = `${file}|${st.size}|${st.mtimeMs}`;
+  if (loudnessCache.has(key)) return loudnessCache.get(key)!;
+  const r = await run(ffmpegBin(), ["-hide_banner", "-nostats", "-i", file, "-map", "0:a:0", "-af", "ebur128", "-f", "null", "-"], { timeoutMs: 120_000, signal });
+  const m = [...r.stderrTail.matchAll(/I:\s+(-?[\d.]+) LUFS/g)].at(-1);
+  const value = r.code === 0 && m ? Number(m[1]) : NaN;
+  if (!isFinite(value) || value < -70) return null;
+  loudnessCache.set(key, value);
+  return value;
 }

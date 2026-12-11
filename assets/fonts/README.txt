@@ -1,1 +1,2 @@
 Bangers by Vernon Adams, SIL Open Font License 1.1 (https://openfontlicense.org): free to use, embed and redistribute, including commercially. Used for titles in the Kdenlive export.
+Fredoka (Copyright 2016 The Fredoka Project Authors, github.com/hafontia/Fredoka-One), SIL Open Font License 1.1 (https://openfontlicense.org): free to use, embed and redistribute, including commercially. Used for captions (text cues) in the Kdenlive export.

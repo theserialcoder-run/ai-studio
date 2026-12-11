@@ -5,9 +5,9 @@ import { createHash, randomUUID } from "node:crypto";
 import { existsSync, promises as fs } from "node:fs";
 import path from "node:path";
 import { nowIso } from "../projectModel";
-import { linePiece, segmentLength, speakSeconds, styleById, wordBudget, CAMERA_MOVES, MOTION_STRENGTHS, TRANSITION_STYLES, type CameraMove, type KdenliveBlueprintDraft, type KdenliveEditPlan, type MotionStrength, type TransitionStyle, type StoryDraft, type StoryFootageSearch, type StoryJob, type StoryJobKind, type StoryJobView } from "../storyCut";
+import { linePiece, segmentLength, speakSeconds, styleById, wordBudget, CAMERA_MOVES, MOTION_STRENGTHS, TRANSITION_STYLES, type CameraMove, type KdenliveBlueprintDraft, CAPTION_POSITIONS, CAPTION_Y, type CaptionPosition, type KdenliveBeat, type KdenliveEditPlan, type MotionStrength, type TransitionStyle, type StoryDraft, type StoryFootageSearch, type StoryJob, type StoryJobKind, type StoryJobView } from "../storyCut";
 import type { Asset, ID, OnlineSource, StoryCut, StoryCutLine, StoryCutSegment } from "../types";
-import { audioProvider, parseWav, trimWavSilence } from "./ai/audio";
+import { audioProvider, encodeWav, parseWav, trimWavSilence } from "./ai/audio";
 import { matchAudioContent, type AudioMatch, type AudioMatchTarget } from "./audioAnalysis";
 import { fileKind, type AudioCueKind } from "../audioMatch";
 import { ProviderError, throwIfAborted } from "./ai/http";
@@ -16,9 +16,9 @@ import { planSearches, searchFootage } from "./footage";
 import { imagineLines, requireStoryImageProvider } from "./imagine";
 import { youtubeClipsForLines } from "./youtubeClips";
 import { fetchStock, planScriptLines, restockLines, runStockSearch, searchStock, secondsFor, stockConfigured } from "./stock";
-import { detectScenes, extractFrame, extractFreezeFrame, extractFramesEvery, mediaTools, probe, probeAudioDuration, renderParts, shrinkImage, type Probe, type RenderPart, titleImage } from "./media";
+import { detectScenes, extractFrame, extractFreezeFrame, extractFramesEvery, mediaTools, probe, probeAudioDuration, renderParts, shrinkImage, type Probe, type RenderPart, blankImage, captionImage, integratedLoudness, leadingSilence } from "./media";
 import { processState } from "./processState";
-import { ownVoiceLine, splitVoiceover } from "./voiceover";
+import { ownVoiceLine, ownWordStarts, splitVoiceover } from "./voiceover";
 import { buildKdenlive, buildSrt, FPS, kdenliveLumaDir, openInKdenlive, type KdenliveAudioCue, type KdenliveClip, type KdenliveOverlayCue } from "./kdenlive";
 import { cachedScan, copyLibraryFrame, storeDescriptions, storeScan } from "./library";
 import { findFile, isValidId, projectCacheDir, readProject, readSideFile, saveGeneratedFileFromPath, StorageError, updateSideFile } from "./storage";
@@ -121,7 +121,7 @@ async function loadCut(projectId: string, cutId: string): Promise<StoryCut> {
 }
 
 /** Validates and queues a background job. */
-export async function startStoryJob(projectId: string, body: { kind?: unknown; cutId?: unknown; overwrite?: unknown; sensitivity?: unknown; rescan?: unknown; resume?: unknown; youtube?: unknown; archive?: unknown; ccOnly?: unknown; skipVoice?: unknown; aiEdit?: unknown; analyzeAudio?: unknown; editPrompt?: unknown; musicChoice?: unknown; musicCandidates?: unknown; retrySourceJobId?: unknown; recheckClips?: unknown; keepClips?: unknown; readyPlan?: unknown; replan?: unknown; lineIds?: unknown; includeLoose?: unknown; recheckAll?: unknown; onlineSource?: unknown; imageProvider?: unknown; imageStyle?: unknown; approvedPaid?: unknown }): Promise<StoryJob> {
+export async function startStoryJob(projectId: string, body: { kind?: unknown; cutId?: unknown; overwrite?: unknown; sensitivity?: unknown; rescan?: unknown; resume?: unknown; youtube?: unknown; archive?: unknown; ccOnly?: unknown; skipVoice?: unknown; aiEdit?: unknown; analyzeAudio?: unknown; editPrompt?: unknown; musicChoice?: unknown; musicCandidates?: unknown; retrySourceJobId?: unknown; recheckClips?: unknown; keepClips?: unknown; openKdenlive?: unknown; readyPlan?: unknown; replan?: unknown; lineIds?: unknown; includeLoose?: unknown; recheckAll?: unknown; onlineSource?: unknown; imageProvider?: unknown; imageStyle?: unknown; approvedPaid?: unknown }): Promise<StoryJob> {
   const kind = body.kind as StoryJobKind;
   if (!["detect", "describe", "render", "auto", "stock", "check", "kdenlive", "footage-search", "restock", "imagine", "ytclips"].includes(kind)) bad("kind must be detect, describe, render, auto, stock, check, kdenlive, footage-search, restock, imagine or ytclips.");
   const cut = await loadCut(projectId, String(body.cutId ?? ""));
@@ -270,6 +270,7 @@ export async function startStoryJob(projectId: string, body: { kind?: unknown; c
     ...(kind === "kdenlive" ? { skipVoice, aiEdit, ...(aiEdit ? { analyzeAudio: analyzeAudio && !reusedPlanFrom, editPrompt, musicChoice, ...(musicChoice === "selected" ? { musicCandidates } : {}) } : {}) } : {}),
     ...(kind === "kdenlive" && aiEdit && body.recheckClips === true ? { recheckClips: true } : {}),
     ...(kind === "kdenlive" && aiEdit && body.keepClips === true ? { keepClips: true } : {}),
+    ...(kind === "kdenlive" && body.openKdenlive === false ? { noOpen: true } : {}),
     ...(kind === "kdenlive" && aiEdit && readyPlan ? { readyPlan } : {}),
     ...(reusedPlanFrom ? { reusedPlanFrom } : {}),
     ...(includeLoose ? { includeLoose } : {}),
@@ -1366,19 +1367,23 @@ export function kdenliveDir(projectId: string, cutId: string): string {
   return path.join(path.dirname(projectCacheDir(projectId)), "kdenlive", cutId);
 }
 
-/** Titles on the Kdenlive overlay track: Bangers (SIL Open Font License), shipped in assets/fonts. */
-const TITLE_FONT = path.join(process.cwd(), "assets", "fonts", "Bangers.ttf");
+/** Captions on the Kdenlive overlay track: Fredoka (SIL Open Font License), shipped in assets/fonts. */
+const CAPTION_FONT = path.join(process.cwd(), "assets", "fonts", "Fredoka.ttf");
+/** Music files are levelled to this loudness before a cue's volumeDb applies (narration sits near -20 LUFS). */
+const MUSIC_REF_LUFS = -14;
 
 const KDENLIVE_PLAN_SYSTEM = `You are an assistant editor converting a creator's edit blueprint into a simple Kdenlive timeline.
 Keep the script line order, clip lengths and narration timing unchanged. Do not fetch or invent audio. Select audio only from the provided asset IDs; you are text-only and must never claim to have heard a file. If local audio-content analysis is enabled, a separate local model will compare actual audio samples against your descriptions and may replace your provisional asset choices. In that case, do not report a cue missing just because filenames, tags or notes do not identify it. Otherwise, use names, tags and notes to select audio, and if no asset fits a requested sound, leave that cue out and report it in "missing". Each audio candidate has a "kind" ("music" for full tracks, "sound effect" for short files) and its length in "durationSec": pick music only from music files and effects only from sound-effect files.
-When the blueprint asks for automatic sound design, infer useful music and the sound effects that naturally fit the script and pacing; do not require the creator to list every cue. Keep comedy warm and subtle, avoid startling or ominous effects, and do not add an SFX to every line. Turn music instructions into one or more non-overlapping or crossfading timeline ranges in seconds. For every music cue, give a concise description of the wanted sound (e.g. "playful lo-fi funk instrumental beat") in "description". Use the requested dB level (music is commonly -26 to -16 dB). Music start/end times are approximate against the supplied line timing.
-For every SFX cue, give a concise description of the audible event (e.g. "subtle clock ticking") in "description". Place SFX at the start of the exact spoken phrase in the supplied line. A sound ends with its line; give "durationSec" (0.3–8) only when it should run longer or stop sooner (e.g. ticking across two lines). Use its exact lineId and a short exact phrase from that line. Place text cues at their spoken phrase too; keep each title short.
+When the blueprint asks for automatic sound design, infer useful music and the sound effects that naturally fit the script and pacing; do not require the creator to list every cue. Keep comedy warm and subtle, avoid startling or ominous effects, and do not add an SFX to every line. Turn music instructions into one or more non-overlapping or crossfading timeline ranges in seconds. For every music cue, give a concise description of the wanted sound (e.g. "playful lo-fi funk instrumental beat") in "description". Use the requested dB level. volumeDb is relative to a track levelled to -14 LUFS (the app measures and levels every file), so the same number sounds equally loud on any file; under narration use -30 to -26 dB (default -28). Music start/end times are approximate against the supplied line timing.
+For every SFX cue, give a concise description of the audible event (e.g. "subtle clock ticking") in "description". Place SFX at the start of the exact spoken phrase in the supplied line. A sound ends with its line; give "durationSec" (0.3–8) only when it should run longer or stop sooner (e.g. ticking across two lines). Use its exact lineId and a short exact phrase from that line. Place text cues at their spoken phrase too: each is a caption of the narration's own words (never invented labels; a short punchline, or the whole line phrase by phrase, up to 6 words per cue) that pops in on its phrase and lasts until the next caption on its line or the line's end; "style" is "glow" (default) or "neon" (a neon sign, for a rare special moment).
 Karaoke highlights one word at a time with approximate timing, not speech alignment.
 Transitions: "transition" is the default at every cut: "crossfade" (0.4 s dissolve; use it unless the blueprint asks otherwise), "cut" (hard cut), "dip-to-black", "wipe-left", "wipe-right", "wipe-up", "wipe-down", "circle" (iris) or "clock" (0.6 s wipes). Override single cuts in "shots" with "transitionIn" (the transition into that line's clip). Use wipes sparingly, for section or topic changes; cuts for fast punchy beats; dip-to-black for a big time jump. The video always ends with a short fade to black unless the default transition is "cut".
 Motion: "motion" "auto" gives every clip a slow camera move in a varied rotation (zooms and pans), "none" keeps clips still. Use "auto" unless the blueprint asks for static shots. "motionStrength": "subtle" (6%, default), "medium" (12%) or "strong" (20%). Override single clips in "shots" with "move": "zoom-in" (pushes in: emphasis, tension, a reveal), "zoom-out" (pulls back: context, endings), "pan-left", "pan-right", "pan-up", "pan-down" (travel across wide scenes, landscapes, groups) or "none", and "strength" ("subtle", "medium" or "strong") when that clip's move should be stronger or softer than "motionStrength". Only list lines in "shots" that need an override; leave it empty when the defaults fit.
+Pauses: "beats" lets the edit breathe after a punchline, a reveal or a section change: {"afterLineId","seconds" (0.4–4),"screen": "hold" (the line's picture stays on after the voice) or "blank" (a dark screen), optional "text" (a few of the narration's own words, never new labels), optional "style", optional "sound" {"assetId","description","volumeDb"} (a sound-effect file: crickets for an awkward silence, a sigh, a rimshot)}. Use them sparingly (one every 20–40 s), never in the middle of a sentence.
+If the narration feels rushed, "pauses" {"sentenceSec" (0–1.5: silence cut into the creator's own voiceover between sentences of a line), "lineSec" (0–1.5: added after every line)} slows it down. A music cue may start part-way into its file with "fromSec" (e.g. a dramatic track at its climax). Sound cues may use "at": "after" to land right after the phrase (a rimshot after the punchline).
 If the blueprint asks for the same sound in several places, give each cue its own description words only if it should sound different; repeated cues get different files when the library has more than one fitting file.
 Every music cue must fit within durationSec: 0 <= startSec < endSec <= durationSec, volumeDb from -48 to 0, and fadeInSec/fadeOutSec from 0 to 8.
-Return JSON only: {"music":[{"assetId":"id","description":"playful lo-fi funk instrumental beat","startSec":0,"endSec":20,"volumeDb":-26,"fadeInSec":1,"fadeOutSec":1}],"soundEffects":[{"assetId":"id","description":"subtle clock ticking","lineId":"line-id","phrase":"thirty seconds","volumeDb":-18}],"textCues":[{"lineId":"line-id","phrase":"overthinking","text":"30 SECONDS OF OVERTHINKING","durationSec":2}],"karaoke":false,"transition":"crossfade","motion":"auto","motionStrength":"subtle","shots":[{"lineId":"line-id","transitionIn":"wipe-left","move":"zoom-in","strength":"strong"}],"missing":[{"description":"No matching clock-tick sound was in the library."}]}. All cue lists must be arrays; use missing objects with a short description.`;
+Return JSON only: {"music":[{"assetId":"id","description":"playful lo-fi funk instrumental beat","startSec":0,"endSec":20,"volumeDb":-26,"fadeInSec":1,"fadeOutSec":1}],"soundEffects":[{"assetId":"id","description":"subtle clock ticking","lineId":"line-id","phrase":"thirty seconds","volumeDb":-18}],"textCues":[{"lineId":"line-id","phrase":"overthinking","text":"Overthinking.","durationSec":2,"style":"glow"}],"karaoke":false,"transition":"crossfade","motion":"auto","motionStrength":"subtle","shots":[{"lineId":"line-id","transitionIn":"wipe-left","move":"zoom-in","strength":"strong"}],"beats":[{"afterLineId":"line-id","seconds":1.2,"screen":"hold","sound":{"assetId":"id","description":"crickets","volumeDb":-20}}],"missing":[{"description":"No matching clock-tick sound was in the library."}]}. All cue lists must be arrays; use missing objects with a short description.`;
 
 /** A finished job's plan made safe for the cut as it is now: cues on removed lines, or whose phrase is no longer in the
  *  line's text, are dropped (music is timed in seconds and kept). */
@@ -1422,7 +1427,7 @@ async function createKdenliveEditPlan(
   progress: (message: string) => void,
   signal: AbortSignal,
   savedDrafts: KdenliveBlueprintDraft[] = [],
-): Promise<{ plan: KdenliveEditPlan; music: KdenliveAudioCue[]; effects: KdenliveAudioCue[]; text: KdenliveOverlayCue[]; provider: string; missing: string[]; adjustments: string[]; picks: string[]; analyzedAudioCount: number }> {
+): Promise<{ plan: KdenliveEditPlan; music: KdenliveAudioCue[]; effects: KdenliveAudioCue[]; text: KdenliveOverlayCue[]; captions: { text: string; style: "glow" | "neon"; centerY: number }[]; provider: string; missing: string[]; adjustments: string[]; picks: string[]; analyzedAudioCount: number }> {
   const project = await readProject(projectId);
   const choice = job.musicChoice ?? "auto";
   const requested = new Set(job.musicCandidates ?? []);
@@ -1482,17 +1487,24 @@ async function createKdenliveEditPlan(
   const timeline: { lineId: ID; text: string; startSec: number; endSec: number; voiceSec: number }[] = [];
   const lineStarts = new Map<ID, number>();
   let total = 0;
-  for (const part of parts) {
-    lineStarts.set(part.key, total);
-    timeline.push({
-      lineId: part.key,
-      text: part.narration,
-      startSec: Number(total.toFixed(2)),
-      endSec: Number((total + part.duration).toFixed(2)),
-      voiceSec: Number((part.voiceSeconds || speakSeconds(part.narration, cut.voice.speed)).toFixed(2)),
-    });
-    total += part.duration;
-  }
+  /** Where every line sits on the timeline (again after pauses are added). */
+  const layout = () => {
+    timeline.length = 0;
+    lineStarts.clear();
+    total = 0;
+    for (const part of parts) {
+      lineStarts.set(part.key, total);
+      timeline.push({
+        lineId: part.key,
+        text: part.narration,
+        startSec: Number(total.toFixed(2)),
+        endSec: Number((total + part.duration).toFixed(2)),
+        voiceSec: Number((part.voiceSeconds || speakSeconds(part.narration, cut.voice.speed)).toFixed(2)),
+      });
+      total += part.duration;
+    }
+  };
+  layout();
   const prompt = {
     blueprint: job.editPrompt ?? "",
     durationSec: Number(total.toFixed(2)),
@@ -1540,9 +1552,9 @@ async function createKdenliveEditPlan(
     }
     return value as Record<string, unknown>[];
   };
-  const musicRows = asArray(data.music, "music", 8);
-  const effectRows = asArray(data.soundEffects, "soundEffects", 40);
-  const textRows = asArray(data.textCues, "textCues", 40);
+  const musicRows = asArray(data.music, "music", 12);
+  const effectRows = asArray(data.soundEffects, "soundEffects", 90);
+  const textRows = asArray(data.textCues, "textCues", 200);
   const missingRows = asArray(data.missing, "missing", 30);
   const karaoke = typeof data.karaoke === "boolean" ? data.karaoke : null;
   if (karaoke === null) throw new ProviderError("The AI edit plan returned an invalid karaoke setting. Try again.", 502);
@@ -1571,7 +1583,118 @@ async function createKdenliveEditPlan(
     if (shot.transitionIn || shot.move || shot.strength) shots.push(shot);
   }
 
-  const resolvePhrase = (lineValue: unknown, phraseValue: unknown, kind: string) => {
+
+  // With an own voiceover, cues land on the heard word (Whisper's cached word times) instead of a word-count estimate.
+  const wordStarts = cut.voiceoverId
+    ? await ownWordStarts(projectId, cut.voiceoverId, cut.lines.filter(l => l.voiceRange && lineStarts.has(l.id)).map(l => ({ id: l.id, range: l.voiceRange!, text: l.text })), signal)
+    : new Map<ID, number[]>();
+
+  // Pauses for a fast narration: silence cut into the own voiceover between a line's sentences, and extra time
+  // after every line. Word times after a cut move with it, so captions and sounds stay on their words.
+  const pauseRow = data.pauses && typeof data.pauses === "object" && !Array.isArray(data.pauses) ? data.pauses as Record<string, unknown> : null;
+  const pauseSec = (value: unknown) => typeof value === "number" && isFinite(value) ? Math.max(0, Math.min(1.5, value)) : 0;
+  const pauses = { sentenceSec: pauseSec(pauseRow?.sentenceSec), lineSec: pauseSec(pauseRow?.lineSec) };
+  let sentenceCuts = 0;
+  if (pauses.sentenceSec || pauses.lineSec) {
+    for (const part of parts) {
+      if (!part.narration) continue;
+      part.duration += pauses.lineSec;
+      const words = wordStarts.get(part.key);
+      if (!pauses.sentenceSec || !part.voiceFile || !words?.length) continue;
+      // Token i ends a sentence when . ? ! or … follows it (after closing quotes); never after the line's last word.
+      const ends: number[] = [];
+      let i = 0;
+      for (const m of part.narration.matchAll(/[\p{L}\p{N}]+(?:['’][\p{L}\p{N}]+)*/gu)) {
+        if (/^["”’']*(?:[.?!…]|\.\.\.)/.test(part.narration.slice(m.index + m[0].length)) && i + 1 < words.length) ends.push(i);
+        i++;
+      }
+      if (!ends.length) continue;
+      const pcm = parseWav(await fs.readFile(part.voiceFile));
+      const frameBytes = pcm.channels * 2;
+      const samples = Math.floor(pcm.data.length / frameBytes);
+      const win = Math.max(1, Math.round(pcm.sampleRate * 0.02));
+      const energy = (from: number) => { let e = 0; for (let k = from; k < Math.min(samples, from + win); k++) { const v = pcm.data.readInt16LE(k * frameBytes); e += v * v; } return e; };
+      const cuts: number[] = []; // sample positions
+      for (const e of ends) {
+        const from = Math.round((words[e] + 0.12) * pcm.sampleRate), to = Math.round(words[e + 1] * pcm.sampleRate) - win;
+        if (!(to > from)) continue;
+        let best = from, bestE = Infinity;
+        for (let k = from; k <= to; k += Math.max(1, Math.round(win / 2))) { const v = energy(k); if (v < bestE) { bestE = v; best = k; } }
+        cuts.push(best);
+      }
+      if (!cuts.length) continue;
+      const gap = Buffer.alloc(Math.round(pauses.sentenceSec * pcm.sampleRate) * frameBytes);
+      const pieces: Buffer[] = [];
+      let at = 0;
+      for (const c of cuts) { pieces.push(pcm.data.subarray(at * frameBytes, c * frameBytes), gap); at = c; }
+      pieces.push(pcm.data.subarray(at * frameBytes));
+      const file = part.voiceFile.replace(/\.wav$/, `.pause${Math.round(pauses.sentenceSec * 1000)}.wav`);
+      await fs.writeFile(file, encodeWav({ ...pcm, data: Buffer.concat(pieces) }));
+      const added = cuts.length * pauses.sentenceSec;
+      part.voiceFile = file;
+      part.voiceSeconds += added;
+      part.duration += added;
+      const cutTimes = cuts.map(c => c / pcm.sampleRate);
+      wordStarts.set(part.key, words.map(t => t + cutTimes.filter(c => c <= t).length * pauses.sentenceSec));
+      sentenceCuts += cuts.length;
+    }
+    layout();
+    styleNotes.push(`pauses: ${sentenceCuts} between sentences (${pauses.sentenceSec} s), ${pauses.lineSec} s after each line`);
+  }
+  // Pauses ("beats") after lines: the line's picture holds after the voice, or a dark screen follows it. Each makes
+  // the edit longer, so they are applied before any cue is timed.
+  const beatRows = data.beats === undefined || data.beats === null ? [] : asArray(data.beats, "beats", 40);
+  const beats: KdenliveBeat[] = [];
+  for (const row of beatRows) {
+    const lineId = typeof row.afterLineId === "string" ? row.afterLineId : "";
+    if (!lineIds.has(lineId) || beats.some(beat => beat.afterLineId === lineId)) {
+      styleNotes.push("a pause after a line that isn't in this edit was skipped");
+      continue;
+    }
+    const seconds = typeof row.seconds === "number" && isFinite(row.seconds) ? Math.max(0.4, Math.min(4, row.seconds)) : 1;
+    const beat: KdenliveBeat = { afterLineId: lineId, seconds, screen: pick<"hold" | "blank">(["hold", "blank"], row.screen, "hold", "pause screen") };
+    if (typeof row.text === "string" && row.text.trim()) {
+      beat.text = row.text.trim().slice(0, 60);
+      beat.style = pick<"glow" | "neon">(["glow", "neon"], row.style, "glow", "caption style");
+    }
+    const sound = row.sound && typeof row.sound === "object" && !Array.isArray(row.sound) ? row.sound as Record<string, unknown> : null;
+    if (sound) {
+      const id = typeof sound.assetId === "string" ? sound.assetId.trim() : "";
+      if (allowedEffects.has(id)) {
+        const volume = typeof sound.volumeDb === "number" && isFinite(sound.volumeDb) ? Math.max(-36, Math.min(0, sound.volumeDb)) : -20;
+        beat.sound = { assetId: id, description: typeof sound.description === "string" && sound.description.trim() ? sound.description.trim().slice(0, 160) : byId.get(id)!.name, volumeDb: volume };
+      } else {
+        styleNotes.push(`the sound for a pause (“${String(sound.description ?? id).slice(0, 40)}”) isn't a sound-effect file here, so that pause is silent`);
+      }
+    }
+    beats.push(beat);
+  }
+  /** Each beat's place: the line it follows (hold) or its own dark clip (blank), and when it starts in that clip. */
+  const beatAt: { beat: KdenliveBeat; key: ID; offset: number }[] = [];
+  if (beats.length) {
+    const blank = beats.some(beat => beat.screen === "blank") ? path.join(kdenliveDir(projectId, cut.id), "beat-blank.png") : "";
+    if (blank) {
+      await fs.mkdir(path.dirname(blank), { recursive: true });
+      await blankImage(blank, "0x0A0910", signal);
+    }
+    for (const [n, beat] of beats.entries()) {
+      const at = parts.findIndex(part => part.key === beat.afterLineId);
+      const line = parts[at];
+      if (beat.screen === "hold") {
+        beatAt.push({ beat, key: line.key, offset: line.duration });
+        line.duration += beat.seconds;
+      } else {
+        const key = `beat-${n + 1}-${line.key}`;
+        parts.splice(at + 1, 0, {
+          key, assetId: "", file: blank, start: 0, duration: beat.seconds, hasAudio: false, voiceFile: null, still: true,
+          sourceDuration: 0, voiceSeconds: 0, narration: "",
+        });
+        beatAt.push({ beat, key, offset: 0 });
+      }
+    }
+    layout();
+  }
+  const resolvePhrase = (lineValue: unknown, phraseValue: unknown, kind: string, after = false) => {
     if (typeof lineValue !== "string" || typeof phraseValue !== "string" || !phraseValue.trim() || phraseValue.length > 120) {
       throw new ProviderError(`An AI ${kind} cue is missing its script phrase. Try again.`, 502);
     }
@@ -1580,7 +1703,13 @@ async function createKdenliveEditPlan(
     const wordIndex = phraseWordIndex(line.text, phraseValue);
     if (wordIndex < 0) bad(`Could not find “${phraseValue}” in the script for an AI ${kind} cue. Try again.`, 502);
     const count = Math.max(1, line.text.trim().split(/\s+/).length);
-    const start = lineStarts.get(line.lineId)! + 0.15 + line.voiceSec * Math.min(0.98, wordIndex / count);
+    const tokens = (v: string) => v.toLocaleLowerCase().match(/[\p{L}\p{N}]+(?:['’][\p{L}\p{N}]+)*/gu)?.length ?? 0;
+    const at = after ? wordIndex + Math.max(1, tokens(phraseValue)) : wordIndex;
+    // "after" the last word = when the next word starts, or when the voice ends if the phrase closes the line.
+    const lineWords = tokens(line.text);
+    const heard = at < lineWords ? wordStarts.get(line.lineId)?.[at] : undefined;
+    const offset = heard ?? (after && at >= lineWords ? line.voiceSec : line.voiceSec * Math.min(0.98, at / count));
+    const start = lineStarts.get(line.lineId)! + 0.15 + offset + (after ? 0.05 : 0);
     return { line, start };
   };
   const stringValue = (value: unknown, label: string, maxLength: number) => {
@@ -1620,7 +1749,8 @@ async function createKdenliveEditPlan(
     if (endSec <= startSec) {
       throw new ProviderError(`Music cue ${index + 1} (“${description}”) does not overlap the ${Math.round(total)}-second edit. Try again.`, 502);
     }
-    return { assetId, description, startSec, endSec, volumeDb, fadeInSec, fadeOutSec };
+    const fromSec = typeof row.fromSec === "number" && isFinite(row.fromSec) && row.fromSec > 0 ? Math.min(600, row.fromSec) : 0;
+    return { assetId, description, startSec, endSec, volumeDb, fadeInSec, fadeOutSec, fromSec };
   });
   const effectSettings = effectRows.map((row, index) => {
     const description = stringValue(row.description, "sound-effect description", 160);
@@ -1630,9 +1760,10 @@ async function createKdenliveEditPlan(
       throw new ProviderError(`Sound-effect cue ${index + 1} has an unsupported volume (${volumeDb} dB; allowed -36 to 0 dB).`, 502);
     }
     const phrase = stringValue(row.phrase, "sound-effect phrase", 120);
-    const { line, start } = resolvePhrase(row.lineId, phrase, "sound-effect");
+    const after = row.at === "after";
+    const { line, start } = resolvePhrase(row.lineId, phrase, "sound-effect", after);
     const durationSec = typeof row.durationSec === "number" && isFinite(row.durationSec) && row.durationSec > 0 ? Math.min(8, Math.max(0.3, row.durationSec)) : undefined;
-    return { assetId, description, volumeDb, phrase, line, start, durationSec };
+    return { assetId, description, volumeDb, phrase, line, start, durationSec, after };
   });
   const textSettings = textRows.map(row => {
     const phrase = stringValue(row.phrase, "text cue phrase", 120);
@@ -1642,8 +1773,15 @@ async function createKdenliveEditPlan(
     if (durationSec < 0.6 || durationSec > 8) {
       bad("The AI returned an invalid on-screen text cue.", 502);
     }
-    return { line, start, phrase, durationSec, textValue };
+    const style = pick<"glow" | "neon">(["glow", "neon"], row.style, "glow", "caption style");
+    const position = pick<CaptionPosition>(CAPTION_POSITIONS, row.position, "low", "caption position");
+    return { line, start, phrase, durationSec, textValue, style, position, centerY: CAPTION_Y[position] };
   });
+  const beatText = beatAt.filter(item => item.beat.text).map(item => ({
+    line: timeline.find(entry => entry.lineId === item.key)!, start: lineStarts.get(item.key)! + item.offset + 0.08,
+    phrase: "", durationSec: 8, textValue: item.beat.text!, style: item.beat.style ?? ("glow" as const),
+    position: "low" as CaptionPosition, centerY: item.beat.screen === "blank" ? 540 : CAPTION_Y.low,
+  }));
   const audioTargets: AudioMatchTarget[] = [
     ...musicSettings.map((row, index) => ({ key: `music-${index}`, description: row.description, kind: "music" as const, candidateIds: [...allowedMusic] })),
     ...effectSettings.map((row, index) => ({ key: `effect-${index}`, description: row.description, kind: "sound effect" as const, candidateIds: [...allowedEffects] })),
@@ -1697,38 +1835,73 @@ async function createKdenliveEditPlan(
     const assetId = resolveAudio(`music-${index}`, row.description, row.assetId, allowedMusic);
     if (!assetId) continue;
     const file = await getPath(assetId);
-    planMusic.push({ assetId, description: row.description, startSec: row.startSec, endSec: row.endSec, volumeDb: row.volumeDb, fadeInSec: row.fadeInSec, fadeOutSec: row.fadeOutSec });
+    // Level the file first: the same volumeDb then sounds equally loud on a loud mastered track and a quiet piano.
+    const lufs = await integratedLoudness(file, signal).catch(() => null);
+    const level = lufs === null ? 0 : Math.max(-15, Math.min(15, MUSIC_REF_LUFS - lufs));
+    if (lufs !== null) picks.push(`${byId.get(assetId)!.name}: ${lufs.toFixed(1)} LUFS, levelled ${level >= 0 ? "+" : ""}${level.toFixed(1)} dB`);
+    planMusic.push({ assetId, description: row.description, startSec: row.startSec, endSec: row.endSec, volumeDb: row.volumeDb, fadeInSec: row.fadeInSec, fadeOutSec: row.fadeOutSec, ...(row.fromSec ? { fromSec: row.fromSec } : {}) });
     music.push({
       file, start: row.startSec, duration: row.endSec - row.startSec,
-      volumeDb: row.volumeDb, fadeInSec: row.fadeInSec, fadeOutSec: row.fadeOutSec, loop: true,
+      volumeDb: row.volumeDb + level, fadeInSec: row.fadeInSec, fadeOutSec: row.fadeOutSec, loop: true, ...(row.fromSec ? { fromSec: row.fromSec } : {}),
     });
   }
   const planEffects: KdenliveEditPlan["soundEffects"] = [];
   const effects: KdenliveAudioCue[] = [];
+  // Where the next narrated line's voice starts (its clip start + the 0.15 s lead-in), or the end of the edit.
+  const nextVoiceAt = (lineId: ID) => {
+    const i = timeline.findIndex(item => item.lineId === lineId);
+    for (let j = i + 1; j >= 1 && j < timeline.length; j++) if (timeline[j].text.trim()) return timeline[j].startSec + 0.15;
+    return total;
+  };
+  // A sound louder than -30 dB never plays over the next line's narration (a punchline sound after the joke used to run
+  // 1-2 s into the next sentence); it fades out as that voice starts. Quieter beds (ambience at -30 dB or less) may run on.
+  const untilNextVoice = (lineId: ID, start: number, volumeDb: number) => volumeDb > -30 ? Math.max(0.25, nextVoiceAt(lineId) + 0.1 - start) : Infinity;
   for (const [index, row] of effectSettings.entries()) {
     const assetId = resolveAudio(`effect-${index}`, row.description, row.assetId, allowedEffects);
     if (!assetId) continue;
     const file = await getPath(assetId);
-    const sourceDuration = await getDuration(assetId);
+    // Skip the file's silent start so the sound is heard on its word, not up to 0.7 s later.
+    const lead = await leadingSilence(file, signal).catch(() => 0);
+    const sourceDuration = Math.max(0.25, (await getDuration(assetId)) - lead);
     // A sound ends with its line (plus 0.3 s) so a long file (an 8 s tape rewind) doesn't run into the next lines,
     // unless the plan gives it a length ("durationSec", e.g. ticking that runs across two lines).
     const lineEnd = row.line.endSec + 0.3 - row.start;
     const wanted = row.durationSec ?? Math.max(0.6, lineEnd);
-    const duration = Math.min(sourceDuration, 8, wanted, Math.max(0.25, total - row.start));
-    planEffects.push({ assetId, description: row.description, lineId: row.line.lineId, phrase: row.phrase, volumeDb: row.volumeDb, ...(row.durationSec ? { durationSec: row.durationSec } : {}) });
-    effects.push({ file, start: row.start, duration, volumeDb: row.volumeDb, fadeInSec: 0.02, fadeOutSec: duration < sourceDuration - 0.05 ? 0.3 : 0.04 });
+    const duration = Math.min(sourceDuration, 8, wanted, untilNextVoice(row.line.lineId, row.start, row.volumeDb), Math.max(0.25, total - row.start));
+    planEffects.push({ assetId, description: row.description, lineId: row.line.lineId, phrase: row.phrase, volumeDb: row.volumeDb, ...(row.durationSec ? { durationSec: row.durationSec } : {}), ...(row.after ? { at: "after" as const } : {}) });
+    effects.push({ file, start: row.start, duration, volumeDb: row.volumeDb, fadeInSec: 0.02, fadeOutSec: duration < sourceDuration - 0.05 ? 0.3 : 0.04, ...(lead > 0.02 ? { fromSec: lead } : {}) });
+  }
+  for (const item of beatAt) {
+    const sound = item.beat.sound;
+    if (!sound) continue;
+    const start = lineStarts.get(item.key)! + item.offset + 0.05;
+    const soundFile = await getPath(sound.assetId);
+    const lead = await leadingSilence(soundFile, signal).catch(() => 0);
+    const sourceDuration = Math.max(0.25, (await getDuration(sound.assetId)) - lead);
+    const duration = Math.min(sourceDuration, 8, item.beat.seconds + 0.4, untilNextVoice(item.key, start, sound.volumeDb), Math.max(0.25, total - start));
+    picks.push(`pause after line ${parts.findIndex(part => part.key === item.beat.afterLineId) + 1}: ${byId.get(sound.assetId)!.name}`);
+    effects.push({ file: soundFile, start, duration, volumeDb: sound.volumeDb, fadeInSec: 0.02, fadeOutSec: duration < sourceDuration - 0.05 ? 0.3 : 0.04, ...(lead > 0.02 ? { fromSec: lead } : {}) });
   }
   const planText: KdenliveEditPlan["textCues"] = [];
   const text: KdenliveOverlayCue[] = [];
-  for (const row of textSettings) {
-    planText.push({ lineId: row.line.lineId, phrase: row.phrase, text: row.textValue, durationSec: row.durationSec });
-    text.push({ file: "", start: row.start, duration: Math.min(row.durationSec, Math.max(0.6, total - row.start)), fadeInSec: 0.15, fadeOutSec: 0.15 });
+  const captions: { text: string; style: "glow" | "neon"; centerY: number }[] = [];
+  const allText = [...textSettings, ...beatText];
+  for (const [index, row] of allText.entries()) {
+    if (index < textSettings.length) planText.push({ lineId: row.line.lineId, phrase: row.phrase, text: row.textValue, durationSec: row.durationSec, ...(row.style !== "glow" ? { style: row.style } : {}), ...(row.position !== "low" ? { position: row.position } : {}) });
+    const centerY = row.centerY;
+    captions.push({ text: row.textValue, style: row.style, centerY });
+    // A caption ends with its line (never over the next line's picture), and pops in around its centre (y 760).
+    const lineLeft = row.line.endSec - 0.05 - row.start;
+    // …and gives way to the next caption on the same line (captions that follow the narration phrase by phrase).
+    const next = allText.filter(other => other.line.lineId === row.line.lineId && other.start > row.start + 0.05).sort((a, b) => a.start - b.start)[0];
+    const untilNext = next ? next.start - 0.03 - row.start : Infinity;
+    text.push({ file: "", start: row.start, duration: Math.max(0.4, Math.min(row.durationSec, lineLeft, untilNext, total - row.start)), fadeInSec: 0.06, fadeOutSec: next ? 0.04 : 0.12, pop: { x: 960, y: centerY } });
   }
   if (typeof job.editPrompt === "string" && job.editPrompt.length && !missing.length && !music.length && !effects.length && !text.length) {
     missing.push("No music, sound-effect, or text cues could be matched from this blueprint.");
   }
-  const plan: KdenliveEditPlan = { music: planMusic, soundEffects: planEffects, textCues: planText, karaoke, transition, motion, motionStrength, shots };
-  return { plan, music, effects, text, provider, missing, adjustments, picks, analyzedAudioCount };
+  const plan: KdenliveEditPlan = { music: planMusic, soundEffects: planEffects, textCues: planText, karaoke, transition, motion, motionStrength, shots, ...(beats.length ? { beats } : {}), ...(pauses.sentenceSec || pauses.lineSec ? { pauses } : {}) };
+  return { plan, music, effects, text, captions, provider, missing, adjustments, picks, analyzedAudioCount };
 }
 
 function xmlText(value: string): string {
@@ -1848,7 +2021,7 @@ async function runKdenlive(projectId: string, cut: StoryCut, job: StoryJob, prog
     for (const [i, cue] of textCues.entries()) {
       throwIfAborted(signal);
       cue.file = path.join(textDir, `blueprint-text-${String(i + 1).padStart(3, "0")}.png`);
-      await titleImage(planned.plan.textCues[i].text.trim().slice(0, 120), cue.file, { fontFile: TITLE_FONT }, signal);
+      await captionImage(planned.captions[i].text.trim().slice(0, 120), cue.file, { fontFile: CAPTION_FONT, style: planned.captions[i].style, centerY: planned.captions[i].centerY }, signal);
     }
     const missing = planned.missing.length ? ` Missing requested assets/cues: ${planned.missing.join("; ")}.` : "";
     const adjustments = planned.adjustments.length ? ` Adjusted AI settings: ${planned.adjustments.join("; ")}` : "";
@@ -1866,7 +2039,9 @@ async function runKdenlive(projectId: string, cut: StoryCut, job: StoryJob, prog
   const clips: KdenliveClip[] = [];
   // Stock footage gets a warm, slightly softer grade so it sits beside illustrated pictures and cards.
   const projectNow = await readProject(projectId);
-  const stockIds = new Set(projectNow.assets.filter(a => a.tags.includes("stock")).map(a => a.id));
+  // Teal-orange grade on stock clips and pictures; never on motion graphics, memes or film/TV clips (their look is the joke).
+  const ungraded = ["motion-graphic", "brain-card", "meme", "movie", "youtube", "sketch"];
+  const gradedIds = new Set(projectNow.assets.filter(a => (a.tags.includes("stock") || a.kind === "image") && !a.tags.some(t => ungraded.includes(t))).map(a => a.id));
   // Project files are stored as files/<assetId>.<ext>: show their real names in Kdenlive's bin.
   const assetNames = new Map(projectNow.assets.map(a => [a.id, a.name]));
   const clipName = (file: string) => assetNames.get(path.basename(file).replace(/\.[^.]+$/, ""));
@@ -1915,7 +2090,7 @@ async function runKdenlive(projectId: string, cut: StoryCut, job: StoryJob, prog
       file: p.file, sourceDuration: p.sourceDuration, hasAudio: p.hasAudio, still: !!p.still, start: p.start, duration: p.duration,
       voiceFile, voiceSeconds: p.voiceSeconds, label: p.narration, tailStillFile, captions,
       transitionIn: shot?.transitionIn, move: shot?.move, moveStrength: shot?.strength,
-      grade: stockIds.has(p.assetId) && !p.still ? "warm" : undefined,
+      grade: gradedIds.has(p.assetId) ? "teal-orange" : undefined,
     });
   }
   const name = (exportCut.title.trim() || "Story cut").replace(/[^\p{L}\p{N} _-]+/gu, "").trim().slice(0, 60) || "Story cut";
@@ -1941,12 +2116,14 @@ async function runKdenlive(projectId: string, cut: StoryCut, job: StoryJob, prog
   throwIfAborted(signal);
   const total = parts.reduce((n, p) => n + p.duration, 0);
   const notes = `${parts.length} clips, ${Math.floor(total / 60)}:${String(Math.round(total % 60)).padStart(2, "0")} long: video track${skipVoice ? "" : ", voice track"} and film sound (${Math.round(exportCut.filmVolume * 100)}%), a guide at every line${srt ? ", captions in the .srt next to it (Kdenlive: Project → Subtitles → Import)" : ""}.${skipVoice ? " Narration was not generated; clip lengths are estimated from the script." : ""}${extended ? ` ${extended} clip${extended > 1 ? "s run" : " runs"} past the scene to fit ${skipVoice ? "the script" : "the voice"}.` : ""}${heldFrames ? ` Held the last frame on ${heldFrames} clip${heldFrames > 1 ? "s" : ""} to avoid black gaps while keeping the timeline and narration timing unchanged.` : ""}${aiNotes}`;
-  progress("Opening Kdenlive…");
   let openWarning = "";
-  try {
-    await openInKdenlive(file);
-  } catch (e) {
-    openWarning = ` The project was saved, but Kdenlive could not be opened automatically: ${e instanceof Error ? e.message : String(e)}`;
+  if (!job.noOpen) {
+    progress("Opening Kdenlive…");
+    try {
+      await openInKdenlive(file);
+    } catch (e) {
+      openWarning = ` The project was saved, but Kdenlive could not be opened automatically: ${e instanceof Error ? e.message : String(e)}`;
+    }
   }
   await patch(projectId, job.id, {
     status: "succeeded", kdenlive: file, ...(job.aiEdit ? { lines: exportCut.lines } : {}), finishedAt: nowIso(),

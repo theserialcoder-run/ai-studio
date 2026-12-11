@@ -50,6 +50,16 @@ export function encodeWav(pcm: Pcm): Buffer {
  */
 export function trimWavSilence(buf: Buffer, keepBefore = 0.03, keepAfter = 0.06, thresholdDb = -45): Buffer {
   const pcm = parseWav(buf);
+  const bounds = silenceBounds(pcm, keepBefore, keepAfter, thresholdDb);
+  if (!bounds) return buf; // all silent: leave it alone
+  const { from, to, frames } = bounds;
+  if (from === 0 && to === frames) return buf;
+  const frameBytes = pcm.channels * 2;
+  return encodeWav({ ...pcm, data: pcm.data.subarray(from * frameBytes, to * frameBytes) });
+}
+
+/** The frames `trimWavSilence` keeps (from inclusive, to exclusive), or null when everything is silent. */
+export function silenceBounds(pcm: Pcm, keepBefore = 0.03, keepAfter = 0.06, thresholdDb = -45): { from: number; to: number; frames: number } | null {
   const frameBytes = pcm.channels * 2;
   const frames = Math.floor(pcm.data.length / frameBytes);
   const limit = 32768 * Math.pow(10, thresholdDb / 20);
@@ -59,13 +69,12 @@ export function trimWavSilence(buf: Buffer, keepBefore = 0.03, keepAfter = 0.06,
   };
   let first = 0;
   while (first < frames && !loud(first)) first++;
-  if (first >= frames) return buf; // all silent: leave it alone
+  if (first >= frames) return null;
   let last = frames - 1;
   while (last > first && !loud(last)) last--;
   const from = Math.max(0, first - Math.round(keepBefore * pcm.sampleRate));
   const to = Math.min(frames, last + 1 + Math.round(keepAfter * pcm.sampleRate));
-  if (from === 0 && to === frames) return buf;
-  return encodeWav({ ...pcm, data: pcm.data.subarray(from * frameBytes, to * frameBytes) });
+  return { from, to, frames };
 }
 
 function floatToPcm16(samples: Float32Array): Buffer {
